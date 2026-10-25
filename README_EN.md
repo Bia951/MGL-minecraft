@@ -220,6 +220,10 @@ MGL_TRACE_LOG=1 MGL_TRACE_LOG_DRAW=1 MGL_TRACE_LOG_PROGRAMS=91,92
 
 After launch, look for `mgl-trace-<pid>.log` next to the MGL dylib.
 
+## Documentation
+
+See the [documentation index](docs/README.md) for profiling, measurement scope and historical records.
+
 ## Acknowledgements
 
 - [Khronos Group](https://www.khronos.org/) - SPIRV-Cross, glslang, SPIRV-Tools,VK-GL-CTS
