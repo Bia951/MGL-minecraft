@@ -195,6 +195,10 @@ MGL_TRACE_LOG=1 MGL_TRACE_LOG_DRAW=1 MGL_TRACE_LOG_PROGRAMS=91,92
 
 启动后，在 MGL dylib 所在目录查找 `mgl-trace-<pid>.log`。
 
+## 文档
+
+计时、测量方法与历史记录见 [文档索引](docs/README.md)。
+
 ## 致谢
 
 - [Khronos Group](https://www.khronos.org/) - SPIRV-Cross, glslang, SPIRV-Tools,VK-GL-CTS
