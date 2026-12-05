@@ -163,6 +163,8 @@ typedef struct SpirvResource_t {
     GLuint  set;
     /* GL client binding point. For UBOs, glUniformBlockBinding updates this. */
     GLuint  gl_binding;
+    /* True only when SPIR-V forbids writes to the storage block. */
+    GLboolean storage_read_only;
     GLuint  ubo_array_size;
     GLboolean ubo_is_array;
     GLuint  ubo_array_element;

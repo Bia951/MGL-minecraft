@@ -69,6 +69,7 @@ bool bindVertexBuffer(GLMContext ctx, GLuint vaobj, GLuint bindingindex, GLuint 
             buf = getBuffer(ctx, GL_ARRAY_BUFFER, buffer);
         }
         ERROR_CHECK_RETURN_VALUE(buf, GL_INVALID_OPERATION, false);
+        buf->upload_replace_exposed = GL_TRUE;
     }
 
     GLboolean changed =

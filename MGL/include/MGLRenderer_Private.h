@@ -275,6 +275,18 @@ typedef struct MGLPlainUniformArenaCacheEntry_t {
      * in-flight work committed before the fence CB (belt-and-suspenders vs
      * queue FIFO; see Sync::mtl_prior_command_buffer). */
     id<MTLCommandBuffer> _lastCommittedCommandBuffer;
+    NSMapTable<id<MTLBuffer>, NSObject *> *_indirectCountWriters;
+    __weak id<MTLCommandBuffer> _indirectCountTrackedCommandBuffer;
+    NSObject *_indirectCountCompletion;
+    BOOL _indirectCountReadEnabled;
+    BOOL _indexedCountMaskInitialized;
+    id<MTLComputePipelineState> _indexedCountMaskPipeline;
+    id<MTLBuffer> _indexedCountMaskedArgs;
+    /* Opt-in duplicate-fence coverage. Both references preserve the original
+     * fence's prior-buffer wait; each GL Sync retains its own references. */
+    id<MTLCommandBuffer> _emptyFenceReuseCommandBuffer;
+    id<MTLCommandBuffer> _emptyFenceReusePriorCommandBuffer;
+    uint64_t _emptyFenceReuseWorkSerial;
     SyncList  *_currentCommandBufferSyncList;
     id<MTLBuffer> _mdiArgsScratchBuffer;
     NSUInteger _mdiArgsScratchCapacity;

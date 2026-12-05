@@ -729,8 +729,8 @@ static void test_mixed_bit_width(void)
         GLint off = buffer_variable_propi(prog, (GLuint)i_u16, GL_OFFSET);
         GLint typ = buffer_variable_propi(prog, (GLuint)i_u16, GL_TYPE);
         if (off != 0) { fprintf(stderr, "  [detail] u16 offset=%d (expected 0)\n", off); failures++; }
-        if (typ != (GLint)GL_UNSIGNED_SHORT) {
-            fprintf(stderr, "  [detail] u16 type=0x%x (expected GL_UNSIGNED_SHORT)\n", typ);
+        if (typ != (GLint)GL_UNSIGNED_INT16_NV) {
+            fprintf(stderr, "  [detail] u16 type=0x%x (expected GL_UNSIGNED_INT16_NV)\n", typ);
             failures++;
         }
     }

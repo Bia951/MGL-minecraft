@@ -335,6 +335,33 @@ void mglTextureBarrier(GLMContext ctx)
     }
 }
 
+static bool mglHasPersistentReadShadow(const Buffer *buffer)
+{
+    return buffer && buffer->mapped && !buffer->shared_persistent_read &&
+        (buffer->access_flags & GL_MAP_PERSISTENT_BIT) &&
+        (buffer->access_flags & GL_MAP_READ_BIT) && buffer->mapped_length > 0;
+}
+
+static void mglCheckPersistentReadShadow(GLuint name, void *data, void *user)
+{
+    (void)name;
+    bool *found = user;
+    if (!*found && mglHasPersistentReadShadow(data)) *found = true;
+}
+
+static void mglRefreshPersistentReadMapping(GLuint name, void *data, void *user)
+{
+    (void)name;
+    Buffer *buffer = data;
+    GLMContext ctx = user;
+    if (!mglHasPersistentReadShadow(buffer) || !ctx->mtl_funcs.mtlMapUnmapBuffer) return;
+    /* The map address remains stable; refresh its CPU shadow after the
+     * command buffer has completed. This also covers unbound copy targets. */
+    ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, buffer,
+        (size_t)buffer->mapped_offset, (size_t)buffer->mapped_length,
+        GL_READ_ONLY, true);
+}
+
 void mglMemoryBarrier(GLMContext ctx, GLbitfield barriers)
 {
     const GLbitfield valid_barriers =
@@ -367,14 +394,13 @@ void mglMemoryBarrier(GLMContext ctx, GLbitfield barriers)
         return;
     }
 
-    /* Client-mapped visibility is consumed by CPU access, so retain the
-     * synchronous path for it (and for the explicit diagnostic strict mode).
-     * GL_ALL_BARRIER_BITS includes the client-mapped bit and remains on the
-     * same conservative path. Other barriers need only order GPU work: the
-     * Metal bridge flushes queued draws and ends the render encoder while
-     * leaving the command buffer uncommitted for later GPU commands. */
-    if (ctx->sync_strict || barriers == GL_ALL_BARRIER_BITS ||
-        (barriers & GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT)) {
+    bool needsReadShadowRefresh = false;
+    if (barriers & GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT) {
+        mglHashTableForEach(&ctx->state.buffer_table, mglCheckPersistentReadShadow, &needsReadShadowRefresh);
+    }
+    /* A shared persistent mapping becomes readable after the client's
+     * subsequent fence or glFinish. Shadow mappings still need a refresh. */
+    if (ctx->sync_strict || barriers == GL_ALL_BARRIER_BITS || needsReadShadowRefresh) {
         mglFlushCommandBuffer(ctx);
         if (ctx->mtl_funcs.mtlFlush) {
             ctx->mtl_funcs.mtlFlush(ctx, true);
@@ -388,6 +414,10 @@ void mglMemoryBarrier(GLMContext ctx, GLbitfield barriers)
         if (ctx->mtl_funcs.mtlFlush) {
             ctx->mtl_funcs.mtlFlush(ctx, true);
         }
+    }
+
+    if (needsReadShadowRefresh) {
+        mglHashTableForEach(&ctx->state.buffer_table, mglRefreshPersistentReadMapping, ctx);
     }
 
     /* Storage image (imageStore) writes go directly to the GPU Metal texture.

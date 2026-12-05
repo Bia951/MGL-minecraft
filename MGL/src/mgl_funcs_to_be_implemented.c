@@ -7,12 +7,15 @@
 //
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "spirv_cross_c.h"
 #include "mgl.h"
 #include "draw_command.h"
+#include "mgl_frame_activity.h"
 #include "pixel_utils.h"
 
 #include "mgl_trace_log.h"
@@ -4670,6 +4673,27 @@ void mglGetProgramStageiv(GLMContext ctx, GLuint program, GLenum shadertype, GLe
 	(void)ctx;
 }
 
+static void mglStoreNamedQueryResult(GLMContext ctx, Buffer *buf, GLintptr offset,
+                                     const void *result, size_t size)
+{
+    bool publish = buf->indirect_count_candidate && !buf->mapped &&
+        buf->data.mtl_data && ctx->mtl_funcs.mtlFlush && ctx->mtl_funcs.mtlMapUnmapBuffer;
+    if (publish) {
+        mglFlushCommandBuffer(ctx);
+        ctx->mtl_funcs.mtlFlush(ctx, true);
+    }
+    memcpy((void *)(uintptr_t)(buf->data.buffer_data + (vm_address_t)offset), result, size);
+    if (publish) {
+        ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, buf, (size_t)offset, size, GL_WRITE_ONLY, false);
+    } else {
+        buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
+    }
+    STATE(dirty_bits) |= DIRTY_BUFFER;
+    buf->upload_source_exposed = GL_TRUE;
+    buf->has_initialized_data = GL_TRUE;
+    buf->ever_written = GL_TRUE;
+}
+
 void mglGetQueryBufferObjecti64v(GLMContext ctx, GLuint id, GLuint buffer, GLenum pname, GLintptr offset)
 {
 	QueryObject *q = mgl_find_query(id);
@@ -4704,10 +4728,7 @@ void mglGetQueryBufferObjecti64v(GLMContext ctx, GLuint id, GLuint buffer, GLenu
 	}
 
 	stored = (GLint64)value;
-	memcpy((void *)(uintptr_t)(buf->data.buffer_data + (vm_address_t)offset), &stored, sizeof(stored));
-	buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
-	buf->has_initialized_data = GL_TRUE;
-	buf->ever_written = GL_TRUE;
+	mglStoreNamedQueryResult(ctx, buf, offset, &stored, sizeof(stored));
 }
 
 void mglGetQueryBufferObjectiv(GLMContext ctx, GLuint id, GLuint buffer, GLenum pname, GLintptr offset)
@@ -4744,10 +4765,7 @@ void mglGetQueryBufferObjectiv(GLMContext ctx, GLuint id, GLuint buffer, GLenum 
 	}
 
 	stored = (GLint)value;
-	memcpy((void *)(uintptr_t)(buf->data.buffer_data + (vm_address_t)offset), &stored, sizeof(stored));
-	buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
-	buf->has_initialized_data = GL_TRUE;
-	buf->ever_written = GL_TRUE;
+	mglStoreNamedQueryResult(ctx, buf, offset, &stored, sizeof(stored));
 }
 
 void mglGetQueryBufferObjectui64v(GLMContext ctx, GLuint id, GLuint buffer, GLenum pname, GLintptr offset)
@@ -4782,10 +4800,7 @@ void mglGetQueryBufferObjectui64v(GLMContext ctx, GLuint id, GLuint buffer, GLen
 		return;
 	}
 
-	memcpy((void *)(uintptr_t)(buf->data.buffer_data + (vm_address_t)offset), &stored, sizeof(stored));
-	buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
-	buf->has_initialized_data = GL_TRUE;
-	buf->ever_written = GL_TRUE;
+	mglStoreNamedQueryResult(ctx, buf, offset, &stored, sizeof(stored));
 }
 
 void mglGetQueryBufferObjectuiv(GLMContext ctx, GLuint id, GLuint buffer, GLenum pname, GLintptr offset)
@@ -4822,10 +4837,7 @@ void mglGetQueryBufferObjectuiv(GLMContext ctx, GLuint id, GLuint buffer, GLenum
 	}
 
 	stored = (GLuint)value;
-	memcpy((void *)(uintptr_t)(buf->data.buffer_data + (vm_address_t)offset), &stored, sizeof(stored));
-	buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
-	buf->has_initialized_data = GL_TRUE;
-	buf->ever_written = GL_TRUE;
+	mglStoreNamedQueryResult(ctx, buf, offset, &stored, sizeof(stored));
 }
 
 void mglGetQueryIndexediv(GLMContext ctx, GLenum target, GLuint index, GLenum pname, GLint *params)
@@ -5159,6 +5171,8 @@ GLboolean mglIsTransformFeedback(GLMContext ctx, GLuint id)
 static bool mglReadIndirectCountParameter(GLMContext ctx,
                                           const char *label,
                                           GLintptr drawcount,
+                                          GLenum nativeIndexType,
+                                          size_t indirectOffset, GLsizei maximum, GLsizei stride,
                                           GLuint *actual_drawcount,
                                           Buffer **out_parameter_buffer)
 {
@@ -5214,12 +5228,54 @@ static bool mglReadIndirectCountParameter(GLMContext ctx,
 	/* GPU writes to the parameter buffer must be visible before the CPU-side
 	 * fallback reads the command count. mglFlushCommandBuffer only drains MGL's
 	 * deferred draw buffer; mtlFlush(..., true) commits and waits for Metal. */
+	uint64_t audit_frame = mglBufferSyncAuditFrame();
+	uint64_t begin_ns = audit_frame ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 	mglFlushCommandBuffer(ctx);
+	uint64_t finish_begin_ns = audit_frame ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+	if (nativeIndexType && ctx->mtl_funcs.mtlTryReadCompletedIndirectCount &&
+	    ctx->mtl_funcs.mtlTryReadCompletedIndirectCount(ctx, parameter_buffer,
+	                                                   (size_t)drawcount, actual_drawcount)) {
+		if (audit_frame) {
+			fprintf(stderr, "MGL BUFFER SYNC frame=%" PRIu64 " path=indirect_count_completed bytes=%zu buffer=%u offset=%ld count=%u queue_ns=%" PRIu64 "\n",
+			        audit_frame, sizeof(*actual_drawcount), parameter_buffer->name, drawcount,
+			        *actual_drawcount, finish_begin_ns - begin_ns);
+		}
+		if (out_parameter_buffer) *out_parameter_buffer = parameter_buffer;
+		return true;
+	}
+	if (nativeIndexType && ctx->mtl_funcs.mtlTryMaskIndexedIndirectCount &&
+	    ctx->mtl_funcs.mtlTryMaskIndexedIndirectCount(ctx, parameter_buffer, (size_t)drawcount,
+	                                                   nativeIndexType, indirectOffset, maximum, stride)) {
+		if (audit_frame) {
+			fprintf(stderr, "MGL BUFFER SYNC frame=%" PRIu64 " path=indexed_count_gpu_mask offset=%ld maximum=%d\n",
+			        audit_frame, drawcount, (int)maximum);
+		}
+		return false; /* The renderer already submitted the draw. */
+	}
 	if (ctx->mtl_funcs.mtlFlush) {
 		ctx->mtl_funcs.mtlFlush(ctx, true);
 	}
+	uint64_t finish_end_ns = audit_frame ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 
 	base = (const uint8_t *)(uintptr_t)parameter_buffer->data.buffer_data;
+	/* Shared Metal storage can differ from the CPU upload shadow. Waiting
+	 * alone does not refresh that shadow after compute writes the count. */
+	if (ctx->mtl_funcs.mtlMapUnmapBuffer) {
+		const void *gpu_count = ctx->mtl_funcs.mtlMapUnmapBuffer(
+			ctx, parameter_buffer, (size_t)drawcount,
+			sizeof(*actual_drawcount), GL_READ_ONLY, true);
+		if (!gpu_count) {
+			ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
+		}
+		memcpy(actual_drawcount, gpu_count, sizeof(*actual_drawcount));
+		if (audit_frame) {
+			fprintf(stderr, "MGL BUFFER SYNC frame=%" PRIu64 " path=indirect_count bytes=%zu buffer=%u offset=%ld count=%u queue_ns=%" PRIu64 " finish_ns=%" PRIu64 " start_ns=%" PRIu64 " end_ns=%" PRIu64 "\n",
+			        audit_frame, sizeof(*actual_drawcount), parameter_buffer->name, drawcount, *actual_drawcount,
+			        finish_begin_ns - begin_ns, finish_end_ns - finish_begin_ns, finish_begin_ns, finish_end_ns);
+		}
+		if (out_parameter_buffer) *out_parameter_buffer = parameter_buffer;
+		return true;
+	}
 	logical_size = parameter_buffer->size > 0 ? (size_t)parameter_buffer->size : 0u;
 	backing_size = parameter_buffer->data.buffer_size;
 	readable_size = logical_size < backing_size ? logical_size : backing_size;
@@ -5290,6 +5346,7 @@ void mglMultiDrawArraysIndirectCount(GLMContext ctx, GLenum mode, const void *in
 	if (!mglReadIndirectCountParameter(ctx,
 	                                   "MULTI_DRAW_ARRAYS_INDIRECT_COUNT",
 	                                   drawcount,
+	                                   0, 0, 0, 0,
 	                                   &actual_drawcount,
 	                                   &parameter_buffer)) {
 		return;
@@ -5343,6 +5400,8 @@ void mglMultiDrawElementsIndirectCount(GLMContext ctx, GLenum mode, GLenum type,
 	if (!mglReadIndirectCountParameter(ctx,
 	                                   "MULTI_DRAW_ELEMENTS_INDIRECT_COUNT",
 	                                   drawcount,
+	                                   mode == GL_TRIANGLES && (type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT) ? type : 0,
+	                                   (uintptr_t)indirect, maxdrawcount, stride,
 	                                   &actual_drawcount,
 	                                   &parameter_buffer)) {
 		return;
@@ -5351,6 +5410,11 @@ void mglMultiDrawElementsIndirectCount(GLMContext ctx, GLenum mode, GLenum type,
 	effective_drawcount = (actual_drawcount > (GLuint)maxdrawcount)
 		? maxdrawcount
 		: (GLsizei)actual_drawcount;
+	uint64_t audit_frame = mglBufferSyncAuditFrame();
+	if (audit_frame) {
+		fprintf(stderr, "MGL BUFFER SYNC frame=%" PRIu64 " path=indexed_count_bounds offset=%lld count=%u maximum=%d\n",
+		        audit_frame, (long long)drawcount, actual_drawcount, (int)maxdrawcount);
+	}
 	mglTraceLogExternal("MULTI_DRAW_ELEMENTS_INDIRECT_COUNT_DISPATCH mode=0x%x type=0x%x indirect=%p count=%u effective=%d maxdrawcount=%d stride=%d parameterBuffer=%u program=%u",
 	                    (unsigned)mode,
 	                    (unsigned)type,

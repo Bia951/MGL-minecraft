@@ -262,6 +262,41 @@ void mtlBufferSubData(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t siz
     }
 }
 
+bool mtlCopyBufferToSharedReadMap(GLMContext ctx, Buffer *src, Buffer *dst,
+                                  size_t srcOffset, size_t dstOffset, size_t size) {
+    @autoreleasepool {
+        id<MGLMetalBridgeTarget> target = mglBridgeTarget(ctx, __func__);
+        return target && [target mtlCopyBufferToSharedReadMap:ctx source:src destination:dst
+                                    sourceOffset:srcOffset destinationOffset:dstOffset size:size];
+    }
+}
+
+bool mtlTryMaskIndexedIndirectCount(GLMContext ctx, Buffer *parameter, size_t countOffset,
+                                    GLenum type, size_t offset, GLsizei maximum, GLsizei stride)
+{
+    @autoreleasepool {
+        id<MGLMetalBridgeTarget> target = mglBridgeTarget(ctx, __func__);
+        return target && [target mtlTryMaskIndexedIndirectCount:ctx parameter:parameter
+                     countOffset:countOffset type:type offset:offset maximum:maximum stride:stride];
+    }
+}
+
+bool mtlTryReadCompletedIndirectCount(GLMContext ctx, Buffer *buf, size_t offset, GLuint *count)
+{
+    @autoreleasepool {
+        id<MGLMetalBridgeTarget> target = mglBridgeTarget(ctx, __func__);
+        return target && [target mtlTryReadCompletedIndirectCount:ctx buffer:buf offset:offset count:count];
+    }
+}
+
+bool mtlReplaceBufferFromUpload(GLMContext ctx, Buffer *src, Buffer *dst, size_t srcOffset) {
+    @autoreleasepool {
+        id<MGLMetalBridgeTarget> target = mglBridgeTarget(ctx, __func__);
+        return target && [target mtlReplaceBufferFromUpload:ctx source:src destination:dst
+                                                sourceOffset:srcOffset];
+    }
+}
+
 void *mtlMapUnmapBuffer(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, GLenum access, bool map) {
     @autoreleasepool {
         /* Fix #4: NULL-guard the bridged target before dispatching. */

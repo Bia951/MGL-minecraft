@@ -159,6 +159,7 @@ Program *mglTraceResolveDrawProgram(GLMContext traceCtx);
 bool mglTraceShouldLogReplay(GLMContext traceCtx, Program *program);
 MTLIndexType getMTLIndexType(GLenum type);
 Buffer *getElementBuffer(GLMContext ctx);
+bool validate_vao(GLMContext ctx, bool uses_elements);
 Buffer *getIndirectBuffer(GLMContext ctx);
 MTLPrimitiveType getMTLPrimitiveType(GLenum mode);
 
