@@ -494,6 +494,7 @@
         /* CPU uploads replace depth values too; invalidate any float-sampling
          * cache even when the texture has never been a framebuffer attachment. */
         tex->mtl_render_target_write_version++;
+        mglInvalidateDepthReadMipLevels(tex, UINT32_MAX);
         tex->mtl_render_yflip_authority = (tex->mtl_render_target_write_version << 1) | 1u;
     }
 

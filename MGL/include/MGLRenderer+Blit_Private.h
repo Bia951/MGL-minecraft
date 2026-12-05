@@ -59,6 +59,12 @@ GLboolean mglGetCPUFormatTypeForInternalFormat(GLenum internalformat,
                                                GLenum *outFormat,
                                                GLenum *outType);
 
+static inline void mglInvalidateDepthReadMipLevels(Texture *tex, uint32_t mask)
+{
+    if (tex->mtl_depth_read_data[0]) tex->mtl_depth_read_dirty_mip_mask[0] |= mask;
+    if (tex->mtl_depth_read_data[1]) tex->mtl_depth_read_dirty_mip_mask[1] |= mask;
+}
+
 /* A copy changes GPU-visible content even when CPU readback is authoritative.
  * Keep the storage orientation while invalidating all sampled caches. */
 static inline void mglInvalidateSampledCopiesForTextureLevel(Texture *tex, GLuint level)
@@ -68,6 +74,7 @@ static inline void mglInvalidateSampledCopiesForTextureLevel(Texture *tex, GLuin
         ((tex->mtl_render_yflip_authority >> 1) == tex->mtl_render_target_write_version &&
          (tex->mtl_render_yflip_authority & 1u));
     tex->mtl_render_target_write_version++;
+    mglInvalidateDepthReadMipLevels(tex, level < 32u ? UINT32_C(1) << level : UINT32_MAX);
     tex->mtl_render_yflip_authority = (tex->mtl_render_target_write_version << 1) | (usesOriginal ? 1u : 0u);
     if (tex->is_render_target) {
         tex->mtl_gl_sampled_dirty_mip_mask |= level < 32u ? (uint32_t)1u << level : UINT32_MAX;
@@ -94,6 +101,7 @@ static inline void mglMarkTextureLevelMetalFilled(Texture *tex, GLuint level, si
     /* GPU copies also change sampled content, even when the destination has
      * never been attached to a framebuffer. */
     tex->mtl_render_target_write_version++;
+    mglInvalidateDepthReadMipLevels(tex, level < 32u ? UINT32_C(1) << level : UINT32_MAX);
     if (tex->is_render_target) {
         if (level < 32u) {
             tex->mtl_gl_sampled_dirty_mip_mask |= (uint32_t)1u << level;

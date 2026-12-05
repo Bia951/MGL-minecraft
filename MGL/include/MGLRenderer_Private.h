@@ -342,6 +342,7 @@ typedef struct MGLPlainUniformArenaCacheEntry_t {
     id<MTLComputePipelineState> _nativeTexelExpandPipeline;
     id<MTLComputePipelineState> _depthReadCopyPipeline;
     id<MTLComputePipelineState> _depthReadArrayCopyPipeline;
+    id<MTLComputePipelineState> _depthReadDirectMipPipeline[2];
     id<MTLComputePipelineState> _copyImageRowFlipPipeline;
     id<MTLComputePipelineState> _sampledCopyComputePipeline;
     id<MTLBuffer> _copyImageRowFlipSourceBuffer;
@@ -397,6 +398,9 @@ typedef struct MGLPlainUniformArenaCacheEntry_t {
     /* Native depth is opt-in and disabled for parallel encode workers.
      * Masks index fragment sampled-resource reflection, not Metal slots. */
     BOOL _nativeDepthSamplingEnabled;
+    BOOL _depthReadDirtyMipsEnabled;
+    BOOL _depthReadDirectMipEnabled;
+    BOOL _depthReadDirectMipAttempted;
     BOOL _nativeDepthReady;
     BOOL _nativeDepthBindingRejected;
     uint64_t _nativeDepthMask;

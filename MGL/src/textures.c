@@ -345,8 +345,14 @@ void mglReleaseGLSampledTextureCopy(GLMContext ctx, Texture *tex, const char *re
         if (tex->mtl_depth_read_data[orientation] && ctx && ctx->mtl_funcs.mtlDeleteMTLObj) {
             ctx->mtl_funcs.mtlDeleteMTLObj(ctx, tex->mtl_depth_read_data[orientation]);
         }
+        if (tex->mtl_depth_read_view[orientation] && ctx && ctx->mtl_funcs.mtlDeleteMTLObj) {
+            ctx->mtl_funcs.mtlDeleteMTLObj(ctx, tex->mtl_depth_read_view[orientation]);
+        }
+        tex->mtl_depth_read_view[orientation] = NULL;
+        tex->mtl_depth_read_source[orientation] = NULL;
         tex->mtl_depth_read_data[orientation] = NULL;
         tex->mtl_depth_read_version[orientation] = 0u;
+        tex->mtl_depth_read_dirty_mip_mask[orientation] = UINT32_MAX;
     }
     if (tex->mtl_depth_compare_data && ctx && ctx->mtl_funcs.mtlDeleteMTLObj) {
         ctx->mtl_funcs.mtlDeleteMTLObj(ctx, tex->mtl_depth_compare_data);
