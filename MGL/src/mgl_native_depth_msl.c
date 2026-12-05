@@ -106,7 +106,6 @@ char *mglNativeDepthMSL(GLMContext ctx, Program *program, uint64_t depth_mask, u
     mslPipelineAddStep(&pipeline, "strip_thread_const_ref", mglPatchStripThreadConstRef);
     mslPipelineAddStep(&pipeline, "rename_length_squared", mglPatchRenameLengthSquared);
     mslPipelineAddStep(&pipeline, "lower_double_types", mglPatchLowerDoubleTypes);
-    mslPipelineAddStep(&pipeline, "fix_end_portal_layer", mglPatchFixEndPortalLayer);
     mslPipelineAddStep(&pipeline, "fragcoord_origin_fix", mglPatchFragCoordOriginFix);
     mslPipelineAddStep(&pipeline, "fix_plain_struct_pointer_array", mglPatchFixPlainStructPointerArray);
     mslPipelineAddStep(&pipeline, "inject_atomic_counter_args", mglPatchInjectAtomicCounterArgs);

@@ -1043,7 +1043,6 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     applyFragmentOutputLocationIndices(pptr);
     applyMultiDimArrayUniformNames(pptr);
     alignFragmentInputLocationsToVertexOutputs(pptr);
-    mglBridgeSkippedGeometryShaderVaryings(pptr);
     mglAssignPlainUniformLocations(pptr);
     mglUnifySamplerUniformLocations(pptr);
 

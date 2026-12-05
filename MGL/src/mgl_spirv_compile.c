@@ -3910,36 +3910,6 @@ GLboolean mglPatchLowerDoubleTypes(MSLPatchContext *ctx, char **msl_ptr)
     return GL_TRUE;
 }
 
-GLboolean mglPatchFixEndPortalLayer(MSLPatchContext *ctx, char **msl_ptr)
-{
-    replace_all_substr(msl_ptr,
-                       "float4x4 end_portal_layer(thread const float& layer, thread const float& GameTime)",
-                       "float4x4 end_portal_layer(float layer, float GameTime)");
-    (void)ctx;
-    return GL_TRUE;
-}
-
-GLboolean mglPatchFullscreenFBYFlip(MSLPatchContext *ctx, char **msl_ptr)
-{
-    Program *ptr = ctx->program;
-    int stage = ctx->stage;
-    char *str_ret = *msl_ptr;
-    if (stage == _VERTEX_SHADER &&
-        strstr(str_ret, "float2 screenPos = (in.Position.xy * 2.0) - float2(1.0);") &&
-        strstr(str_ret, "out.gl_Position = float4(screenPos.x, screenPos.y, 1.0, 1.0);") &&
-        strstr(str_ret, "out.texCoord = in.Position.xy;")) {
-        fprintf(stderr,
-                "MGL MSL FULLSCREEN FIX: program=%u flips sampled framebuffer texcoord Y\n",
-                ptr->name);
-        replace_all_substr(&str_ret,
-                           "out.texCoord = in.Position.xy;",
-                           "out.texCoord = float2(in.Position.x, 1.0 - in.Position.y);");
-        ptr->spirv[_VERTEX_SHADER].mgl_injected_framebuffer_yflip = GL_TRUE;
-    }
-    *msl_ptr = str_ret;
-    return GL_TRUE;
-}
-
 GLboolean mglPatchFragCoordOriginFix(MSLPatchContext *ctx, char **msl_ptr)
 {
     applyMSLFragCoordOriginFix(ctx->stage, msl_ptr);
@@ -3997,8 +3967,7 @@ GLboolean mglPatchInjectPointSizeBuiltin(MSLPatchContext *ctx, char **msl_ptr)
      * the VS would cause GL_POINTS draws to rasterize even though the
      * (skipped) geometry shader is supposed to re-emit the vertices. */
     if (!(stage == _VERTEX_SHADER &&
-          ptr->shader_slots[_GEOMETRY_SHADER] &&
-          !mglProgramHasPassthroughGeometryShader(ptr))) {
+          ptr->shader_slots[_GEOMETRY_SHADER])) {
         mglInjectMSLPointSizeBuiltin(stage, msl_ptr, &ptr->spirv[stage]);
     }
     return GL_TRUE;
@@ -4009,23 +3978,6 @@ GLboolean mglPatchFixImage2DRectImageSize(MSLPatchContext *ctx, char **msl_ptr)
     mglFixMSLImage2DRectImageSize(msl_ptr);
     (void)ctx;
     return GL_TRUE;
-}
-
-GLboolean mglProgramHasPassthroughGeometryShader(Program *ptr)
-{
-    const char *src = (ptr && ptr->shader_slots[_GEOMETRY_SHADER])
-        ? ptr->shader_slots[_GEOMETRY_SHADER]->src
-        : NULL;
-    if (!src) {
-        return GL_FALSE;
-    }
-
-    return strstr(src, "EmitVertex()") &&
-           strstr(src, "EndPrimitive()") &&
-           strstr(src, "gl_Position = gl_in[n_vertex_index].gl_Position") &&
-           !strstr(src, "gl_PrimitiveID") &&
-           !strstr(src, "gl_Layer") &&
-           !strstr(src, "gl_ViewportIndex");
 }
 
 GLboolean mglPatchTesAsComputeKernel(MSLPatchContext *ctx, char **msl_ptr)
@@ -5620,8 +5572,6 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             mslPipelineAddStep(&pipeline, "strip_thread_const_ref", mglPatchStripThreadConstRef);
             mslPipelineAddStep(&pipeline, "rename_length_squared", mglPatchRenameLengthSquared);
             mslPipelineAddStep(&pipeline, "lower_double_types", mglPatchLowerDoubleTypes);
-            mslPipelineAddStep(&pipeline, "fix_end_portal_layer", mglPatchFixEndPortalLayer);
-            mslPipelineAddStep(&pipeline, "fullscreen_fb_yflip", mglPatchFullscreenFBYFlip);
             mslPipelineAddStep(&pipeline, "fragcoord_origin_fix", mglPatchFragCoordOriginFix);
             mslPipelineAddStep(&pipeline, "fix_plain_struct_pointer_array", mglPatchFixPlainStructPointerArray);
             mslPipelineAddStep(&pipeline, "inject_atomic_counter_args", mglPatchInjectAtomicCounterArgs);
@@ -6484,221 +6434,6 @@ void alignFragmentInputLocationsToVertexOutputs(Program *pptr)
             }
             break;
         }
-    }
-}
-GLboolean mglSpirvVaryingTypesCompatible(const SpirvResource *a,
-                                                const SpirvResource *b)
-{
-    if (!a || !b) {
-        return GL_FALSE;
-    }
-
-    if (a->gl_type != 0u && b->gl_type != 0u) {
-        return a->gl_type == b->gl_type ? GL_TRUE : GL_FALSE;
-    }
-
-    if (a->gl_array_size > 0 && b->gl_array_size > 0 &&
-        a->gl_array_size != b->gl_array_size) {
-        return GL_FALSE;
-    }
-
-    return GL_TRUE;
-}
-
-SpirvResource *mglFindVaryingByName(SpirvResourceList *list,
-                                           const char *name,
-                                           const SpirvResource *type_peer)
-{
-    if (!list || !list->list || !name || name[0] == '\0') {
-        return NULL;
-    }
-
-    for (GLuint i = 0; i < list->count; i++) {
-        SpirvResource *candidate = &list->list[i];
-        if (!candidate->name || strcmp(candidate->name, name) != 0) {
-            continue;
-        }
-        if (type_peer && !mglSpirvVaryingTypesCompatible(candidate, type_peer)) {
-            continue;
-        }
-        return candidate;
-    }
-
-    return NULL;
-}
-
-SpirvResource *mglFindVaryingByLocation(SpirvResourceList *list,
-                                               GLuint location,
-                                               const SpirvResource *type_peer)
-{
-    if (!list || !list->list) {
-        return NULL;
-    }
-
-    for (GLuint i = 0; i < list->count; i++) {
-        SpirvResource *candidate = &list->list[i];
-        if (!candidate->name || candidate->location != location) {
-            continue;
-        }
-        if (type_peer && !mglSpirvVaryingTypesCompatible(candidate, type_peer)) {
-            continue;
-        }
-        return candidate;
-    }
-
-    return NULL;
-}
-
-void mglBridgeSkippedGeometryShaderVaryings(Program *pptr)
-{
-    if (!pptr ||
-        !pptr->shader_slots[_GEOMETRY_SHADER] ||
-        !pptr->spirv[_VERTEX_SHADER].msl_str ||
-        !pptr->spirv[_FRAGMENT_SHADER].msl_str) {
-        return;
-    }
-
-    SpirvResourceList *vertex_outputs =
-        &pptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
-    SpirvResourceList *geometry_inputs =
-        &pptr->spirv_resources_list[_GEOMETRY_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
-    SpirvResourceList *geometry_outputs =
-        &pptr->spirv_resources_list[_GEOMETRY_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
-    SpirvResourceList *fragment_inputs =
-        &pptr->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
-
-    if (!vertex_outputs->list || !geometry_inputs->list ||
-        !geometry_outputs->list || !fragment_inputs->list) {
-        return;
-    }
-
-    for (GLuint f = 0; f < fragment_inputs->count; f++) {
-        SpirvResource *fs_in = &fragment_inputs->list[f];
-        SpirvResource *gs_out = NULL;
-        SpirvResource *vs_out = NULL;
-        GLuint fs_location;
-        char fs_msl_name[256] = {0};
-        char vs_msl_name[256] = {0};
-        const char *fs_name;
-        const char *vs_name;
-        char expected_vs_name[256] = {0};
-
-        if (!fs_in->name || fs_in->name[0] == '\0') {
-            continue;
-        }
-
-        fs_name = fs_in->name;
-        fs_location = fs_in->location;
-        if (mglFindMSLUserLocationForResourceName(pptr->spirv[_FRAGMENT_SHADER].msl_str,
-                                                  fs_in->name,
-                                                  &fs_location,
-                                                  fs_msl_name,
-                                                  sizeof(fs_msl_name))) {
-            fs_name = fs_msl_name[0] ? fs_msl_name : fs_in->name;
-            fs_in->location = fs_location;
-        }
-
-        gs_out = mglFindVaryingByName(geometry_outputs, fs_in->name, fs_in);
-        if (!gs_out && fs_name != fs_in->name) {
-            gs_out = mglFindVaryingByName(geometry_outputs, fs_name, fs_in);
-        }
-        if (!gs_out) {
-            gs_out = mglFindVaryingByLocation(geometry_outputs, fs_location, fs_in);
-        }
-        if (!gs_out) {
-            continue;
-        }
-
-        if (strncmp(gs_out->name, "gs_fs_", 6) == 0) {
-            snprintf(expected_vs_name, sizeof(expected_vs_name),
-                     "vs_gs_%s", gs_out->name + 6);
-        }
-
-        if (expected_vs_name[0]) {
-            vs_out = mglFindVaryingByName(vertex_outputs, expected_vs_name, fs_in);
-        }
-
-        if (!vs_out) {
-            for (GLuint g = 0; g < geometry_inputs->count; g++) {
-                SpirvResource *gs_in = &geometry_inputs->list[g];
-                if (!gs_in->name ||
-                    gs_in->location != gs_out->location ||
-                    !mglSpirvVaryingTypesCompatible(gs_in, fs_in)) {
-                    continue;
-                }
-                vs_out = mglFindVaryingByName(vertex_outputs, gs_in->name, gs_in);
-                if (vs_out) {
-                    break;
-                }
-            }
-        }
-        if (!vs_out) {
-            vs_out = mglFindVaryingByLocation(vertex_outputs, gs_out->location, fs_in);
-        }
-        if (!vs_out || !vs_out->name) {
-            continue;
-        }
-
-        vs_name = vs_out->name;
-        if (mglFindMSLUserLocationForResourceName(pptr->spirv[_VERTEX_SHADER].msl_str,
-                                                  vs_out->name,
-                                                  &vs_out->location,
-                                                  vs_msl_name,
-                                                  sizeof(vs_msl_name))) {
-            vs_name = vs_msl_name[0] ? vs_msl_name : vs_out->name;
-        }
-
-        GLboolean renamed = GL_FALSE;
-        if (strcmp(vs_name, fs_name) != 0) {
-            renamed = mglReplaceMSLIdentifier(&pptr->spirv[_FRAGMENT_SHADER].msl_str,
-                                              fs_name,
-                                              vs_name);
-            if (renamed) {
-                mglTraceLogExternal(
-                        "MGL GS SKIP IFACE NAME FIX: program=%u fragment input %s -> %s via skipped GS %s\n",
-                        pptr->name,
-                        fs_name,
-                        vs_name,
-                        gs_out->name ? gs_out->name : "(null)");
-                fs_name = vs_name;
-            }
-        }
-
-        if (vs_out->location == fs_location) {
-            if (!renamed) {
-                continue;
-            }
-            continue;
-        }
-
-        const char *location_patch_name = renamed ? vs_name : fs_in->name;
-        if (!mglReplaceMSLUserLocationForResourceName(&pptr->spirv[_FRAGMENT_SHADER].msl_str,
-                                                      location_patch_name,
-                                                      fs_location,
-                                                      vs_out->location,
-                                                      fs_msl_name,
-                                                      sizeof(fs_msl_name))) {
-            mglTraceLogExternal(
-                    "MGL GS SKIP IFACE WARNING: program=%u wanted FS %s loc %u -> %u to match VS %s but MSL pattern was not found\n",
-                    pptr->name,
-                    fs_in->name,
-                    (unsigned)fs_location,
-                    (unsigned)vs_out->location,
-                    vs_out->name);
-            continue;
-        }
-
-        mglTraceLogExternal(
-                "MGL GS SKIP IFACE FIX: program=%u align FS %s/%s loc %u -> %u to VS %s/%s via skipped GS %s\n",
-                pptr->name,
-                fs_in->name,
-                fs_name,
-                (unsigned)fs_location,
-                (unsigned)vs_out->location,
-                vs_out->name,
-                vs_name,
-                gs_out->name ? gs_out->name : "(null)");
-        fs_in->location = vs_out->location;
     }
 }
 bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_program, int stage)

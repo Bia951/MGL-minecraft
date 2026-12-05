@@ -106,9 +106,6 @@ typedef struct Spirv_t {
     void *mtl_upper_left_library;
     void *mtl_upper_left_zero_to_one_function;
     void *mtl_upper_left_zero_to_one_library;
-    GLboolean mgl_injected_framebuffer_yflip; /* true if MGL injected a
-                                               * texCoord Y-flip for sampled
-                                               * framebuffer in this shader */
     GLboolean sample_flip_attempted;
     GLuint sample_flip_resource_count;
     MGLSpirvSampleFlipResource sample_flip_resources[MGL_SPIRV_SAMPLE_FLIP_MAX_RESOURCES];

@@ -162,7 +162,6 @@ GLboolean mglReplaceMSLUserLocationForResourceName(char **msl_ptr,
                                                    GLuint desired_location,
                                                    char *matched_name,
                                                    size_t matched_name_size);
-GLboolean mglProgramHasPassthroughGeometryShader(Program *ptr);
 GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char *token);
 
 /* ---- Group B.4: MSL Uniform Buffer Packing Helpers ---- */
@@ -206,8 +205,6 @@ GLboolean mglPatchFixUnknownTextureType(MSLPatchContext *ctx, char **msl_ptr);
 GLboolean mglPatchStripThreadConstRef(MSLPatchContext *ctx, char **msl_ptr);
 GLboolean mglPatchRenameLengthSquared(MSLPatchContext *ctx, char **msl_ptr);
 GLboolean mglPatchLowerDoubleTypes(MSLPatchContext *ctx, char **msl_ptr);
-GLboolean mglPatchFixEndPortalLayer(MSLPatchContext *ctx, char **msl_ptr);
-GLboolean mglPatchFullscreenFBYFlip(MSLPatchContext *ctx, char **msl_ptr);
 GLboolean mglPatchFragCoordOriginFix(MSLPatchContext *ctx, char **msl_ptr);
 GLboolean mglPatchFixPlainStructPointerArray(MSLPatchContext *ctx, char **msl_ptr);
 GLboolean mglPatchInjectAtomicCounterArgs(MSLPatchContext *ctx, char **msl_ptr);
@@ -225,15 +222,6 @@ GLboolean mglLinkedProgramPerVertexCompatible(Program *program);
 void applyMultiDimArrayUniformNames(Program *pptr);
 void applyFragmentOutputLocationIndices(Program *pptr);
 void alignFragmentInputLocationsToVertexOutputs(Program *pptr);
-GLboolean mglSpirvVaryingTypesCompatible(const SpirvResource *a,
-                                         const SpirvResource *b);
-SpirvResource *mglFindVaryingByName(SpirvResourceList *list,
-                                    const char *name,
-                                    const SpirvResource *type_peer);
-SpirvResource *mglFindVaryingByLocation(SpirvResourceList *list,
-                                        GLuint location,
-                                        const SpirvResource *type_peer);
-void mglBridgeSkippedGeometryShaderVaryings(Program *pptr);
 void mglApplyPlainUniformInitializers(GLMContext ctx, Program *program, int stage);
 bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_program, int stage);
 

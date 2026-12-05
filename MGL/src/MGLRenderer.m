@@ -1103,7 +1103,7 @@ bool mglTraceShouldLogReplay(GLMContext traceCtx, Program *program)
 }
 
 /* Y-Flip Subsystem decision logic (mglDecideYFlipForSampledRT,
- * mglProgramHasExistingFramebufferSampleYFlip, and the MGLYFlipDecision enum)
+ * texture storage authority and the MGLYFlipDecision enum)
  * now lives in mgl_coordinate.m — see mgl_coordinate.h.  Keeping the decision
  * matrix in a dedicated module lets the VS/FS sampler-binding paths below
  * call a single unified query and makes the coordinate-compatibility
@@ -2590,11 +2590,6 @@ bool mglShouldInspectDrawCall(uint64_t drawCall, GLuint programName)
 
     if (mglIsFocusedLoadingProgram(programName)) {
         return (drawCall <= 512ull) || ((drawCall % 64ull) == 0ull);
-    }
-
-    // Keep a denser trail for active Minecraft pipeline churn without flooding.
-    if ((programName == 3u || programName == 74u) && ((drawCall % 40ull) == 0ull)) {
-        return true;
     }
 
     return ((drawCall % 128ull) == 0ull);
@@ -7706,7 +7701,6 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
 
 /* bindMTLProgram: moved to MGLRenderer+RenderPass.m */
 
-/* mglGeometryShaderIsPassthrough moved to MGLRenderer+RenderPass.m (static helper) */
 
 static bool mglShaderSourceContainsAny(const char *src, const char *const *needles, size_t count)
 {

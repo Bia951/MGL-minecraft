@@ -135,7 +135,6 @@ static inline const char *mglYFlipDecisionName(MGLYFlipDecision decision)
     switch (decision) {
         case MGL_YFLIP_USE_ORIGINAL: return "original";
         case MGL_YFLIP_USE_SAMPLED_COPY: return "sampled-copy";
-        case MGL_YFLIP_USE_ORIGINAL_AND_INJECT: return "original-inject";
         default: return "unknown";
     }
 }
