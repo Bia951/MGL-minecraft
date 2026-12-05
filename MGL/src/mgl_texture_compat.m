@@ -9,15 +9,13 @@
  * semantics to Metal:
  *   - Pixel format classification (depth/stencil, packed, data-kind).
  *   - Mipmap level dimension computation.
- *   - Sampled texture view creation for base_level > 0.
+ *   - Sampled texture views for restricted mip ranges.
  *   - GL swizzle → Metal swizzle mapping (single-channel R8 expansion).
  *   - RGB → RGBA channel expansion for formats Metal does not support
  *     natively.
  *
- * The helpers here are pure: they do not touch the renderer ivar, the
- * command buffer, or the render encoder.  This makes them testable in
- * isolation and lets the texture-upload paths in MGLRenderer.m / MGLTextures.m
- * call them without dragging in renderer-internal state.
+ * These helpers do not touch the command buffer or render encoder.
+ * Sampled mip views are cached on the GL texture that owns the Metal storage.
  *
  * External dependencies:
  *   - numComponentsForFormat / sizeForInternalFormat (pixel_utils.c) for
@@ -28,10 +26,14 @@
 #import "mgl_texture_compat.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #import "mgl_trace_log.h"
+#import "mgl_frame_activity.h"
+
+extern BOOL mglEnvFlagEnabled(const char *name);
 
 /* GL format introspection helpers implemented in pixel_utils.c.  Declared
  * here so this module does not need to include the full MGLRenderer private
@@ -112,11 +114,36 @@ NSUInteger mglMetalTextureLevelDimension(NSUInteger base, NSUInteger level)
     return MAX((NSUInteger)1u, value);
 }
 
+/* Reuse a bounded set of ranges for the original storage. Mirrors may
+ * be replaced independently and retain the ordinary view creation path. */
+enum { kSampledMipViewSlots = 4 };
+
+@interface MGLSampledMipViewCache : NSObject {
+@public
+    id<MTLTexture> source;
+    id<MTLTexture> views[kSampledMipViewSlots];
+    NSRange ranges[kSampledMipViewSlots];
+    NSUInteger nextSlot;
+}
+@end
+@implementation MGLSampledMipViewCache
+@end
+
+static BOOL mglSampledMipViewCacheEnabled(void)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        enabled = !mglEnvFlagEnabled("MGL_DISABLE_SAMPLED_MIP_VIEW_CACHE") &&
+            !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+    });
+    return enabled;
+}
+
 id<MTLTexture> mglSampledTextureViewForBaseLevel(Texture *ptr,
                                                  id<MTLTexture> texture)
 {
     if (!ptr || !texture) return texture;
-    if (ptr->params.base_level == 0u) return texture;
     if (ptr->mipmap_levels == 0u) return texture;
     if (ptr->params.base_level >= ptr->mipmap_levels) return texture;
 
@@ -134,6 +161,10 @@ id<MTLTexture> mglSampledTextureViewForBaseLevel(Texture *ptr,
 
     NSUInteger levelCount = maxLevel - baseLevel + 1u;
     if (levelCount == 0u) return texture;
+    /* MAX_LEVEL also restricts implicit LOD/gather when BASE_LEVEL is zero.
+     * A depth pyramid can sample mip 0 while rendering mip 1 of the same
+     * object; exposing the full texture would gather the unwritten mip 1. */
+    if (baseLevel == 0u && levelCount == texture.mipmapLevelCount) return texture;
 
     NSUInteger sliceCount = texture.arrayLength;
     if (texture.textureType == MTLTextureTypeCube ||
@@ -141,11 +172,40 @@ id<MTLTexture> mglSampledTextureViewForBaseLevel(Texture *ptr,
         sliceCount = texture.arrayLength * 6u;
     }
 
+    NSRange levels = NSMakeRange(baseLevel, levelCount);
+    BOOL originalBacking = texture == (__bridge id<MTLTexture>)ptr->mtl_data;
+    uint64_t auditFrame = originalBacking ? mglBufferSyncAuditFrame() : 0u;
+    MGLSampledMipViewCache *cache = nil;
+    if (originalBacking && mglSampledMipViewCacheEnabled()) {
+        cache = (__bridge MGLSampledMipViewCache *)ptr->mtl_sampled_mip_view_cache;
+        if (cache && cache->source == texture) {
+            for (NSUInteger slot = 0; slot < kSampledMipViewSlots; ++slot) {
+                if (cache->views[slot] && NSEqualRanges(cache->ranges[slot], levels)) {
+                    if (auditFrame) fprintf(stderr, "MGL SAMPLE MIP VIEW frame=%llu hit=1\n",
+                                            (unsigned long long)auditFrame);
+                    return cache->views[slot];
+                }
+            }
+        } else {
+            if (ptr->mtl_sampled_mip_view_cache) CFRelease(ptr->mtl_sampled_mip_view_cache);
+            cache = [MGLSampledMipViewCache new];
+            cache->source = texture;
+            ptr->mtl_sampled_mip_view_cache = (void *)CFBridgingRetain(cache);
+        }
+    }
+
     id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
                                                            textureType:texture.textureType
-                                                                levels:NSMakeRange(baseLevel, levelCount)
+                                                                levels:levels
                                                                 slices:NSMakeRange(0, sliceCount)];
     if (levelView) {
+        if (auditFrame) fprintf(stderr, "MGL SAMPLE MIP VIEW frame=%llu hit=0\n",
+                                (unsigned long long)auditFrame);
+        if (cache) {
+            cache->views[cache->nextSlot] = levelView;
+            cache->ranges[cache->nextSlot] = levels;
+            cache->nextSlot = (cache->nextSlot + 1u) % kSampledMipViewSlots;
+        }
         static uint64_t s_sampledBaseViewTraceCount = 0;
         uint64_t hit = ++s_sampledBaseViewTraceCount;
         if (hit <= 256ull || (hit % 1024ull) == 0ull) {

@@ -8,6 +8,24 @@
 #import "MGLRenderer+PipelineCache_Private.h"
 #import "mgl_spirv_sample_flip.h"
 
+static void mglRenderPassAttachmentExtent(MTLRenderPassDescriptor *pass,
+                                          NSUInteger *width, NSUInteger *height)
+{
+    *width = *height = 0u;
+    for (NSUInteger i = 0; i < MAX_COLOR_ATTACHMENTS + 2u; ++i) {
+        MTLRenderPassAttachmentDescriptor *attachment = i < MAX_COLOR_ATTACHMENTS
+            ? pass.colorAttachments[i]
+            : (i == MAX_COLOR_ATTACHMENTS ? pass.depthAttachment : pass.stencilAttachment);
+        id<MTLTexture> texture = attachment.texture;
+        if (!texture) continue;
+        NSUInteger level = MIN(attachment.level, (NSUInteger)63u);
+        NSUInteger w = MAX((NSUInteger)1u, texture.width >> level);
+        NSUInteger h = MAX((NSUInteger)1u, texture.height >> level);
+        *width = *width ? MIN(*width, w) : w;
+        *height = *height ? MIN(*height, h) : h;
+    }
+}
+
 @implementation MGLEarlyPipelineCacheEntry
 @end
 
@@ -715,6 +733,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
             // data to the new one after releasing tex->mtl_data.
             __strong id<MTLTexture> oldTexture = existingTexture;
 
+            mglSafeReleaseMetalObj(&tex->mtl_sampled_mip_view_cache);
             mglSafeReleaseMetalObj((void **)&tex->mtl_data);
             [self releaseGLSampledRenderTargetCopyForTexture:tex];
 
@@ -795,6 +814,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         if (tex->mtl_data)
         {
             if (textureNeedsRebuild) {
+                mglSafeReleaseMetalObj(&tex->mtl_sampled_mip_view_cache);
                 mglSafeReleaseMetalObj((void **)&tex->mtl_data);
                 [self releaseGLSampledRenderTargetCopyForTexture:tex];
             }
@@ -1626,8 +1646,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                 }
 
                 if (passTexture) {
-                    passWidth = passTexture.width;
-                    passHeight = passTexture.height;
+                    mglRenderPassAttachmentExtent(_renderPassDescriptor, &passWidth, &passHeight);
                     _renderPassDescriptor.renderTargetWidth = passWidth;
                     _renderPassDescriptor.renderTargetHeight = passHeight;
                     NSLog(@"MGL INFO: Resolved render pass size from attachment %lux%lu (rtw/rth were unset)",
@@ -2791,8 +2810,8 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         }
 
         if (sizeTex) {
-            NSUInteger texWidth = sizeTex.width;
-            NSUInteger texHeight = sizeTex.height;
+            NSUInteger texWidth, texHeight;
+            mglRenderPassAttachmentExtent(_renderPassDescriptor, &texWidth, &texHeight);
             if (_renderPassDescriptor.renderTargetWidth == 0 ||
                 _renderPassDescriptor.renderTargetHeight == 0 ||
                 _renderPassDescriptor.renderTargetWidth > texWidth ||
