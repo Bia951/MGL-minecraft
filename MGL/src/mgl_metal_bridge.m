@@ -262,12 +262,13 @@ void mtlBufferSubData(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t siz
     }
 }
 
-bool mtlCopyBufferToSharedReadMap(GLMContext ctx, Buffer *src, Buffer *dst,
-                                  size_t srcOffset, size_t dstOffset, size_t size) {
+bool mtlCopyBufferRange(GLMContext ctx, Buffer *src, Buffer *dst,
+                        size_t srcOffset, size_t dstOffset, size_t size, bool snapshotUpload) {
     @autoreleasepool {
         id<MGLMetalBridgeTarget> target = mglBridgeTarget(ctx, __func__);
-        return target && [target mtlCopyBufferToSharedReadMap:ctx source:src destination:dst
-                                    sourceOffset:srcOffset destinationOffset:dstOffset size:size];
+        return target && [target mtlCopyBufferRange:ctx source:src destination:dst
+                                        sourceOffset:srcOffset destinationOffset:dstOffset size:size
+                                       snapshotUpload:snapshotUpload];
     }
 }
 
