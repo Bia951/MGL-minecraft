@@ -147,6 +147,10 @@ void mglMarkTextureLevelRenderTargetWrittenImpl(Texture *tex,
 // === GL sampled render target copy management ===
 - (BOOL)textureCanUseGLSampledRenderTargetCopy:(Texture *)tex
                                         source:(id<MTLTexture>)source;
+- (BOOL)copyComputeImageFromTexture:(id<MTLTexture>)source
+                              level:(NSUInteger)sourceLevel
+                          toTexture:(id<MTLTexture>)destination
+                              level:(NSUInteger)destinationLevel;
 - (void)releaseGLSampledRenderTargetCopyForTexture:(Texture *)tex;
 - (BOOL)updateGLSampledRenderTargetCopyForTexture:(Texture *)tex
                                            source:(id<MTLTexture>)source

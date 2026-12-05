@@ -16,6 +16,9 @@ extern "C" {
 typedef struct MGLSpirvSampleFlipResource {
     uint32_t resource_id;
     uint32_t spec_id;
+    uint32_t sample_ops;
+    uint32_t fetch_ops;
+    uint32_t storage_ops;
 } MGLSpirvSampleFlipResource;
 
 typedef struct MGLSpirvSampleFlipStats {
@@ -26,9 +29,10 @@ typedef struct MGLSpirvSampleFlipStats {
     uint32_t rewritten_fetch_ops;
 } MGLSpirvSampleFlipStats;
 
-/* Inline opaque sampler functions, then conditionally transform supported
- * 2D non-array, non-multisampled sampled-image coordinates. On success,
- * *out_words is malloc-owned and resource metadata maps original resource
+/* Inline functions that take opaque images, then transform supported
+ * 2D non-array, non-multisampled image coordinates. For compute modules,
+ * the transform handles storage images. For graphics, it handles samplers.
+ * On success, *out_words is malloc-owned and metadata maps original resource
  * variable IDs to SPIR-V specialization IDs. On failure, outputs are cleared
  * and no transformed metadata is published. */
 bool mglTransformSPIRVSampleFlip(const uint32_t *words,

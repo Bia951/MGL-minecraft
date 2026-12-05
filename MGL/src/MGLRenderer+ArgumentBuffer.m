@@ -75,8 +75,9 @@ static NSUInteger mglABSizeConstantCapacity(Program *program, int stage)
     if (!program || stage < 0 || stage >= _MAX_SHADER_TYPES) {
         return nil;
     }
-    Shader *shader = program->shader_slots[stage];
-    return shader ? (__bridge id<MTLFunction>)shader->mtl_data.function : nil;
+    /* The linked program owns the Metal function and argument-buffer layout.
+     * Its attached GL shader object can be shared by several programs. */
+    return (__bridge id<MTLFunction>)program->spirv[stage].mtl_function;
 }
 
 - (bool)bindArgumentBuffersForProgram:(Program *)program
