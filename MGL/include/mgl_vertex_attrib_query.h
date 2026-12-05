@@ -5,15 +5,14 @@
  * Vertex Attrib Query Subsystem.
  *
  * Read-only queries over a Program's SPIR-V stage-input resources and
- * VertexArray attribute state.  Used by the per-draw attribute-binding path
- * to decide which vertex attributes need binding, which are color inputs,
- * and which use current-value fallbacks.
+ * VertexArray attribute state. Used by per-draw attribute binding and
+ * current-value fallback handling.
  *
  * All functions are pure (take Program* and VertexArray* params, no self/ivar).
  *
  * Dependencies: glm_context.h (Program, SpirvResource, SpirvResourceList,
  * VertexArray, MAX_ATTRIBS, _VERTEX_SHADER) + spirv_cross_c.h
- * (SPVC_RESOURCE_TYPE_STAGE_INPUT) + <strings.h> (strcasecmp).
+ * (SPVC_RESOURCE_TYPE_STAGE_INPUT).
  */
 
 #ifndef MGL_VERTEX_ATTRIB_QUERY_H
@@ -43,9 +42,9 @@ BOOL mglRendererProgramUsesVertexAttrib(Program *program, GLuint attribute);
 SpirvResource *mglRendererProgramVertexAttribResource(Program *program,
                                                        GLuint attribute);
 
-/* Returns true if the vertex attrib at `attribIndex` is a color input
- * (name starts with "gl_Color" or matches a color-input heuristic). */
-bool mglRendererVertexAttribIsColorInput(Program *program, GLuint attribute);
+/* Number of GL vertex attribute locations occupied by a reflected input,
+ * including array elements. Returns zero when the reflected type is unknown. */
+GLuint mglVertexAttribLocationSpan(const SpirvResource *resource);
 
 /* Returns true if the vertex attrib at `attribIndex` uses the current-value
  * fallback (no bound vertex buffer, relies on ctx current attrib state). */

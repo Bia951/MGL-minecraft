@@ -38,6 +38,7 @@
 #include "mgl_safety.h"
 #include "mgl_buffer_slots.h"
 #include "mgl_ir_postprocess.h"
+#include "mgl_vertex_attrib_query.h"
 #include "msl_patch_pipeline.h"
 #include "mgl_metal_ref.h"
 #include "mgl_uniform_reflection.h"
@@ -110,11 +111,19 @@ static GLboolean mglSetProgramAttribName(Program *program, GLuint index, const c
         return GL_FALSE;
     }
 
-    mglFreeProgramAttribName(program, index, "replace");
-    program->attrib_location_names[index] = strdup(name);
-    if (!program->attrib_location_names[index]) {
+    char *replacement = strdup(name);
+    if (!replacement) {
         return GL_FALSE;
     }
+    /* A later binding for the same name replaces its previous location. */
+    for (GLuint old_index = 0; old_index < MAX_ATTRIBS; old_index++) {
+        if (old_index != index && program->attrib_location_names[old_index] &&
+            strcmp(program->attrib_location_names[old_index], name) == 0) {
+            mglFreeProgramAttribName(program, old_index, "rebind");
+        }
+    }
+    mglFreeProgramAttribName(program, index, "replace");
+    program->attrib_location_names[index] = replacement;
     program->attrib_location_name_owned[index] = GL_TRUE;
     return GL_TRUE;
 }
@@ -1031,7 +1040,6 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
         }
     }
 
-    applyVertexInputLocations(pptr);
     applyFragmentOutputLocationIndices(pptr);
     applyMultiDimArrayUniformNames(pptr);
     alignFragmentInputLocationsToVertexOutputs(pptr);
@@ -1400,23 +1408,34 @@ void mglGetActiveAttrib(GLMContext ctx, GLuint program, GLuint index, GLsizei bu
     }
 
     if (size) {
-        *size = 1;
+        *size = res->is_array && res->gl_array_size > 0
+            ? res->gl_array_size
+            : 1;
     }
     if (type) {
         *type = mglProgramActiveAttribType(res);
     }
 
     const char *src = res->name ? res->name : "";
-    GLsizei src_len = (GLsizei)strlen(src);
-    if (length) {
-        *length = src_len;
-    }
+    GLsizei base_len = (GLsizei)strlen(src);
+    GLboolean append_array_zero = res->is_array && strchr(src, '[') == NULL;
+    GLsizei src_len = base_len + (append_array_zero ? 3 : 0);
     if (name && bufSize > 0) {
         GLsizei copy_len = src_len < (bufSize - 1) ? src_len : (bufSize - 1);
-        if (copy_len > 0) {
-            memcpy(name, src, (size_t)copy_len);
+        GLsizei base_copy_len = copy_len < base_len ? copy_len : base_len;
+        if (base_copy_len > 0) {
+            memcpy(name, src, (size_t)base_copy_len);
+        }
+        if (append_array_zero && copy_len > base_len) {
+            static const char suffix[] = "[0]";
+            memcpy(name + base_len, suffix, (size_t)(copy_len - base_len));
         }
         name[copy_len] = '\0';
+        if (length) {
+            *length = copy_len;
+        }
+    } else if (length) {
+        *length = 0;
     }
 }
 
@@ -1555,7 +1574,7 @@ GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
         }
     }
 
-    /* Array element query: "foo[N]" should resolve to location(foo) + N.
+    /* Array elements advance by the location span of the element type.
      * Per the GL spec, glGetAttribLocation accepts "foo[0]" (equivalent to
      * "foo") and "foo[N]" for the Nth element of an array attribute. */
     const char *bracket = strrchr(name, '[');
@@ -1564,15 +1583,20 @@ GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
         size_t base_len = (size_t)(bracket - name);
         char *endp = NULL;
         long idx = strtol(bracket + 1, &endp, 10);
-        if (endp && *endp == ']' && idx >= 0)
+        if (endp && *endp == ']' && endp[1] == '\0' && idx >= 0)
         {
             for (GLuint i = 0; vertex_inputs->list && i < vertex_inputs->count; i++)
             {
                 const char *str = vertex_inputs->list[i].name;
-                if (str && strlen(str) == base_len &&
+                SpirvResource *resource = &vertex_inputs->list[i];
+                if (resource->is_array && idx < resource->gl_array_size &&
+                    str && strlen(str) == base_len &&
                     !strncmp(str, name, base_len))
                 {
-                    return (GLint)vertex_inputs->list[i].location + (GLint)idx;
+                    GLuint span = mglVertexAttribLocationSpan(resource);
+                    if (!span || resource->gl_array_size <= 0) return -1;
+                    return (GLint)resource->location +
+                        (GLint)idx * (GLint)(span / (GLuint)resource->gl_array_size);
                 }
             }
         }

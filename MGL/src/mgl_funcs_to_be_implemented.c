@@ -1131,56 +1131,10 @@ static SpirvResource *mgl_program_resource_find_by_name(Program *pptr, const int
 
 static GLint mgl_program_resource_gl_type(const SpirvResource *res, int res_type)
 {
+	(void)res_type;
 	if (!res)
 		return 0;
-
-	if (res->gl_type != 0)
-		return (GLint)res->gl_type;
-
-	if (res_type == SPVC_RESOURCE_TYPE_STAGE_INPUT)
-	{
-		const char *name = res->name;
-		if (!name || !name[0])
-			return GL_FLOAT;
-		if (!strcmp(name, "Position") || !strcmp(name, "Normal"))
-			return GL_FLOAT_VEC3;
-		if (!strcmp(name, "Color"))
-			return GL_FLOAT_VEC4;
-		if (!strcmp(name, "UV") || !strcmp(name, "UV0") ||
-		    !strcmp(name, "TexCoord") || !strcmp(name, "texCoord"))
-			return GL_FLOAT_VEC2;
-		if (!strcmp(name, "UV1") || !strcmp(name, "UV2"))
-			return GL_INT_VEC2;
-		if (strstr(name, "Color"))
-			return GL_FLOAT_VEC4;
-		if (strstr(name, "UV") || strstr(name, "TexCoord") || strstr(name, "texCoord"))
-			return GL_FLOAT_VEC2;
-		if (strstr(name, "Normal"))
-			return GL_FLOAT_VEC3;
-		return GL_FLOAT_VEC4;
-	}
-
-	if (res_type == SPVC_RESOURCE_TYPE_SAMPLED_IMAGE ||
-	    res_type == SPVC_RESOURCE_TYPE_SEPARATE_IMAGE)
-	{
-		switch (res->image_dim)
-		{
-			case 0: return res->image_arrayed ? GL_SAMPLER_1D_ARRAY : GL_SAMPLER_1D;
-			case 1: return res->image_arrayed ? GL_SAMPLER_2D_ARRAY : GL_SAMPLER_2D;
-			case 2: return GL_SAMPLER_3D;
-			case 3: return res->image_arrayed ? GL_SAMPLER_CUBE_MAP_ARRAY : GL_SAMPLER_CUBE;
-			case 5: return GL_INT_SAMPLER_BUFFER;
-			default: return GL_SAMPLER_2D;
-		}
-	}
-
-	if (res_type == SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS)
-		return GL_SAMPLER_2D;
-
-	if (res_type == SPVC_RESOURCE_TYPE_STORAGE_IMAGE)
-		return (res->image_dim == 5) ? GL_INT_IMAGE_BUFFER : GL_INT_IMAGE_2D;
-
-	return 0;
+	return (GLint)res->gl_type;
 }
 
 static GLboolean mgl_program_resource_names_match(const char *resource_name, const char *query_name)
@@ -4587,7 +4541,7 @@ void mglGetProgramResourceiv(GLMContext ctx, GLuint program, GLenum programInter
 			case GL_ARRAY_SIZE:
 				params[out_idx++] = (res_type == SPVC_RESOURCE_TYPE_STAGE_INPUT ||
 				             res_type == SPVC_RESOURCE_TYPE_STAGE_OUTPUT)
-					? (res->gl_array_size > 0 ? res->gl_array_size : 1)
+					? (res->is_array && res->gl_array_size > 0 ? res->gl_array_size : 1)
 					: 1;
 				break;
 			case GL_OFFSET: params[out_idx++] = -1; break;

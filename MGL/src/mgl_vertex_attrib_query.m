@@ -14,7 +14,97 @@
 
 #import "spirv_cross_c.h"   /* SPVC_RESOURCE_TYPE_STAGE_INPUT */
 
-#include <strings.h>        /* strcasecmp */
+static GLuint mglVertexAttribTypeLocationSpan(GLuint type)
+{
+    switch (type) {
+        case GL_FLOAT:
+        case GL_FLOAT_VEC2:
+        case GL_FLOAT_VEC3:
+        case GL_FLOAT_VEC4:
+        case GL_INT:
+        case GL_INT_VEC2:
+        case GL_INT_VEC3:
+        case GL_INT_VEC4:
+        case GL_UNSIGNED_INT:
+        case GL_UNSIGNED_INT_VEC2:
+        case GL_UNSIGNED_INT_VEC3:
+        case GL_UNSIGNED_INT_VEC4:
+        case GL_BOOL:
+        case GL_BOOL_VEC2:
+        case GL_BOOL_VEC3:
+        case GL_BOOL_VEC4:
+        case GL_DOUBLE:
+        case GL_DOUBLE_VEC2:
+            return 1u;
+        case GL_DOUBLE_VEC3:
+        case GL_DOUBLE_VEC4:
+            return 2u;
+        case GL_FLOAT_MAT2: return 2u;
+        case GL_FLOAT_MAT3: return 3u;
+        case GL_FLOAT_MAT4: return 4u;
+        case GL_FLOAT_MAT2x3: return 2u;
+        case GL_FLOAT_MAT2x4: return 2u;
+        case GL_FLOAT_MAT3x2: return 3u;
+        case GL_FLOAT_MAT3x4: return 3u;
+        case GL_FLOAT_MAT4x2: return 4u;
+        case GL_FLOAT_MAT4x3: return 4u;
+        case GL_DOUBLE_MAT2:
+        case GL_DOUBLE_MAT3:
+        case GL_DOUBLE_MAT4:
+        case GL_DOUBLE_MAT2x3:
+        case GL_DOUBLE_MAT2x4:
+        case GL_DOUBLE_MAT3x2:
+        case GL_DOUBLE_MAT3x4:
+        case GL_DOUBLE_MAT4x2:
+        case GL_DOUBLE_MAT4x3:
+            break;
+        default:
+            return 0u;
+    }
+
+    GLuint columns = 1u;
+    GLuint rows = 1u;
+    switch (type) {
+        case GL_DOUBLE_VEC2: columns = 1u; rows = 2u; break;
+        case GL_DOUBLE_VEC3: columns = 1u; rows = 3u; break;
+        case GL_DOUBLE_VEC4: columns = 1u; rows = 4u; break;
+        case GL_DOUBLE_MAT2: columns = 2u; rows = 2u; break;
+        case GL_DOUBLE_MAT3: columns = 3u; rows = 3u; break;
+        case GL_DOUBLE_MAT4: columns = 4u; rows = 4u; break;
+        case GL_DOUBLE_MAT2x3: columns = 2u; rows = 3u; break;
+        case GL_DOUBLE_MAT2x4: columns = 2u; rows = 4u; break;
+        case GL_DOUBLE_MAT3x2: columns = 3u; rows = 2u; break;
+        case GL_DOUBLE_MAT3x4: columns = 3u; rows = 4u; break;
+        case GL_DOUBLE_MAT4x2: columns = 4u; rows = 2u; break;
+        case GL_DOUBLE_MAT4x3: columns = 4u; rows = 3u; break;
+        default: return 0u;
+    }
+    return columns * (rows > 2u ? 2u : 1u);
+}
+
+GLuint mglVertexAttribLocationSpan(const SpirvResource *resource)
+{
+    if (!resource) return 0u;
+    GLuint typeSpan = mglVertexAttribTypeLocationSpan(resource->gl_type);
+    if (typeSpan == 0u) return 0u;
+    GLuint arraySize = resource->gl_array_size > 0 ? (GLuint)resource->gl_array_size : 1u;
+    if (arraySize > UINT32_MAX / typeSpan) return 0u;
+    return typeSpan * arraySize;
+}
+
+static BOOL mglVertexAttribResourceCoversLocation(const SpirvResource *resource,
+                                                   GLuint attribute)
+{
+    if (!resource || resource->location == 0xffffffffu) {
+        return NO;
+    }
+    if (attribute == resource->location) return YES;
+    if (attribute < resource->location) return NO;
+    GLuint span = mglVertexAttribLocationSpan(resource);
+    return span > 0u && (uint64_t)attribute < (uint64_t)resource->location + span
+        ? YES : NO;
+}
+
 
 BOOL mglRendererProgramUsesVertexAttrib(Program *program, GLuint attribute)
 {
@@ -32,24 +122,7 @@ BOOL mglRendererProgramUsesVertexAttrib(Program *program, GLuint attribute)
     }
 
     for (GLuint i = 0; i < inputs->count; i++) {
-        GLuint location = inputs->list[i].location;
-        if (location == attribute) {
-            return YES;
-        }
-
-        /* Array stage inputs occupy consecutive locations.  SPIRV-Cross
-         * reflects only the base location, but the generated MSL flattens
-         * the array into individual [[attribute(N)]] inputs at locations
-         * [base, base + array_size - 1]. */
-        if (inputs->list[i].gl_array_size > 1 &&
-            attribute >= location &&
-            attribute < location + (GLuint)inputs->list[i].gl_array_size) {
-            return YES;
-        }
-
-        if (location == 0xffffffffu && i == attribute) {
-            return YES;
-        }
+        if (mglVertexAttribResourceCoversLocation(&inputs->list[i], attribute)) return YES;
     }
 
     return NO;
@@ -68,38 +141,12 @@ SpirvResource *mglRendererProgramVertexAttribResource(Program *program, GLuint a
     }
 
     for (GLuint i = 0; i < inputs->count; i++) {
-        GLuint location = inputs->list[i].location;
-        if (location == attribute) {
-            return &inputs->list[i];
-        }
-
-        /* Array stage inputs span consecutive locations (see
-         * mglRendererProgramUsesVertexAttrib). */
-        if (inputs->list[i].gl_array_size > 1 &&
-            attribute >= location &&
-            attribute < location + (GLuint)inputs->list[i].gl_array_size) {
-            return &inputs->list[i];
-        }
-
-        if (location == 0xffffffffu && i == attribute) {
+        if (mglVertexAttribResourceCoversLocation(&inputs->list[i], attribute)) {
             return &inputs->list[i];
         }
     }
 
     return NULL;
-}
-
-bool mglRendererVertexAttribIsColorInput(Program *program, GLuint attribute)
-{
-    SpirvResource *resource = mglRendererProgramVertexAttribResource(program, attribute);
-    const char *name = resource ? resource->name : NULL;
-    return name &&
-           (strcasecmp(name, "Color") == 0 ||
-            strcasecmp(name, "a_Color") == 0 ||
-            strcasecmp(name, "in_Color") == 0 ||
-            strcasecmp(name, "vertColor") == 0 ||
-           strcasecmp(name, "vertexColor") == 0 ||
-           strcasecmp(name, "VertColor") == 0);
 }
 
 BOOL mglRendererVertexAttribUsesCurrentValue(VertexArray *vao, GLuint attribute)
