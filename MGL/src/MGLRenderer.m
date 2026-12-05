@@ -3936,6 +3936,29 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                 if (skippedResource) continue;
 
                 if (spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
+                    resource->name && strcmp(resource->name, "mgl_DepthRange") == 0) {
+                    const float depthRange[4] = {
+                        (float)ctx->state.var.depth_range[0],
+                        (float)ctx->state.var.depth_range[1],
+                        (float)(ctx->state.var.depth_range[1] - ctx->state.var.depth_range[0]), 0.0f
+                    };
+                    GLintptr offset = 0;
+                    Buffer *stateBuffer = [self packedStructBufferWithData:depthRange
+                        size:sizeof(depthRange) snapshotKey:nil immutableBytes:nil offset:&offset];
+                    if (!stateBuffer || buffer_map->count >= MAX_MAPPED_BUFFERS) return false;
+                    BufferMap *entry = &buffer_map->buffers[buffer_map->count++];
+                    bzero(entry, sizeof(*entry));
+                    entry->resource_type = (GLuint)spvc_type;
+                    entry->resource_index = (GLuint)i;
+                    entry->metal_binding_index = mglMetalResourceSlotForElement(resource, 0);
+                    entry->has_metal_binding = GL_TRUE;
+                    entry->buf = stateBuffer;
+                    entry->offset = offset;
+                    entry->size = sizeof(depthRange);
+                    continue;
+                }
+
+                if (spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
                     getenv("MGL_DEBUG_STRUCT_PACK")) {
                     NSLog(@"MGL STRUCTCHECK program=%u stage=%d name=%s ubo_members=%p count=%u req_size=%lu samplerLike=%d unifLoc=%d",
                           (unsigned)program->name, stage,
