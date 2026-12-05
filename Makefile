@@ -394,9 +394,9 @@ compile-pkgdeps:
 
 	@echo "use /external/.sh"
 
-# Benchmark target — builds the comprehensive MGL translation-overhead benchmark.
+# Benchmark target: generic GL workloads with checked output and completion timing.
 # Depends on libmgl.dylib and libglfw.dylib being built first (run `make lib`).
-bench: $(build_dir)/libmgl.dylib $(build_dir)/libglfw.dylib
+bench: benchmark/mgl_benchmark.c $(build_dir)/libmgl.dylib $(build_dir)/libglfw.dylib
 	$(APPLE_CLANG) -Wall -gfull -O2 -arch $(shell uname -m) \
 		-I./external/glfw/include \
 		-IMGL/include -IMGL/include/GL \
@@ -407,24 +407,29 @@ bench: $(build_dir)/libmgl.dylib $(build_dir)/libglfw.dylib
 		-framework Cocoa -framework CoreFoundation -framework CoreGraphics \
 		-framework IOKit -framework Foundation -framework QuartzCore \
 		-framework Metal -framework OpenGL \
+		-Wl,-rpath,@executable_path \
 		-o $(build_dir)/mgl_benchmark
 	@echo "✅ Benchmark built: $(build_dir)/mgl_benchmark"
 
 # System Apple OpenGL benchmark target — compiles the same benchmark source
 # with -D__MGL_BENCHMARK_SYSTEM_GL__ and links against the system OpenGL
-# framework via brew's GLFW (no MGL dependency).  Requires `brew install glfw`.
+# framework via native GLFW (no MGL dependency). Override system_glfw_prefix
+# for an installation outside Homebrew. Do not use MGL's GLFW for this target.
+system_glfw_prefix ?= $(shell brew --prefix glfw 2>/dev/null)
 bench-system: benchmark/mgl_benchmark.c
+	@test -f "$(system_glfw_prefix)/include/GLFW/glfw3.h" -a -f "$(system_glfw_prefix)/lib/libglfw.dylib" || { echo "Set system_glfw_prefix to a native GLFW installation (not MGL GLFW)."; exit 1; }
+	@mkdir -p $(build_dir)
 	$(APPLE_CLANG) -Wall -gfull -O2 -arch $(shell uname -m) \
-		-I$(shell brew --prefix glfw)/include \
+		-I"$(system_glfw_prefix)/include" \
 		-IMGL/include -IMGL/include/GL \
 		-D__MGL_BENCHMARK_SYSTEM_GL__ \
 		-isysroot $(SDK_ROOT) \
 		benchmark/mgl_benchmark.c \
-		-L$(shell brew --prefix glfw)/lib -lglfw \
+		-L"$(system_glfw_prefix)/lib" -lglfw \
 		-framework Cocoa -framework CoreFoundation -framework CoreGraphics \
 		-framework IOKit -framework Foundation -framework QuartzCore \
 		-framework OpenGL \
-		-Wl,-rpath,$(shell brew --prefix glfw)/lib \
+		-Wl,-rpath,"$(system_glfw_prefix)/lib" \
 		-o $(build_dir)/mgl_benchmark_system
 	@echo "✅ System OpenGL benchmark built: $(build_dir)/mgl_benchmark_system"
 
