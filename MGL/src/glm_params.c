@@ -449,6 +449,12 @@ void getMacOSDefaults(GLMContext glm_ctx)
         glm_ctx->state.var.max_shader_storage_buffer_bindings = MAX_BINDABLE_BUFFERS;
     }
     glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT,&glm_ctx->state.var.shader_storage_buffer_offset_alignment);
+    /* Apple's OpenGL context has no SSBOs and returns zero. Metal buffer
+     * offsets support 16-byte alignment for the formats exposed by MGL. */
+    if (glm_ctx->state.var.shader_storage_buffer_offset_alignment == 0 ||
+        glm_ctx->state.var.shader_storage_buffer_offset_alignment > 4096) {
+        glm_ctx->state.var.shader_storage_buffer_offset_alignment = 16;
+    }
     glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT,&glm_ctx->state.var.texture_buffer_offset_alignment);
     if (glm_ctx->state.var.texture_buffer_offset_alignment == 0 ||
         glm_ctx->state.var.texture_buffer_offset_alignment == 0x01010101 ||
