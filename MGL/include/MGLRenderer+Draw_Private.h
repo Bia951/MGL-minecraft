@@ -101,6 +101,21 @@ static const BOOL kMGLDrawSubmitDiagnostics = NO;
 /* === Draw binding/validation constants === */
 static const BOOL kMGLVerboseBindLogs = NO;
 static const NSUInteger kMGLMinimumStageBindingSize = 256;
+/* Only mapShaderBufferResourcesToBufferMap may opt a direct VS/FS plain
+ * uniform into this path. Recheck ownership and bounds because public buffer
+ * lookup can revoke CPU-only storage after the map was built. Do not clear
+ * dirty bits: a subsequent consumer may still need the Metal backing. */
+static inline NSUInteger mglInlinePlainUniformSize(const BufferMap *map, const Buffer *buffer)
+{
+    if (!map || !buffer || !map->inline_uniform_size ||
+        map->attribute_mask || map->resource_type != SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT ||
+        map->offset != 0 || !buffer->plain_uniform_snapshot_private || buffer->mapped ||
+        buffer->size <= 0 || buffer->size > map->inline_uniform_size ||
+        map->size < buffer->size || !buffer->data.buffer_data ||
+        buffer->data.buffer_size < (size_t)buffer->size) return 0;
+    return map->inline_uniform_size;
+}
+
 static const NSUInteger kMGLDefaultStageFallbackBufferSize = 4096;
 static const NSUInteger kMGLStageBindingStackScratchSize = 1024;
 static const BOOL kMGLEnableVertexAllSlotFallback = YES;

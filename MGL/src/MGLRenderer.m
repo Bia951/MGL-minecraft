@@ -4243,6 +4243,15 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                     entry->buf = buf;
                     entry->offset = baseBinding->offset;
                     entry->size = baseBinding->size;
+                    if (spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
+                        (stage == _VERTEX_SHADER || stage == _FRAGMENT_SHADER) &&
+                        !resource->uses_argument_buffer &&
+                        buf->size > 0 && buf->size <= 4096 &&
+                        reflectedRequiredSize <= (NSUInteger)buf->size) {
+                        entry->inline_uniform_size = (GLushort)MAX((NSUInteger)buf->size,
+                                                                  kMGLMinimumStageBindingSize);
+                        if (!mglInlinePlainUniformSize(entry, buf)) entry->inline_uniform_size = 0;
+                    }
                     baseBinding->buffer = buf->name;
                     buffer_map->count++;
 
@@ -5065,7 +5074,8 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
 
         if (gl_buffer)
         {
-            if (gl_buffer->data.dirty_bits)
+            if (gl_buffer->data.dirty_bits &&
+                !mglInlinePlainUniformSize(&buffer_map_list->buffers[i], gl_buffer))
             {
                 RETURN_FALSE_ON_FAILURE([self updateDirtyBuffer: gl_buffer]);
             }

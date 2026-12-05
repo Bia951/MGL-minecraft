@@ -145,6 +145,7 @@ typedef struct BufferMap_t {
     GLuint      resource_index;
     GLuint      metal_binding_index;
     GLboolean   has_metal_binding;
+    GLushort    inline_uniform_size; /* Fits the existing alignment padding. */
     Buffer      *buf;
     GLintptr    offset;
     GLsizeiptr  size;

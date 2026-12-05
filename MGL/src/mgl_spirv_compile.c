@@ -3735,7 +3735,7 @@ void mglApplyPlainUniformInitializers(GLMContext ctx, Program *program, int stag
         if (!slot->buf) {
             continue;
         }
-        slot->buf->plain_uniform_snapshot_private = mglPackedUniformReuseEnabled();
+        slot->buf->plain_uniform_snapshot_private = GL_TRUE;
         if (mglPackedUniformReuseEnabled() && program->plain_uniform_generation != UINT64_MAX)
             program->plain_uniform_generation++;
         insertHashElement(&ctx->state.buffer_table, internalName, slot->buf);
@@ -4156,17 +4156,11 @@ static GLboolean mglConfigureArgumentBuffers(Program *program,
         mglMoveDescriptorResourcesToSet(program, stage, compiler,
                                         discreteTextureTypes[ti], 2u);
     }
-    /* Combined sampler/image uniforms can be reported as UNIFORM_CONSTANT. */
-    SpirvResourceList *uniformConstants =
-        &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
-    for (GLuint i = 0; i < uniformConstants->count; i++) {
-        SpirvResource *resource = &uniformConstants->list[i];
-        if (mglProgramResourceLooksSamplerLike(resource, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
-            spvc_compiler_set_decoration(compiler, resource->_id,
-                                         SpvDecorationDescriptorSet, 2u);
-            resource->set = 2u;
-        }
-    }
+    /* The runtime encodes UBOs and SSBOs in the argument sets. A default-block
+     * uniform left in set 0 becomes an extra pointer in the UBO argument
+     * buffer, bypassing the regular glUniform* binding path. */
+    mglMoveDescriptorResourcesToSet(program, stage, compiler,
+                                    SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT, 2u);
     mglMoveDescriptorResourcesToSet(program, stage, compiler,
                                     SPVC_RESOURCE_TYPE_ATOMIC_COUNTER, 3u);
 

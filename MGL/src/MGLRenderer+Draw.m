@@ -365,6 +365,21 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
             continue;
         }
 
+        NSUInteger inlineSize = mglInlinePlainUniformSize(map, ptr);
+        if (inlineSize) {
+            uint8_t paddedBytes[4096];
+            const void *bytes = (const void *)(uintptr_t)ptr->data.buffer_data;
+            if (inlineSize > (NSUInteger)ptr->size) {
+                memcpy(paddedBytes, bytes, (size_t)ptr->size);
+                memset(paddedBytes + ptr->size, 0, inlineSize - (NSUInteger)ptr->size);
+                bytes = paddedBytes;
+            }
+            [[self bufferBindingSink] setVertexBytes:bytes length:inlineSize atIndex:bindingIndex];
+            [self invalidateLastBoundVertexBufferAtIndex:bindingIndex];
+            anyBindingPresent[bindingIndex] = true;
+            continue;
+        }
+
         if (!ptr->data.mtl_data) {
             [self bindMTLBuffer:ptr];
         }
@@ -1339,6 +1354,21 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
         if (ptr->size < 0) {
             NSLog(@"MGL FBIND skip slot=%u buffer=%u: invalid size=%lld",
                   i, ptr->name, (long long)ptr->size);
+            continue;
+        }
+
+        NSUInteger inlineSize = mglInlinePlainUniformSize(map, ptr);
+        if (inlineSize) {
+            uint8_t paddedBytes[4096];
+            const void *bytes = (const void *)(uintptr_t)ptr->data.buffer_data;
+            if (inlineSize > (NSUInteger)ptr->size) {
+                memcpy(paddedBytes, bytes, (size_t)ptr->size);
+                memset(paddedBytes + ptr->size, 0, inlineSize - (NSUInteger)ptr->size);
+                bytes = paddedBytes;
+            }
+            [[self bufferBindingSink] setFragmentBytes:bytes length:inlineSize atIndex:bindingIndex];
+            [self invalidateLastBoundFragmentBufferAtIndex:bindingIndex];
+            anyBindingPresent[bindingIndex] = true;
             continue;
         }
         
