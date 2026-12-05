@@ -137,28 +137,6 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
 
 /* === Static C helpers used only by RenderPass methods === */
 
-static bool mglGeometryShaderIsPassthrough(const Shader *shader)
-{
-    const char *src = shader ? shader->src : NULL;
-    if (!src) {
-        return false;
-    }
-
-    /* Metal has no geometry stage.  A few CTS paths insert a geometry shader
-     * whose only job is to re-emit each input vertex unchanged while copying
-     * clip/cull distance arrays.  Those programs are equivalent to running
-     * the VS->FS pipeline directly, and blocking them regresses otherwise
-     * valid cull-distance coverage.  Keep this deliberately narrow so real
-     * geometry expansion/rewriting remains unsupported instead of being
-     * silently misrendered. */
-    return strstr(src, "EmitVertex()") &&
-           strstr(src, "EndPrimitive()") &&
-           strstr(src, "gl_Position = gl_in[n_vertex_index].gl_Position") &&
-           !strstr(src, "gl_PrimitiveID") &&
-           !strstr(src, "gl_Layer") &&
-           !strstr(src, "gl_ViewportIndex");
-}
-
 @implementation MGLRenderer (RenderPass)
 
 /* Returns a cached id<MTLDepthStencilState> for the given descriptor, creating
@@ -1079,16 +1057,6 @@ static bool mglGeometryShaderIsPassthrough(const Shader *shader)
                 }
                 if (ptr->spirv[i].mtl_library) {
                     mglSafeReleaseMetalObj((void **)&ptr->spirv[i].mtl_library);
-                }
-                if (mglGeometryShaderIsPassthrough(shader)) {
-                    static uint64_t s_passthroughGeometryShaderSkipCount = 0;
-                    uint64_t hit = ++s_passthroughGeometryShaderSkipCount;
-                    if (hit <= 16ull || (hit % 512ull) == 0ull) {
-                        NSLog(@"MGL INFO: Skipping passthrough geometry shader for Metal program=%u hit=%llu",
-                              (unsigned)ptr->name,
-                              (unsigned long long)hit);
-                    }
-                    continue;
                 }
                 static uint64_t s_geometryShaderMetalSkipCount = 0;
                 uint64_t hit = ++s_geometryShaderMetalSkipCount;

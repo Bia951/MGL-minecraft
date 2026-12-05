@@ -2132,153 +2132,6 @@ static uint64_t mglStreamHashAttrib(uint64_t hash,
     return hash;
 }
 
-/* ---- Stream-merge incompatible vertex layout registry ----
- *
- * Certain vertex layouts are known to produce corrupt rendering when
- * stream-merged (draw call batching that concatenates vertex/index data
- * from multiple draws into a single transient buffer).  The two layouts
- * below were identified from Minecraft's vertex formats:
- *
- *   - Weather particles: blending + depth-write-off, stride 28, 4 attribs.
- *     Merging reorders draw calls relative to the blend equation, producing
- *     visible particle sorting artifacts.
- *
- *   - Chunk terrain: stride 32, 5 attribs.  Merging concatenates terrain
- *     slices from different chunks; the per-draw index base assumptions in
- *     the terrain shader's gl_VertexID usage break, producing garbled
- *     geometry.
- *
- * Set env var MGL_DISABLE_STREAM_MERGE_EXCLUSIONS=1 to bypass these
- * exclusions (useful for testing whether MGL improvements have made them
- * unnecessary).  Set MGL_DEBUG_STREAM_MERGE=1 to log each exclusion hit.
- */
-
-typedef struct {
-    const char *name;
-    size_t vertexStride;
-    uint32_t attribMask;      /* low bits that must ALL be set */
-    uint32_t attribCount;
-    struct {
-        GLenum type;
-        GLuint size;
-        GLuint normalized;
-        GLuint integer;
-        GLintptr relativeoffset;
-    } attribs[8];
-} MGLStreamMergeExcludedLayout;
-
-static const MGLStreamMergeExcludedLayout kStreamMergeExcludedLayouts[] = {
-    {
-        .name = "weather_particle",
-        .vertexStride = 28u,
-        .attribMask = 0xfu,
-        .attribCount = 4,
-        .attribs = {
-            /* pos:   vec3 float @ 0  */
-            { GL_FLOAT,         3, GL_FALSE, GL_FALSE, 0  },
-            /* uv:    vec2 float @ 12 */
-            { GL_FLOAT,         2, GL_FALSE, GL_FALSE, 12 },
-            /* color: vec4 ubyte normalized @ 20 */
-            { GL_UNSIGNED_BYTE, 4, GL_TRUE,  GL_FALSE, 20 },
-            /* light: vec2 short integer @ 24 */
-            { GL_SHORT,         2, GL_FALSE, GL_TRUE,  24 },
-        },
-    },
-    {
-        .name = "chunk_terrain",
-        .vertexStride = 32u,
-        .attribMask = 0x1fu,
-        .attribCount = 5,
-        .attribs = {
-            /* pos:    vec3 float @ 0  */
-            { GL_FLOAT,         3, GL_FALSE, GL_FALSE, 0  },
-            /* color:  vec4 ubyte normalized @ 12 */
-            { GL_UNSIGNED_BYTE, 4, GL_TRUE,  GL_FALSE, 12 },
-            /* uv:     vec2 float @ 16 */
-            { GL_FLOAT,         2, GL_FALSE, GL_FALSE, 16 },
-            /* light:  vec2 short integer @ 24 */
-            { GL_SHORT,         2, GL_FALSE, GL_TRUE,  24 },
-            /* normal: vec3 byte normalized @ 28 */
-            { GL_BYTE,          3, GL_TRUE,  GL_FALSE, 28 },
-        },
-    },
-};
-
-static bool mglAttribMatchesExclusion(const VertexAttrib *attr,
-                                      const MGLStreamMergeExcludedLayout *layout,
-                                      GLuint index)
-{
-    if (!attr || !layout || index >= layout->attribCount) return false;
-    const typeof(layout->attribs[0]) *e = &layout->attribs[index];
-    return attr->type == e->type &&
-           attr->size == e->size &&
-           attr->normalized == e->normalized &&
-           attr->integer == e->integer &&
-           attr->relativeoffset == e->relativeoffset;
-}
-
-static bool mglVAOMatchesExcludedLayout(const VertexArray *vao,
-                                        uint32_t attribMask,
-                                        size_t vertexStride,
-                                        const MGLStreamMergeExcludedLayout **outLayout)
-{
-    if (outLayout) *outLayout = NULL;
-    if (!vao) return false;
-
-    const size_t count =
-        sizeof(kStreamMergeExcludedLayouts) / sizeof(kStreamMergeExcludedLayouts[0]);
-    for (size_t i = 0; i < count; i++) {
-        const MGLStreamMergeExcludedLayout *layout = &kStreamMergeExcludedLayouts[i];
-        if (vertexStride != layout->vertexStride) continue;
-        if ((attribMask & layout->attribMask) != layout->attribMask) continue;
-
-        bool match = true;
-        for (GLuint a = 0; a < layout->attribCount; a++) {
-            if (!mglAttribMatchesExclusion(&vao->attrib[a], layout, a)) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            if (outLayout) *outLayout = layout;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Weather-particle exclusion additionally requires blend-on + depth-write-off
- * to avoid false-positives on other stride-28 layouts.  Chunk-terrain needs
- * no extra state gating. */
-static bool mglStreamMergeExclusionStateOK(GLMContext ctx,
-                                           const MGLStreamMergeExcludedLayout *layout,
-                                           const Buffer *vertexBuffer)
-{
-    if (!layout) return false;
-
-    if (strcmp(layout->name, "weather_particle") == 0) {
-        if (!ctx || !vertexBuffer) return false;
-        if (vertexBuffer->usage != GL_DYNAMIC_DRAW) return false;
-        if (vertexBuffer->size <= 0) return false;
-        bool blendEnabled = (ctx->state.caps.blend == GL_TRUE);
-        if (!blendEnabled) {
-            GLuint maxDrawBuffers = ctx->state.var.max_draw_buffers;
-            if (maxDrawBuffers > MAX_COLOR_ATTACHMENTS) maxDrawBuffers = MAX_COLOR_ATTACHMENTS;
-            for (GLuint i = 0; i < maxDrawBuffers; i++) {
-                if (ctx->state.caps.blendi[i] == GL_TRUE) {
-                    blendEnabled = true;
-                    break;
-                }
-            }
-        }
-        if (!blendEnabled || ctx->state.var.depth_writemask == GL_TRUE) return false;
-        return true;
-    }
-
-    /* chunk_terrain — no extra state gating */
-    return true;
-}
-
 static bool mglProgramUsesStreamMergeUnsafeBuiltin(const Program *program)
 {
     return program &&
@@ -2319,14 +2172,8 @@ static bool mglPrepareStreamMergeCandidate(GLMContext ctx,
 {
     if (!ctx || !cmd || !out) return false;
     {
-        /* Stream-merge default OFF: concatenating vertex/index data across
-         * draws rewrites gl_VertexID values and per-draw buffer offsets.
-         * Exact-layout exclusions (kStreamMergeExcludedLayouts) failed to
-         * track mod vertex-format changes (Sodium 0.9.x), letting terrain
-         * merges through and producing misplaced/garbled chunk geometry.
-         * Opt back in explicitly with MGL_ENABLE_STREAM_MERGE=1 once the
-         * merge is structurally sound (see MGL_DISABLE_STREAM_MERGE_EXCLUSIONS
-         * for the old escape hatch). */
+        /* Stream merging remains opt-in while draw-local indices and offsets
+         * are concatenated into a shared transient stream. */
         static bool sStreamMergeEnabled = false;
         static bool sStreamMergeChecked = false;
         if (!sStreamMergeChecked) {
@@ -2345,6 +2192,12 @@ static bool mglPrepareStreamMergeCandidate(GLMContext ctx,
     if (mglCurrentProgramUsesStreamMergeUnsafeBuiltin(ctx)) {
         MGL_PERF_INC(g_mglMergeRejectUnsafeBuiltinSinceSwap);
         return false;
+    }
+    /* Combining draws can change observable fragment ordering when blending
+     * is enabled. Keep every blended draw as its own command. */
+    if (ctx->state.caps.blend == GL_TRUE) return false;
+    for (GLuint i = 0; i < MAX_COLOR_ATTACHMENTS; i++) {
+        if (ctx->state.caps.blendi[i] == GL_TRUE) return false;
     }
 
     VertexArray *vao = ctx->state.vao;
@@ -2450,41 +2303,6 @@ static bool mglPrepareStreamMergeCandidate(GLMContext ctx,
         (uint64_t)cmd->count * (uint64_t)vertexStride > (uint64_t)MGL_STREAM_MERGE_MAX_SOURCE_BYTES) {
         return false;
     }
-    /* Exclude known-incompatible vertex layouts from stream merging.
-     * See kStreamMergeExcludedLayouts above for rationale.  Env var
-     * MGL_DISABLE_STREAM_MERGE_EXCLUSIONS=1 bypasses for testing. */
-    {
-        static bool sExclusionsDisabled = false;
-        static bool sExclusionsChecked = false;
-        if (!sExclusionsChecked) {
-            sExclusionsDisabled = (getenv("MGL_DISABLE_STREAM_MERGE_EXCLUSIONS") != NULL);
-            sExclusionsChecked = true;
-        }
-        if (!sExclusionsDisabled) {
-            const MGLStreamMergeExcludedLayout *excluded = NULL;
-            if (mglVAOMatchesExcludedLayout(vao, attribMask, vertexStride, &excluded)) {
-                if (mglStreamMergeExclusionStateOK(ctx, excluded, vertexBuffer)) {
-                    static bool sDebugLog = false;
-                    static bool sDebugChecked = false;
-                    if (!sDebugChecked) {
-                        sDebugLog = (getenv("MGL_DEBUG_STREAM_MERGE") != NULL);
-                        sDebugChecked = true;
-                    }
-                    if (sDebugLog && excluded) {
-                        fprintf(stderr,
-                                "MGL DEBUG: stream-merge excluded layout '%s' "
-                                "(stride=%zu attribMask=0x%x)\n",
-                                excluded->name, vertexStride, attribMask);
-                    }
-                    MGL_PERF_INC(g_mglMergeRejectExcludedLayoutSinceSwap);
-                    return false;
-                } else {
-                    MGL_PERF_INC(g_mglMergeRejectBufferHazardSinceSwap);
-                }
-            }
-        }
-    }
-
     uint64_t minSourceIndex = UINT64_MAX;
     uint64_t maxSourceIndex = 0u;
     for (GLsizei i = 0; i < cmd->count; i++) {

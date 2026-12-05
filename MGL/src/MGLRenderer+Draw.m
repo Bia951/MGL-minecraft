@@ -147,29 +147,6 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
     return ((const uint8_t *)(uintptr_t)buffer->data.buffer_data) + offset;
 }
 
-static bool mglRendererProgramHasSampledResourceNamed(Program *program, const char *name)
-{
-    if (!program || !name) {
-        return false;
-    }
-
-    for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++) {
-        for (int resType = 0; resType < _MAX_SPIRV_RES; resType++) {
-            SpirvResourceList *resources = &program->spirv_resources_list[stage][resType];
-            for (GLuint i = 0; resources->list && i < resources->count; i++) {
-                SpirvResource *res = &resources->list[i];
-                if (res->name &&
-                    strcmp(res->name, name) == 0 &&
-                    mglRendererResourceLooksSamplerLike(res, resType)) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    return false;
-}
-
 @implementation MGLRenderer (Draw)
 
 - (bool) bindVertexBuffersToCurrentRenderEncoder
@@ -2178,7 +2155,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             !mglRendererGLInternalFormatLooksDepthOrStencil(ptr->internalformat)) {
             MGLYFlipDecision yflip = mglDecideYFlipForSampledRT(ptr, currentProgram);
             if (mglTraceRTYFlipDiagnosticsEnabled()) {
-                mglTraceLog("RT_YFLIP_DECISION stage=vertex program=%u name=%s binding=%u unit=%u tex=%u label=\"%s\" decision=%s(%d) authority=0x%x rtVer=%u copyVer=%u hasCopy=%d sampleYFlip=%d",
+                mglTraceLog("RT_YFLIP_DECISION stage=vertex program=%u name=%s binding=%u unit=%u tex=%u label=\"%s\" decision=%s(%d) authority=0x%x rtVer=%u copyVer=%u hasCopy=%d",
                             (unsigned)vertexProgramName,
                             sampledName ? sampledName : "",
                             (unsigned)spirvBinding,
@@ -2190,8 +2167,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                             (unsigned)ptr->mtl_render_yflip_authority,
                             (unsigned)ptr->mtl_render_target_write_version,
                             (unsigned)ptr->mtl_gl_sampled_write_version,
-                            ptr->mtl_gl_sampled_data ? 1 : 0,
-                            mglProgramHasExistingFramebufferSampleYFlip(currentProgram) ? 1 : 0);
+                            ptr->mtl_gl_sampled_data ? 1 : 0);
             }
 
             if (yflip == MGL_YFLIP_USE_SAMPLED_COPY) {
@@ -2270,7 +2246,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                 (unsigned long)expectedType);
                 }
             } else {
-                /* MGL_YFLIP_USE_ORIGINAL or MGL_YFLIP_USE_ORIGINAL_AND_INJECT:
+                /* MGL_YFLIP_USE_ORIGINAL:
                  * keep the original texture; no copy needed. */
                 static uint64_t s_vertexRTSampleCopySkipExistingFlipLogCount = 0;
                 uint64_t hit = ++s_vertexRTSampleCopySkipExistingFlipLogCount;
@@ -2405,7 +2381,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             GLuint sampleProgramName = sampleProgram ? sampleProgram->name : vertexProgramName;
             TextureLevel *sampleLevel0 = mglTraceTextureBaseLevel(ptr);
             BOOL focusedVertexSample =
-                (sampleProgramName == 34u) ||
                 (sampleLevel0 &&
                  (sampleLevel0->suspicious_zero_upload ||
                   !sampleLevel0->ever_written ||
@@ -2652,9 +2627,8 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                 BOOL guiRTSample =
                     ptr &&
                     mglTextureCanUseGLSampledRenderTargetCopy(ptr);
-		        BOOL suspiciousSample =
-		            usedFallbackTexture ||
-		            (ptr && ptr->name == 13u) ||
+                BOOL suspiciousSample =
+                    usedFallbackTexture ||
                     guiRTSample ||
 		    focusedSample ||
 		            (sampleLevel0 &&
@@ -2989,7 +2963,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         !mglRendererGLInternalFormatLooksDepthOrStencil(ptr->internalformat)) {
         MGLYFlipDecision yflip = mglDecideYFlipForSampledRT(ptr, sampleProgram);
         if (mglTraceRTYFlipDiagnosticsEnabled()) {
-            mglTraceLog("RT_YFLIP_DECISION stage=fragment program=%u stateProgram=%u current=%u pipeline=%u vs=%u fs=%u pipelineProgram=%u name=%s binding=%u unit=%u tex=%u label=\"%s\" decision=%s(%d) authority=0x%x rtVer=%u copyVer=%u hasCopy=%d sampleYFlip=%d",
+            mglTraceLog("RT_YFLIP_DECISION stage=fragment program=%u stateProgram=%u current=%u pipeline=%u vs=%u fs=%u pipelineProgram=%u name=%s binding=%u unit=%u tex=%u label=\"%s\" decision=%s(%d) authority=0x%x rtVer=%u copyVer=%u hasCopy=%d",
                         (unsigned)fragmentProgramName,
                         (unsigned)(ctx ? ctx->state.program_name : 0u),
                         (unsigned)(ctx ? ctx->state.var.current_program : 0u),
@@ -3007,8 +2981,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                         (unsigned)ptr->mtl_render_yflip_authority,
                         (unsigned)ptr->mtl_render_target_write_version,
                         (unsigned)ptr->mtl_gl_sampled_write_version,
-                        ptr->mtl_gl_sampled_data ? 1 : 0,
-                        mglProgramHasExistingFramebufferSampleYFlip(sampleProgram) ? 1 : 0);
+                        ptr->mtl_gl_sampled_data ? 1 : 0);
         }
 
         if (yflip == MGL_YFLIP_USE_SAMPLED_COPY && !shaderFlipsSample) {
@@ -3109,7 +3082,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                             (unsigned long)expectedType);
             }
         } else {
-            /* MGL_YFLIP_USE_ORIGINAL or MGL_YFLIP_USE_ORIGINAL_AND_INJECT:
+            /* MGL_YFLIP_USE_ORIGINAL:
              * keep the original texture; no copy needed. */
             static uint64_t s_rtSampleCopySkipExistingFlipLogCount = 0;
             uint64_t hit = ++s_rtSampleCopySkipExistingFlipLogCount;
@@ -3584,27 +3557,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     FBOAttachment *attachment = &fbo->color_attachments[attachmentIndex];
     Texture *tex = [self framebufferAttachmentTexture:attachment];
     mglMarkTextureLevelRenderTargetWritten(tex, attachment->level);
-
-    /* Update original-sampling authority: if the current rendering program had
-     * VS framebuffer Y-flip injection, the RT already holds GL-visible
-     * orientation, so RT_SAMPLE_COPY must not flip it again.  Exclude only true
-     * framebuffer input passes (InSampler); ordinary mesh/item shaders can
-     * sample Sampler0 while still producing an authoritative RT.
-     *
-     * Do not infer this from scissored atlas writes. Minecraft 1.21.11's GUI
-     * item atlas still samples with GL texture-origin semantics, so it needs the
-     * refreshed Y-flipped sampled copy. */
-    {
-        Program *renderingProgram = mglResolveProgramFromState(ctx);
-        BOOL framebufferYFlipWrite =
-            renderingProgram &&
-            renderingProgram->spirv[_VERTEX_SHADER].mgl_injected_framebuffer_yflip == GL_TRUE &&
-            !mglRendererProgramHasSampledResourceNamed(renderingProgram, "InSampler");
-
-        if (tex && framebufferYFlipWrite) {
-            tex->mtl_render_yflip_authority |= 1u;
-        }
-    }
 
     if (attachmentIndex == 0u &&
         mglTraceLogIsEnabled() &&
@@ -8143,7 +8095,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     Program *drawProgram = NULL;
     Program *drawVertexProgram = NULL;
     Program *drawFragmentProgram = NULL;
-    bool drawProgramUsesCloudFaces = false;
 
     if (traceDraw) {
         MGLTraceNSLog(@"MGL TRACE drawElements.begin call=%llu mode=0x%x count=%d type=0x%x indices=%p program=%u vao=%p fbo=%p",
@@ -8251,12 +8202,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     if (ctx && activeProgramName != 0u) {
         VertexArray *validVAO = mglRendererGetValidatedVAO(ctx, "drawElements.enabledMask");
         GLuint enabledAttribMask = validVAO ? validVAO->enabled_attribs : 0u;
-        drawProgramUsesCloudFaces =
-            mglProgramHasResourceNamed(drawVertexProgram, _VERTEX_SHADER, SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, "CloudFaces") ||
-            mglProgramHasResourceNamed(drawVertexProgram, _VERTEX_SHADER, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT, "CloudFaces") ||
-            mglProgramHasResourceNamed(drawFragmentProgram, _FRAGMENT_SHADER, SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, "CloudFaces") ||
-            mglProgramHasResourceNamed(drawFragmentProgram, _FRAGMENT_SHADER, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT, "CloudFaces");
-
         mglObserveProgramDrawForFocus(activeProgramName, count, enabledAttribMask);
 
         // SPIR-V image dimension enum values: Cube is 3. Keep this literal here to avoid
@@ -8466,7 +8411,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
 
     [self inspectDrawElementsTrace:drawCall
                    activeProgramName:activeProgramName
-               drawProgramUsesCloudFaces:drawProgramUsesCloudFaces
                          drawProgram:drawProgram
                   drawVertexProgram:drawVertexProgram
                 drawFragmentProgram:drawFragmentProgram
@@ -8752,7 +8696,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
 
 - (void)inspectDrawElementsTrace:(uint64_t)drawCall
                    activeProgramName:(GLuint)activeProgramName
-               drawProgramUsesCloudFaces:(BOOL)drawProgramUsesCloudFaces
                          drawProgram:(Program *)drawProgram
                   drawVertexProgram:(Program *)drawVertexProgram
                 drawFragmentProgram:(Program *)drawFragmentProgram
@@ -8780,7 +8723,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
               (unsigned long)indexBuffer.length);
     }
 
-    if (mglShouldInspectDrawCall(drawCall, activeProgramName) || drawProgramUsesCloudFaces) {
+    if (mglShouldInspectDrawCall(drawCall, activeProgramName)) {
         if (ctx && mglIsFocusedLoadingProgram(activeProgramName)) {
             if (drawVertexProgram) {
                 if (mglTraceLogIsEnabled()) {
@@ -8799,14 +8742,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                 }
             }
         }
-        if (drawProgramUsesCloudFaces && drawProgram) {
-            if (mglTraceLogIsEnabled()) {
-                mglWriteProgramMSLDump(drawProgram,
-                                       [NSString stringWithFormat:@"CloudFaces texel buffer drawElements call %llu",
-                                                                  (unsigned long long)drawCall]);
-            }
-        }
-
         if (ctx) {
             MTLTriangleFillMode loggedTriangleFillMode =
                 (mglDrawModeProducesPolygons(mode) && ctx->state.var.polygon_mode == GL_LINE)
@@ -9026,9 +8961,9 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         }
     }
 
-    if (mglShouldInspectDrawCall(drawCall, activeProgramName) || drawProgramUsesCloudFaces) {
+    if (mglShouldInspectDrawCall(drawCall, activeProgramName)) {
         VertexArray *submitVAO = ctx ? ctx->state.vao : NULL;
-        MGLTraceNSLog(@"MGL TRACE drawElements.submit call=%llu program=%u mode=0x%x count=%d type=0x%x ebo=%u offset=%lu stride=%lu needed=%lu len=%lu haveRange=%d range=[%u,%u] vao=%p enabled=0x%x encoder=%p cloudFaces=%d",
+        MGLTraceNSLog(@"MGL TRACE drawElements.submit call=%llu program=%u mode=0x%x count=%d type=0x%x ebo=%u offset=%lu stride=%lu needed=%lu len=%lu haveRange=%d range=[%u,%u] vao=%p enabled=0x%x encoder=%p",
               (unsigned long long)drawCall,
               (unsigned)activeProgramName,
               (unsigned)mode,
@@ -9044,8 +8979,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
               (unsigned)maxIndexForDraw,
               submitVAO,
               submitVAO ? (unsigned)submitVAO->enabled_attribs : 0u,
-              _currentRenderEncoder,
-              drawProgramUsesCloudFaces ? 1 : 0);
+              _currentRenderEncoder);
     }
 }
 
