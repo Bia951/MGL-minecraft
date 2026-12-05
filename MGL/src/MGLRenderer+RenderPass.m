@@ -3459,6 +3459,7 @@ create_new_command_buffer:
             NSLog(@"MGL INFO: Encoding safe event wait: event=%p, syncName=%u, cmdbuf=%p", cachedEvent, cachedSyncName, _currentCommandBuffer);
 
             // Use conservative approach: only encode if everything looks perfect
+            mglFenceRecordWork();
             [_currentCommandBuffer encodeWaitForEvent:cachedEvent value:cachedSyncName];
 
             NSLog(@"MGL SUCCESS: Event wait encoded successfully on fresh command buffer");
@@ -4690,7 +4691,7 @@ create_new_command_buffer:
     _currentCommandBuffer = nil;
 
     @try {
-        [self commitCommandBufferWithAGXRecovery:commandBufferToCommit];
+        [self commitCommandBufferWithAGXRecovery:commandBufferToCommit reason:"texture_readback"];
         [commandBufferToCommit waitUntilCompleted];
     } @catch (NSException *exception) {
         NSLog(@"MGL ERROR: failed to synchronize render pass for texture readback (%s): %@",
@@ -6286,7 +6287,8 @@ stencil_format_ok:;
     _currentCommandBuffer = nil;
 
     @try {
-        [self commitCommandBufferWithAGXRecovery:commandBufferToCommit];
+        [self commitCommandBufferWithAGXRecovery:commandBufferToCommit
+                                           reason:finish ? "flush_finish" : "flush_submit"];
         if (finish && commandBufferToCommit.status != MTLCommandBufferStatusNotEnqueued) {
             [commandBufferToCommit waitUntilCompleted];
         }

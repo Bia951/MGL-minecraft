@@ -46,6 +46,20 @@ int mglPerfLockTimingEnabled(void)
     return cached != 0;
 }
 
+uint64_t mglBufferSyncAuditFrame(void)
+{
+    static _Atomic int enabled = -1;
+    int cached = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (cached < 0) {
+        const char *env = getenv("MGL_BUFFER_SYNC_AUDIT");
+        cached = env && atoi(env) == 1;
+        atomic_store_explicit(&enabled, cached, memory_order_relaxed);
+    }
+    if (!cached) return 0;
+    uint64_t frame = MGL_FRAME_LOAD(g_mglSwapCallCount);
+    return frame >= 300 && frame % 60 == 0 ? frame : 0;
+}
+
 uint64_t mglPerfSummaryInterval(void)
 {
     uint64_t cached = atomic_load_explicit(&g_perf_summary_interval, memory_order_acquire);

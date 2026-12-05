@@ -158,6 +158,8 @@ int mglPerfSummaryEnabled(void);
 extern __thread int g_mglRecordingBufferBindings;
 int mglPerfLockTimingEnabled(void);
 uint64_t mglPerfSummaryInterval(void);
+/* Return a nonzero swap bucket when the buffer sync audit samples this call. */
+uint64_t mglBufferSyncAuditFrame(void);
 
 /* === os_signpost instrumentation (gated by MGL_SIGNPOST=1 env var) ===
  *

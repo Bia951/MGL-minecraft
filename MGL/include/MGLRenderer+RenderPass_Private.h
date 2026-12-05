@@ -189,6 +189,8 @@ void mglEnableIndirectCommandBuffersForPipeline(MTLRenderPipelineDescriptor *pip
 - (void)recordGPUSuccess;
 - (NSUInteger)getOptimalAlignmentForPixelFormat:(MTLPixelFormat)format;
 - (void)commitCommandBufferWithAGXRecovery:(id<MTLCommandBuffer>)commandBuffer;
+- (void)commitCommandBufferWithAGXRecovery:(id<MTLCommandBuffer>)commandBuffer
+                                   reason:(const char *)reason;
 - (void)resetMetalState;
 - (BOOL)validateMetalObjects;
 - (void)cleanupCommandBuffer;

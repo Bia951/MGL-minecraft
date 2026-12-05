@@ -409,6 +409,38 @@ BOOL mglEnvFlagEnabledDefaultOn(const char *name)
     return YES;
 }
 
+/* Bounded presentation diagnostics. No waits or counter attachments are added.
+ * CACurrentMediaTime, Metal GPU times and drawable.presentedTime use host seconds.
+ * An optional trigger file keeps initialization/warmup outside the capture. */
+static BOOL mglPresentTimelineEnabled(void)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    static const char *trigger;
+    dispatch_once(&once, ^{
+        enabled = mglEnvFlagEnabled("MGL_PRESENT_TIMELINE");
+        const char *path = getenv("MGL_PRESENT_TIMELINE_START_FILE");
+        trigger = path && path[0] ? strdup(path) : NULL;
+    });
+    return enabled && (!trigger || access(trigger, F_OK) == 0);
+}
+
+static void mglPresentTimeline(const char *event, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+static void mglPresentTimeline(const char *event, const char *format, ...)
+{
+    static unsigned int events;
+    unsigned int index = __atomic_fetch_add(&events, 1u, __ATOMIC_RELAXED);
+    if (index >= 8192u) return;
+    char fields[768];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(fields, sizeof(fields), format, args);
+    va_end(args);
+    fprintf(stderr, "MGL PRESENT TIMELINE event=%s t=%.9f seq=%u %s\n",
+            event, CACurrentMediaTime(), index, fields);
+}
+
 /* Trace log core infrastructure (3 static globals, mglInitTraceLogIfNeeded,
  * mglTraceLogIsEnabled, mglTraceLogV, mglTraceLog, mglTraceLogExternal,
  * MGLTraceNSLog) moved to mgl_trace_log.h/.m. */
@@ -7967,7 +7999,17 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
      * callers may have explicitly set it before the first drawable use. */
     _drawable = nil;
     [self mglSyncLayerDrawableSizeFromView:reason ? reason : "ensureDrawable"];
+    BOOL timeline = mglPresentTimelineEnabled();
+    double acquireBegin = timeline ? CACurrentMediaTime() : 0.0;
+    if (timeline) mglPresentTimeline("acquire_begin", "cb=%p status=%ld encoder=%d reason=%s",
+                                    (__bridge void *)_currentCommandBuffer,
+                                    (long)_currentCommandBuffer.status,
+                                    _currentRenderEncoder != nil, reason ? reason : "unknown");
     _drawable = [_layer nextDrawable];
+    if (timeline) mglPresentTimeline("acquire_end", "cb=%p drawable=%p id=%lu wait_ms=%.6f",
+                                    (__bridge void *)_currentCommandBuffer,
+                                    (__bridge void *)_drawable, (unsigned long)_drawable.drawableID,
+                                    (CACurrentMediaTime() - acquireBegin) * 1000.0);
     return (_drawable != nil && _drawable.texture != nil);
 }
 
@@ -9485,6 +9527,17 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                       (unsigned long)_drawable.texture.pixelFormat);
             }
 
+            if (mglPresentTimelineEnabled()) {
+                NSUInteger drawableID = _drawable.drawableID;
+                mglPresentTimeline("present_queued", "cb=%p drawable=%p id=%lu",
+                                   (__bridge void *)_currentCommandBuffer,
+                                   (__bridge void *)_drawable, (unsigned long)drawableID);
+                [_drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                    mglPresentTimeline("presented", "id=%lu presented_time=%.9f",
+                                       (unsigned long)drawableID, presented.presentedTime);
+                }];
+            }
+            mglFenceRecordWork();
             if (_swapInterval > 1) {
                 NSInteger refreshRate = _view.window.screen.maximumFramesPerSecond;
                 if (refreshRate <= 0) refreshRate = 60;
@@ -9515,7 +9568,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                       mglCommandBufferStatusName(commandBufferToCommit ? commandBufferToCommit.status : MTLCommandBufferStatusError),
                       commandBufferToCommit ? (commandBufferToCommit.label ?: @"(no-label)") : @"(nil)");
             }
-            [self commitCommandBufferWithAGXRecovery:commandBufferToCommit];
+            [self commitCommandBufferWithAGXRecovery:commandBufferToCommit reason:"present"];
             if (traceSwap) {
                 MGLTraceNSLog(@"MGL TRACE swap.commit.end call=%llu", (unsigned long long)swapCall);
             }
@@ -12606,6 +12659,12 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
 // AGX Driver Compatibility: Specialized command buffer commit with recovery
 - (void)commitCommandBufferWithAGXRecovery:(id<MTLCommandBuffer>)commandBuffer
 {
+    [self commitCommandBufferWithAGXRecovery:commandBuffer reason:"unspecified"];
+}
+
+- (void)commitCommandBufferWithAGXRecovery:(id<MTLCommandBuffer>)commandBuffer
+                                   reason:(const char *)reason
+{
     static uint64_t s_commitCallCount = 0;
     uint64_t commitCall = ++s_commitCallCount;
     bool traceCommit = mglShouldTraceCall(commitCall);
@@ -12622,6 +12681,11 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
               mglCommandBufferStatusName(commandBuffer.status),
               commandBuffer.label ?: @"(no-label)");
     }
+    BOOL presentTimeline = mglPresentTimelineEnabled();
+    if (presentTimeline) mglPresentTimeline("commit_begin", "cb=%p call=%llu status=%ld reason=%s",
+                                           (__bridge void *)commandBuffer,
+                                           (unsigned long long)commitCall, (long)commandBuffer.status,
+                                           reason ? reason : "unspecified");
     double commitQueuedAtSeconds = mglNowSeconds();
 
     // Pre-commit validation for AGX driver
@@ -12635,6 +12699,10 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     uint64_t commitCallForBlock = commitCall;
     bool traceCommitForBlock = traceCommit;
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            if (presentTimeline) mglPresentTimeline("completed", "cb=%p call=%llu status=%ld gpu_begin=%.9f gpu_end=%.9f",
+                                                     (__bridge void *)buffer,
+                                                     (unsigned long long)commitCall, (long)buffer.status,
+                                                     buffer.GPUStartTime, buffer.GPUEndTime);
             double completeElapsedMs = (mglNowSeconds() - commitQueuedAtSeconds) * 1000.0;
             if (traceCommitForBlock || buffer.error || completeElapsedMs >= 50.0) {
                 MGLTraceNSLog(@"MGL TRACE commit.completed call=%llu status=%s elapsed=%.3fms error=%@",
@@ -12715,6 +12783,9 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
             NSLog(@"MGL AGX: Committing command buffer (status: %ld)", (long)status);
         }
         [commandBuffer commit];
+        if (presentTimeline) mglPresentTimeline("commit_end", "cb=%p call=%llu",
+                                               (__bridge void *)commandBuffer,
+                                               (unsigned long long)commitCall);
         _lastCommittedCommandBuffer = commandBuffer;
         if (kMGLVerboseFrameLoopLogs) {
             NSLog(@"MGL AGX: Command buffer committed successfully");

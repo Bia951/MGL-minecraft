@@ -201,6 +201,37 @@
     // End any open render encoder so the command buffer can be committed.
     [self endRenderEncoding];
 
+    /* Deferred replay, normal state processing and encoder closure precede
+     * this check, preserving pending clear/copy handling. An encoder on an
+     * independent upload/readback CB changes the global serial and takes the
+     * normal path.
+     * Keep the fresh empty CB for future commands; never encode them into the
+     * already submitted fence buffer. Legacy event sync keeps its old path. */
+    if (mglEmptyFenceReuseEnabled() && kMGLDisableSharedEventSync &&
+        glm_ctx->draw_command_buffer.batch_count == 0 &&
+        !_currentRenderEncoder && _currentCommandBuffer &&
+        _currentCommandBuffer.status == MTLCommandBufferStatusNotEnqueued &&
+        _currentCommandBuffer.commandQueue == _commandQueue &&
+        !_currentCommandBuffer.error && _emptyFenceReuseCommandBuffer &&
+        _emptyFenceReuseCommandBuffer.commandQueue == _commandQueue &&
+        _emptyFenceReuseCommandBuffer.status >= MTLCommandBufferStatusCommitted &&
+        _emptyFenceReuseCommandBuffer.status < MTLCommandBufferStatusError &&
+        !_emptyFenceReuseCommandBuffer.error &&
+        (!_emptyFenceReusePriorCommandBuffer ||
+         (_emptyFenceReusePriorCommandBuffer.commandQueue == _commandQueue &&
+          _emptyFenceReusePriorCommandBuffer.status >= MTLCommandBufferStatusCommitted &&
+          _emptyFenceReusePriorCommandBuffer.status < MTLCommandBufferStatusError &&
+          !_emptyFenceReusePriorCommandBuffer.error)) &&
+        _emptyFenceReuseWorkSerial == mglFenceWorkSerial()) {
+        sync->mtl_command_buffer = (void *)CFBridgingRetain(_emptyFenceReuseCommandBuffer);
+        sync->mtl_prior_command_buffer = _emptyFenceReusePriorCommandBuffer
+            ? (void *)CFBridgingRetain(_emptyFenceReusePriorCommandBuffer) : NULL;
+        sync->mtl_event = NULL;
+        _currentEvent = nil;
+        _currentSyncName = 0;
+        return;
+    }
+
     // Belt-and-suspenders: snapshot the most recently committed CB (if it is
     // still in flight) so the fence wait covers it too. Under strict queue-FIFO
     // this is redundant; if the driver ever overlaps execution of queued CBs,
@@ -229,7 +260,7 @@
         _currentCommandBuffer = nil;
 
         @try {
-            [self commitCommandBufferWithAGXRecovery:cbToCommit];
+            [self commitCommandBufferWithAGXRecovery:cbToCommit reason:"fence"];
         } @catch (NSException *exception) {
             NSLog(@"MGL ERROR: Failed to commit fence command buffer: %@", exception);
             [self recordGPUError];
@@ -246,6 +277,20 @@
         // No in-flight command buffer at all (e.g. no draws issued before the
         // fence): the fence is immediately signaled.
         sync->mtl_command_buffer = NULL;
+    }
+
+    if (mglEmptyFenceReuseEnabled() && kMGLDisableSharedEventSync) {
+        id<MTLCommandBuffer> captured = (__bridge id<MTLCommandBuffer>)sync->mtl_command_buffer;
+        if (captured && captured.status >= MTLCommandBufferStatusCommitted &&
+            captured.status < MTLCommandBufferStatusError && !captured.error) {
+            _emptyFenceReuseCommandBuffer = captured;
+            _emptyFenceReusePriorCommandBuffer = (__bridge id<MTLCommandBuffer>)sync->mtl_prior_command_buffer;
+            _emptyFenceReuseWorkSerial = mglFenceWorkSerial();
+        } else {
+            _emptyFenceReuseCommandBuffer = nil;
+            _emptyFenceReusePriorCommandBuffer = nil;
+            _emptyFenceReuseWorkSerial = 0;
+        }
     }
 
     // Always provide a fresh command buffer for subsequent GL commands so they
