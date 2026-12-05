@@ -1568,6 +1568,10 @@ void invalidateTexture(GLMContext ctx, Texture *tex)
                         tex->mtl_data);
 
     mglClearLastSampled2DTextureIfMatches(ctx, tex);
+    if (tex->mtl_sampled_mip_view_cache && ctx->mtl_funcs.mtlDeleteMTLObj) {
+        ctx->mtl_funcs.mtlDeleteMTLObj(ctx, tex->mtl_sampled_mip_view_cache);
+        tex->mtl_sampled_mip_view_cache = NULL;
+    }
 
     if (tex->mtl_data)
     {

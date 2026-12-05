@@ -151,6 +151,7 @@ typedef struct Texture_t {
     GLboolean fixed_sample_locations;
     TextureFace faces[6];
     void    *mtl_data;
+    void    *mtl_sampled_mip_view_cache;
     void    *mtl_gl_sampled_data;
     void    *mtl_depth_read_data[2];
     GLuint   mtl_depth_read_version[2];
