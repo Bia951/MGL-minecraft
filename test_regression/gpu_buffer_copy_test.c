@@ -106,9 +106,22 @@ static int test_upload_followed_by_cpu_writes(void)
     int failed = glGetError() != GL_NO_ERROR || memcmp(actual, expected, sizeof(actual)) != 0;
     fprintf(stderr, "[%s] subdata and write mapping follow queued uploads\n",
             failed ? "FAIL" : "PASS");
+
+    glCopyNamedBufferSubData(buffers[0], buffers[1], 0, 0, sizeof(original));
+    glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
+    dst = glMapBuffer(GL_COPY_WRITE_BUFFER, GL_WRITE_ONLY);
+    if (!dst) return 1;
+    const uint32_t fullReplacement[] = {101, 102, 103, 104};
+    memcpy(dst, fullReplacement, sizeof(fullReplacement));
+    glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+    glGetNamedBufferSubData(buffers[1], 0, sizeof(actual), actual);
+    int fullMapFailed = glGetError() != GL_NO_ERROR ||
+                        memcmp(actual, fullReplacement, sizeof(actual)) != 0;
+    fprintf(stderr, "[%s] full write mapping follows a queued upload\n",
+            fullMapFailed ? "FAIL" : "PASS");
     glUnmapNamedBuffer(buffers[0]);
     glDeleteBuffers(2, buffers);
-    return failed;
+    return failed || fullMapFailed;
 }
 
 static int test_compute_upload_replacement(void)
