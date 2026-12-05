@@ -265,6 +265,12 @@ static void test_elements_count_gpu_written(void)
      * source); GL_SHADER_STORAGE_BARRIER_BIT covers the SSBO write. */
     glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
+    const char *wait_for_writer = getenv("MGL_WAIT_INDIRECT_COUNT_WRITER");
+    if (wait_for_writer && strcmp(wait_for_writer, "1") == 0) {
+        /* The consumer may share the queue with a submitted producer. */
+        glFlush();
+    }
+
     /* DEBUG: verify GPU write */
     if (getenv("MGL_DEBUG_INDIRECT_COUNT_SHADOW")) {
         glFinish();
