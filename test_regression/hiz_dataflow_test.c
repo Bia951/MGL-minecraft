@@ -3,7 +3,7 @@
  *
  * Voxy Hi-Z 数据流复刻测试集（headless, non-interactive, 数值断言）。
  *
- * 复刻 Voxy Hi-Z 管线的 8 个关键可见性环节：
+ * 复刻 Voxy 的关键 GPU 数据流：
  *   1. 深度 texture sampling        — FBO 渲染深度 → sample 深度值
  *   2. textureGather                — 4 邻接 texel 采集
  *   3. R32F imageStore              — compute imageStore 写 R32F → 读回
@@ -12,6 +12,7 @@
  *   6. resize 后 texture/FBO 重建    — 重建不崩溃，新尺寸正确
  *   7. Y 轴方向                     — 渲染已知上下图案，验证 Y 轴与 OpenGL 一致
  *   8. reversed depth               — glDepthFunc(GL_GREATER) + clear 0.0
+ *   9. compute framebuffer rows      — 计算着色器按 OpenGL 行顺序读写
  *
  * Build:  make test-hiz
  * Run:    build/test_hiz_dataflow
@@ -23,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <math.h>
 
 #define GL_GLEXT_PROTOTYPES 1
@@ -788,15 +790,100 @@ static void test_y_axis_direction(void)
     glDeleteTextures(1, &tex);
 }
 
-/* ================================================================== */
-/* Test 8: reversed depth                                             */
-/*                                                                    */
-/* Clear depth to 0.0, glDepthFunc(GL_GREATER).  Draw red at z=0.5   */
-/* (passes: 0.5 > 0.0).  Draw green at z=0.9 (passes: 0.9 > 0.5,     */
-/* wins).  Draw blue at z=0.1 (fails: 0.1 < 0.9, occluded).  Center  */
-/* should be green.  This is the Voxy reversed-depth convention.      */
-/* ================================================================== */
+/* Compute samples both halves of a framebuffer, then writes one GL texel
+ * in a second framebuffer. The unwritten top row must survive. */
+static void test_compute_framebuffer_orientation(void)
+{
+    const char *name = "compute_framebuffer_orientation";
+    GLuint color, depth, output;
+    GLuint source = make_fbo_depth_tex(8, 8, &color, &depth);
+    GLuint dest = make_fbo(8, 8, &output);
+    GLuint draw = link_program_vs_fs(VS_QUAD_TEX,
+        "#version 460 core\n"
+        "in vec2 v_uv; layout(location=0) out vec4 color;\n"
+        "void main() {\n"
+        "    bool upper = v_uv.y > 0.5;\n"
+        "    color = upper ? vec4(1,0,0,1) : vec4(0,1,0,1);\n"
+        "    gl_FragDepth = upper ? 0.75 : 0.25;\n"
+        "}\n");
+    GLuint compute = link_program_compute(
+        "#version 460 core\n"
+        "layout(local_size_x=1) in;\n"
+        "layout(binding=0) uniform sampler2D sourceColor;\n"
+        "layout(binding=1) uniform sampler2D sourceDepth;\n"
+        "layout(binding=2, rgba8) uniform image2D dest;\n"
+        "layout(std430, binding=0) buffer Results { vec4 samples[2]; };\n"
+        "void main() {\n"
+        "    int halfIndex = int(gl_GlobalInvocationID.x);\n"
+        "    vec2 uv = vec2(0.5, halfIndex == 0 ? 0.1875 : 0.8125);\n"
+        "    vec4 color = textureLod(sourceColor, uv, 0.0);\n"
+        "    samples[halfIndex] = vec4(color.rg, textureLod(sourceDepth, uv, 0.0).r, 1);\n"
+        "    if (halfIndex == 0) {\n"
+        "        vec4 top = imageLoad(dest, ivec2(4,7));\n"
+        "        imageStore(dest, ivec2(4,0), top + vec4(0,0,1,0));\n"
+        "    }\n"
+        "}\n");
+    if (!source || !dest || !draw || !compute) {
+        CHECK(name, 0, "setup failed");
+        return;
+    }
 
+    glBindFramebuffer(GL_FRAMEBUFFER, dest);
+    glViewport(0, 0, 8, 8);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(draw);
+    GLuint vao = make_quad_vao();
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindFramebuffer(GL_FRAMEBUFFER, source);
+    glViewport(0, 0, 8, 8);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_ALWAYS);
+    glUseProgram(draw);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_DEPTH_TEST);
+    glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+    GLuint buffer;
+    float samples[8] = {0};
+    glCreateBuffers(1, &buffer);
+    glNamedBufferStorage(buffer, sizeof(samples), samples, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+    glUseProgram(compute);
+    glBindTextureUnit(0, color);
+    glBindTextureUnit(1, depth);
+    glBindImageTexture(2, output, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glDispatchCompute(2, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT);
+    glGetNamedBufferSubData(buffer, 0, sizeof(samples), samples);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, dest);
+    uint8_t bottom[4], top[4];
+    glReadPixels(4, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, bottom);
+    glReadPixels(4, 7, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
+    bool sampled = samples[0] == 0 && samples[1] == 1 && fabsf(samples[2] - 0.25f) < 0.001f &&
+                   samples[4] == 1 && samples[5] == 0 && fabsf(samples[6] - 0.75f) < 0.001f;
+    bool stored = bottom[0] == 255 && bottom[1] == 0 && bottom[2] == 255 &&
+                  top[0] == 255 && top[1] == 0 && top[2] == 0;
+    CHECK(name, sampled && stored,
+          "sampled bottom=(%.2f,%.2f,%.3f) top=(%.2f,%.2f,%.3f), stored bottom=(%u,%u,%u) top=(%u,%u,%u)",
+          samples[0], samples[1], samples[2], samples[4], samples[5], samples[6],
+          bottom[0], bottom[1], bottom[2], top[0], top[1], top[2]);
+
+    glBindImageTexture(2, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    glUseProgram(0);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(draw);
+    glDeleteProgram(compute);
+    glDeleteFramebuffers(1, &source);
+    glDeleteFramebuffers(1, &dest);
+    glDeleteTextures(1, &color);
+    glDeleteTextures(1, &depth);
+    glDeleteTextures(1, &output);
+}
+
+/* GL_GREATER must keep the green quad with the largest depth. */
 static void test_reversed_depth(void)
 {
     const char *name = "reversed_depth";
@@ -935,6 +1022,10 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "\n[8] reversed depth\n");
     test_reversed_depth();
+    drain_errors();
+
+    fprintf(stderr, "\n[9] framebuffer → compute → framebuffer row order\n");
+    test_compute_framebuffer_orientation();
     drain_errors();
 
     fprintf(stderr, "\n========================================\n");

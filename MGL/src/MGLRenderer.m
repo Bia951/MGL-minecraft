@@ -8639,7 +8639,180 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     return true;
 }
 
-- (bool) bindTexturesToComputeEncoder:(id <MTLComputeCommandEncoder>) computeCommandEncoder
+- (id<MTLComputePipelineState>)computeStorageFlipPipelineForProgram:(Program *)program
+                                                           imageID:(GLuint)imageID
+{
+    Spirv *stage = &program->spirv[_COMPUTE_SHADER];
+    if (stage->sample_flip_resource_count != 1u) return nil;
+    const MGLSpirvSampleFlipResource *flip = &stage->sample_flip_resources[0];
+    if (!flip->storage_ops || flip->resource_id != imageID) return nil;
+    if (program->dirty_bits && ![self bindMTLProgram:program]) return nil;
+    if (!stage->compute_storage_flip_attempted) {
+        stage->compute_storage_flip_attempted = GL_TRUE;
+        id<MTLLibrary> library = (__bridge id<MTLLibrary>)stage->mtl_library;
+        id<MTLFunction> original = (__bridge id<MTLFunction>)stage->mtl_function;
+        if (!library || !original) return nil;
+        MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+        bool enabled = true;
+        [values setConstantValue:&enabled type:MTLDataTypeBool atIndex:flip->spec_id];
+        NSError *error = nil;
+        id<MTLFunction> function = [library newFunctionWithName:original.name constantValues:values error:&error];
+        id<MTLComputePipelineState> pipeline = function
+            ? [_device newComputePipelineStateWithFunction:function error:&error] : nil;
+        stage->mtl_compute_storage_flip_pipeline = (void *)CFBridgingRetain(pipeline);
+        if (mglEnvFlagEnabled("MGL_SAMPLE_FLIP_TRACE")) {
+            NSLog(@"MGL COMPUTE STORAGE FLIP program=%u image=%u pipeline=%@ error=%@",
+                program->name, imageID, pipeline, error);
+        }
+    }
+    return (__bridge id<MTLComputePipelineState>)stage->mtl_compute_storage_flip_pipeline;
+}
+
+/* Prepare compute-facing textures before opening the encoder. A translated
+ * storage shader can use render-target storage directly. Other shaders use
+ * a GL-oriented copy whose writes are copied back after dispatch. */
+- (bool)prepareComputeTextures:(Program *)program
+                       sampled:(id<MTLTexture> __strong *)sampled
+                        images:(id<MTLTexture> __strong *)images
+                    usedImages:(bool *)usedImages
+                      pipeline:(id<MTLComputePipelineState> __strong *)pipeline
+{
+    SpirvResourceList *resources = &program->spirv_resources_list[_COMPUTE_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+    for (GLuint i = 0; i < resources->count; i++) {
+        SpirvResource *resource = &resources->list[i];
+        if (mglShouldSkipStageTextureResource(program, _COMPUTE_SHADER, SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, resource)) continue;
+        MTLTextureType type = [self getProgramDeclaredTextureType:_COMPUTE_SHADER
+            type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE index:(int)i];
+        MGLTextureDataKind kind = [self getProgramExpectedTextureDataKind:_COMPUTE_SHADER
+            type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE index:(int)i];
+        for (GLint element = 0; element < MAX(1, resource->gl_array_size); element++) {
+            GLuint slot = mglMetalResourceSlotForElement(resource, element);
+            if (slot >= TEXTURE_UNITS) break;
+            Texture *object = [self textureForSampledResource:element ? NULL : resource
+                metalBinding:slot stage:_COMPUTE_SHADER expectedType:type];
+            if (!object) continue;
+            RETURN_FALSE_ON_FAILURE([self bindMTLTexture:object]);
+            id<MTLTexture> source = (__bridge id<MTLTexture>)object->mtl_data;
+            if (!source) continue;
+            BOOL flip = mglDecideYFlipForSampledRT(object, program) == MGL_YFLIP_USE_SAMPLED_COPY;
+            if (flip && mglMetalPixelFormatHasDepth(source.pixelFormat) && source.sampleCount == 1 &&
+                (source.textureType == MTLTextureType2D || source.textureType == MTLTextureType2DArray)) {
+                if (kind == MGLTextureDataKindFloat) {
+                    RETURN_FALSE_ON_FAILURE([self updateDepthReadCopiesForTexture:object orientationMask:2u]);
+                    source = [self depthReadTextureForObject:object program:program];
+                } else if (kind == MGLTextureDataKindDepth) {
+                    RETURN_FALSE_ON_FAILURE([self updateDepthCompareCopyForTexture:object]);
+                    source = [self depthCompareTextureForObject:object program:program];
+                }
+            } else if (flip && object->mtl_render_target_write_version != 0u &&
+                       [self textureCanUseGLSampledRenderTargetCopy:object source:source]) {
+                if (!mglGLSampledCopyIsFresh(object, source)) {
+                    RETURN_FALSE_ON_FAILURE([self updateGLSampledRenderTargetCopyForTexture:object
+                        source:source reason:"compute_sample_preflight"]);
+                }
+                source = (__bridge id<MTLTexture>)object->mtl_gl_sampled_data;
+            }
+            if (!source) return false;
+            sampled[slot] = mglSampledTextureViewForBaseLevel(object, source);
+        }
+    }
+
+    resources = &program->spirv_resources_list[_COMPUTE_SHADER][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+    BOOL stagingCacheUsed = NO;
+    for (GLuint i = 0; i < resources->count; i++) {
+        SpirvResource *resource = &resources->list[i];
+        if (mglShouldSkipStageTextureResource(program, _COMPUTE_SHADER, SPVC_RESOURCE_TYPE_STORAGE_IMAGE, resource)) continue;
+        GLuint base = resource->sampler_unit >= 0 ? (GLuint)resource->sampler_unit : resource->gl_binding;
+        for (GLint element = 0; element < MAX(1, resource->gl_array_size); element++) {
+            GLuint unit = base + (GLuint)element;
+            if (unit >= TEXTURE_UNITS) break;
+            ImageUnit *binding = &ctx->state.image_units[unit];
+            Texture *object = binding->tex;
+            if (!object || usedImages[unit]) continue;
+            usedImages[unit] = true;
+            RETURN_FALSE_ON_FAILURE([self bindMTLTexture:object]);
+            id<MTLTexture> source = (__bridge id<MTLTexture>)object->mtl_data;
+            if (source.textureType != MTLTextureType2D || source.height <= 1u ||
+                binding->level >= source.mipmapLevelCount ||
+                mglDecideYFlipForSampledRT(object, program) != MGL_YFLIP_USE_SAMPLED_COPY) continue;
+
+            const MTLTextureUsage imageUsage = binding->access == GL_READ_ONLY
+                ? MTLTextureUsageShaderRead : MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            if (resources->count == 1u && resource->gl_array_size <= 1 &&
+                binding->level == 0u && source.sampleCount == 1u && !object->params.swizzled &&
+                source.pixelFormat == MTLPixelFormatRGBA8Unorm && (source.usage & imageUsage) == imageUsage) {
+                *pipeline = [self computeStorageFlipPipelineForProgram:program imageID:resource->_id];
+                if (*pipeline) continue;
+            }
+
+            for (GLuint other = 0; other < TEXTURE_UNITS; other++) {
+                ImageUnit *alias = &ctx->state.image_units[other];
+                if (images[other] && alias->tex == object && alias->level == binding->level) {
+                    images[unit] = images[other];
+                    break;
+                }
+            }
+            if (images[unit]) continue;
+
+            NSUInteger level = binding->level;
+            NSUInteger width = MAX((NSUInteger)1u, source.width >> level);
+            NSUInteger height = MAX((NSUInteger)1u, source.height >> level);
+            id<MTLTexture> staging = stagingCacheUsed ? nil : _computeImageStagingTexture;
+            if (!staging || staging.pixelFormat != source.pixelFormat ||
+                staging.width != width || staging.height != height) {
+                MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:source.pixelFormat
+                    width:width height:height mipmapped:NO];
+                descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                descriptor.storageMode = MTLStorageModePrivate;
+                staging = [_device newTextureWithDescriptor:descriptor];
+            }
+            /* Keep distinct images separate within a dispatch. Reuse one
+             * tracked scratch texture across ordered dispatches on this queue. */
+            if (!stagingCacheUsed && staging) {
+                _computeImageStagingTexture = staging;
+                stagingCacheUsed = YES;
+            }
+            if (!staging || ![self copyComputeImageFromTexture:source level:level
+                toTexture:staging level:0u]) return false;
+            images[unit] = staging;
+        }
+    }
+    return true;
+}
+
+- (bool)finishComputeImages:(id<MTLTexture> const __strong *)images usedImages:(const bool *)usedImages
+{
+    for (GLuint unit = 0; unit < TEXTURE_UNITS; unit++) {
+        ImageUnit *binding = &ctx->state.image_units[unit];
+        if (!usedImages[unit] || binding->access == GL_READ_ONLY) continue;
+        Texture *object = binding->tex;
+        id<MTLTexture> staging = images[unit];
+        if (staging) {
+            BOOL alreadyCopied = NO;
+            for (GLuint other = 0; other < unit; other++) {
+                if (images[other] == staging && ctx->state.image_units[other].access != GL_READ_ONLY) {
+                    alreadyCopied = YES;
+                    break;
+                }
+            }
+            if (alreadyCopied) continue;
+            id<MTLTexture> destination = (__bridge id<MTLTexture>)object->mtl_data;
+            RETURN_FALSE_ON_FAILURE([self copyComputeImageFromTexture:staging level:0u
+                toTexture:destination level:binding->level]);
+        }
+        object->metal_data_authoritative = GL_TRUE;
+        if (object->faces[0].levels && binding->level < object->num_levels) {
+            object->faces[0].levels[binding->level].metal_data_authoritative = GL_TRUE;
+        }
+        if (object->is_render_target) mglInvalidateSampledCopiesForTextureLevel(object, binding->level);
+    }
+    return true;
+}
+
+- (bool)bindTexturesToComputeEncoder:(id<MTLComputeCommandEncoder>)computeCommandEncoder
+                              sampled:(id<MTLTexture> const __strong *)sampled
+                               images:(id<MTLTexture> const __strong *)images
 {
     GLuint count;
     enum {
@@ -8743,7 +8916,8 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                     }
 
                     id<MTLTexture> texture;
-                    texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
+                    texture = gl_texture_type == _TEXTURE ? sampled[metalBinding] : images[glUnit];
+                    if (!texture) texture = (__bridge id<MTLTexture>)ptr->mtl_data;
                     if (!texture) {
                         continue;
                     }
@@ -8752,7 +8926,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                      * a level-specific texture view so imageSize() returns the
                      * dimensions at the bound level (matches the fragment-stage
                      * path).  Sampled textures are not affected. */
-                    if (gl_texture_type == _IMAGE_TEXTURE) {
+                    if (gl_texture_type == _IMAGE_TEXTURE && !images[glUnit]) {
                         GLuint imgLevel = STATE(image_units[glUnit].level);
                         if (imgLevel > 0u) {
                             NSUInteger sliceCount = texture.arrayLength;
@@ -8858,7 +9032,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                     continue;
                 }
 
-                id<MTLTexture> texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
+                id<MTLTexture> texture = sampled[metalSlot] ?: (__bridge id<MTLTexture>)ptr->mtl_data;
                 id<MTLSamplerState> sampler = nil;
                 if (glUnit < TEXTURE_UNITS && STATE(texture_samplers[glUnit])) {
                     Sampler *glSampler = STATE(texture_samplers[glUnit]);
@@ -8912,12 +9086,12 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                     continue;
                 }
 
-                id<MTLTexture> texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
+                id<MTLTexture> texture = images[glUnit] ?: (__bridge id<MTLTexture>)ptr->mtl_data;
 
                 /* For storage images bound to a non-zero mipmap level, create
                  * a level-specific texture view (matches element 0 path). */
                 GLuint imgLevel = STATE(image_units[glUnit].level);
-                if (imgLevel > 0u) {
+                if (imgLevel > 0u && !images[glUnit]) {
                     NSUInteger sliceCount = texture.arrayLength;
                     if (texture.textureType == MTLTextureTypeCube ||
                         texture.textureType == MTLTextureTypeCubeArray) {
@@ -8945,7 +9119,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 #pragma mark ------------------------------------------------------------------------------------------
 #pragma mark processCompute
 #pragma mark ------------------------------------------------------------------------------------------
--(bool)processCompute:(id <MTLComputeCommandEncoder>) computeCommandEncoder
+- (bool)processCompute:(id<MTLComputeCommandEncoder>)computeCommandEncoder
+                sampled:(id<MTLTexture> const __strong *)sampled
+                 images:(id<MTLTexture> const __strong *)images
+               pipeline:(id<MTLComputePipelineState>)pipeline
 {
     // from https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/Compute-Ctx/Compute-Ctx.html#//apple_ref/doc/uid/TP40014221-CH6-SW1
     Program *program;
@@ -8978,21 +9155,39 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         return false;
     }
 
-    id<MTLFunction> func =
-        (__bridge id<MTLFunction>)(program->spirv[_COMPUTE_SHADER].mtl_function);
+    Spirv *stage = &program->spirv[_COMPUTE_SHADER];
+    id<MTLFunction> func = (__bridge id<MTLFunction>)stage->mtl_function;
     if (!func) {
         NSLog(@"MGL COMPUTE ERROR: compute shader for program %u has no Metal function", program->name);
         return false;
     }
 
-    id <MTLComputePipelineState> computePipelineState;
-    NSError *errors;
-    computePipelineState = [_device newComputePipelineStateWithFunction:func error: &errors];
+    id<MTLComputePipelineState> computePipelineState = pipeline ?:
+        (__bridge id<MTLComputePipelineState>)stage->mtl_compute_pipeline;
     if (!computePipelineState) {
-        NSLog(@"MGL COMPUTE ERROR: failed to create compute pipeline for program %u: %@",
-              program->name,
-              errors);
-        return false;
+        NSError *error = nil;
+        if (stage->sample_flip_resource_count) {
+            id<MTLLibrary> library = (__bridge id<MTLLibrary>)stage->mtl_library;
+            MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+            bool enabled = false;
+            for (GLuint i = 0; i < stage->sample_flip_resource_count; i++) {
+                [values setConstantValue:&enabled type:MTLDataTypeBool
+                                 atIndex:stage->sample_flip_resources[i].spec_id];
+            }
+            func = [library newFunctionWithName:func.name constantValues:values error:&error];
+            if (!func) {
+                NSLog(@"MGL COMPUTE ERROR: failed to specialize default pipeline for program %u: %@",
+                    program->name, error);
+                return false;
+            }
+        }
+        computePipelineState = [_device newComputePipelineStateWithFunction:func error:&error];
+        if (!computePipelineState) {
+            NSLog(@"MGL COMPUTE ERROR: failed to create compute pipeline for program %u: %@",
+                  program->name, error);
+            return false;
+        }
+        stage->mtl_compute_pipeline = (void *)CFBridgingRetain(computePipelineState);
     }
 
     [computeCommandEncoder setComputePipelineState:computePipelineState];
@@ -9006,7 +9201,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
     //setTexture:atIndex:
     //setTextures:withRange:
-    RETURN_FALSE_ON_FAILURE([self bindTexturesToComputeEncoder: computeCommandEncoder]);
+    RETURN_FALSE_ON_FAILURE([self bindTexturesToComputeEncoder:computeCommandEncoder sampled:sampled images:images]);
 
     // setSamplerState:atIndex:
     // setSamplerState:lodMinClamp:lodMaxClamp:atIndex:
@@ -9042,17 +9237,16 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
     RETURN_ON_FAILURE([self ensureWritableCommandBuffer:"mtlDispatchCompute"]);
 
-    for (NSUInteger unit = 0; unit < TEXTURE_UNITS; unit++) {
-        Texture *imageTexture = glm_ctx->state.image_units[unit].tex;
-        if (imageTexture) {
-            RETURN_ON_FAILURE([self bindMTLTexture:imageTexture]);
-        }
-
-        Texture *sampledTexture = glm_ctx->state.active_textures[unit];
-        if (sampledTexture) {
-            RETURN_ON_FAILURE([self bindMTLTexture:sampledTexture]);
-        }
+    Program *program = mglResolveProgramForStageFromState(glm_ctx, _COMPUTE_SHADER);
+    if (!program) {
+        mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        return;
     }
+    id<MTLTexture> sampled[TEXTURE_UNITS] = {nil};
+    id<MTLTexture> images[TEXTURE_UNITS] = {nil};
+    bool usedImages[TEXTURE_UNITS] = {false};
+    id<MTLComputePipelineState> pipeline = nil;
+    RETURN_ON_FAILURE([self prepareComputeTextures:program sampled:sampled images:images usedImages:usedImages pipeline:&pipeline]);
 
     id <MTLComputeCommandEncoder> computeCommandEncoder = mglProfileCompute(_currentCommandBuffer, __func__, __LINE__);
     if (!computeCommandEncoder) {
@@ -9060,7 +9254,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         return;
     }
 
-    if (![self processCompute:computeCommandEncoder]) {
+    if (![self processCompute:computeCommandEncoder sampled:sampled images:images pipeline:pipeline]) {
         [computeCommandEncoder endEncoding];
         return;
     }
@@ -9100,21 +9294,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
     [computeCommandEncoder endEncoding];
 
-    for (NSUInteger unit = 0; unit < TEXTURE_UNITS; unit++) {
-        ImageUnit *imageUnit = &glm_ctx->state.image_units[unit];
-        Texture *imageTexture = imageUnit->tex;
-        if (!imageTexture ||
-            (imageUnit->access != GL_WRITE_ONLY && imageUnit->access != GL_READ_WRITE)) {
-            continue;
-        }
-        imageTexture->metal_data_authoritative = GL_TRUE;
-        if (imageTexture->faces[0].levels &&
-            imageUnit->level >= 0 &&
-            imageUnit->level < (GLint)imageTexture->num_levels) {
-            imageTexture->faces[0].levels[imageUnit->level].metal_data_authoritative = GL_TRUE;
-        }
-    }
-
+    RETURN_ON_FAILURE([self finishComputeImages:images usedImages:usedImages]);
     glm_ctx->state.dirty_bits = DIRTY_ALL;
 
     //[self newRenderEncoder];
@@ -9172,17 +9352,16 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
     RETURN_ON_FAILURE([self ensureWritableCommandBuffer:"mtlDispatchComputeIndirect"]);
 
-    for (NSUInteger unit = 0; unit < TEXTURE_UNITS; unit++) {
-        Texture *imageTexture = glm_ctx->state.image_units[unit].tex;
-        if (imageTexture) {
-            RETURN_ON_FAILURE([self bindMTLTexture:imageTexture]);
-        }
-
-        Texture *sampledTexture = glm_ctx->state.active_textures[unit];
-        if (sampledTexture) {
-            RETURN_ON_FAILURE([self bindMTLTexture:sampledTexture]);
-        }
+    Program *program = mglResolveProgramForStageFromState(glm_ctx, _COMPUTE_SHADER);
+    if (!program) {
+        mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        return;
     }
+    id<MTLTexture> sampled[TEXTURE_UNITS] = {nil};
+    id<MTLTexture> images[TEXTURE_UNITS] = {nil};
+    bool usedImages[TEXTURE_UNITS] = {false};
+    id<MTLComputePipelineState> pipeline = nil;
+    RETURN_ON_FAILURE([self prepareComputeTextures:program sampled:sampled images:images usedImages:usedImages pipeline:&pipeline]);
 
     id<MTLComputeCommandEncoder> computeCommandEncoder = mglProfileCompute(_currentCommandBuffer, __func__, __LINE__);
     if (!computeCommandEncoder) {
@@ -9190,7 +9369,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         return;
     }
 
-    if (![self processCompute:computeCommandEncoder]) {
+    if (![self processCompute:computeCommandEncoder sampled:sampled images:images pipeline:pipeline]) {
         [computeCommandEncoder endEncoding];
         return;
     }
@@ -9214,6 +9393,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
     [computeCommandEncoder endEncoding];
 
+    RETURN_ON_FAILURE([self finishComputeImages:images usedImages:usedImages]);
     glm_ctx->state.dirty_bits = DIRTY_ALL;
 }
 

@@ -4250,8 +4250,9 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
      * unsupported resource continues to use the existing sampled mirror. */
     mglLoadEnvFileNextToDylibOnce();
     Spirv *stageState = &ptr->spirv[stage];
-    if (stage == _FRAGMENT_SHADER && !stageState->sample_flip_attempted &&
-        mglTraceEnvFlagEnabled("MGL_RT_SAMPLE_FLIP")) {
+    bool transformImageRows = (stage == _FRAGMENT_SHADER && mglTraceEnvFlagEnabled("MGL_RT_SAMPLE_FLIP")) ||
+        (stage == _COMPUTE_SHADER && mglTraceEnvFlagEnabled("MGL_COMPUTE_RT_FLIP"));
+    if (transformImageRows && !stageState->sample_flip_attempted) {
         stageState->sample_flip_attempted = GL_TRUE;
         uint32_t *replacement = NULL;
         size_t replacementCount = 0u;
@@ -4272,8 +4273,10 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             memset(stageState->sample_flip_resources, 0, sizeof(stageState->sample_flip_resources));
         }
         if (mglTraceEnvFlagEnabled("MGL_SAMPLE_FLIP_TRACE")) {
-            fprintf(stderr, "MGL SAMPLE FLIP IR program=%u stage=%d accepted=%u words=%zu\n",
-                    ptr->name, stage, stageState->sample_flip_resource_count, word_count);
+            fprintf(stderr, "MGL SAMPLE FLIP IR program=%u stage=%d candidates=%u accepted=%u rejected=%u sample_ops=%u fetch_ops=%u words=%zu\n",
+                    ptr->name, stage, stats.candidate_resources,
+                    stageState->sample_flip_resource_count, stats.rejected_resources,
+                    stats.rewritten_sample_ops, stats.rewritten_fetch_ops, word_count);
         }
     }
 
@@ -5793,6 +5796,9 @@ void clearStageCompileState(Program *pptr, int stage)
     }
     mglSafeReleaseMetalObj((void **)&pptr->spirv[stage].mtl_function);
     mglSafeReleaseMetalObj((void **)&pptr->spirv[stage].mtl_library);
+    mglSafeReleaseMetalObj(&pptr->spirv[stage].mtl_compute_pipeline);
+    mglSafeReleaseMetalObj(&pptr->spirv[stage].mtl_compute_storage_flip_pipeline);
+    pptr->spirv[stage].compute_storage_flip_attempted = GL_FALSE;
     for (GLuint set = 0; set < MGL_MAX_ARGUMENT_BUFFER_SETS; set++) {
         mglSafeReleaseMetalObj((void **)&pptr->spirv[stage].mtl_argument_encoders[set]);
         mglSafeReleaseMetalObj((void **)&pptr->spirv[stage].mtl_argument_buffers[set]);

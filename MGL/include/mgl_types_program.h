@@ -100,6 +100,9 @@ typedef struct Spirv_t {
     char *entry_point;
     void *mtl_function;
     void *mtl_library;
+    void *mtl_compute_pipeline;
+    void *mtl_compute_storage_flip_pipeline;
+    GLboolean compute_storage_flip_attempted;
     void *mtl_zero_to_one_function;
     void *mtl_zero_to_one_library;
     void *mtl_upper_left_function;

@@ -357,6 +357,8 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
         }
         mglSafeReleaseMetalObj((void **)&ptr->spirv[i].mtl_function);
         mglSafeReleaseMetalObj((void **)&ptr->spirv[i].mtl_library);
+        mglSafeReleaseMetalObj(&ptr->spirv[i].mtl_compute_pipeline);
+        mglSafeReleaseMetalObj(&ptr->spirv[i].mtl_compute_storage_flip_pipeline);
         mglSafeReleaseMetalObj((void **)&ptr->spirv[i].mtl_zero_to_one_function);
         mglSafeReleaseMetalObj((void **)&ptr->spirv[i].mtl_zero_to_one_library);
         mglSafeReleaseMetalObj((void **)&ptr->spirv[i].mtl_upper_left_function);

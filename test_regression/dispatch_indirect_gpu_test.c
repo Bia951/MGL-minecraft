@@ -523,6 +523,79 @@ static void test_gpu_written_groups_with_finish_sync(void)
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
+static void test_compute_pipeline_relink(void)
+{
+    const char *name = "compute_pipeline_relink";
+    const char *sources[] = {
+        "#version 430 core\n"
+        "layout(local_size_x=1) in; layout(std430,binding=0) buffer Output { uint value; };"
+        "void main() { value = 17u; }",
+        "#version 430 core\n"
+        "layout(local_size_x=1) in; layout(std430,binding=0) buffer Output { uint value; };"
+        "void main() { value = 43u; }",
+    };
+    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    GLuint program = glCreateProgram();
+    GLuint buffer;
+    uint32_t values[2] = {0, 0};
+    glCreateBuffers(1, &buffer);
+    glNamedBufferStorage(buffer, sizeof(uint32_t), values, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+    glAttachShader(program, shader);
+
+    for (int i = 0; i < 2; i++) {
+        glShaderSource(shader, 1, &sources[i], NULL);
+        glCompileShader(shader);
+        glLinkProgram(program);
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (!linked) break;
+        glUseProgram(program);
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glGetNamedBufferSubData(buffer, 0, sizeof(uint32_t), &values[i]);
+    }
+    CHECK(name, values[0] == 17u && values[1] == 43u,
+          "expected values 17 and 43 across relink, got %u and %u", values[0], values[1]);
+    glUseProgram(0);
+    glDeleteBuffers(1, &buffer);
+    glDeleteProgram(program);
+    glDeleteShader(shader);
+}
+
+static void test_default_uniform_with_buffer_blocks(void)
+{
+    GLuint program = link_program_compute(
+        "#version 450 core\n"
+        "layout(local_size_x=1) in;\n"
+        "layout(std140,binding=0) uniform Input { uint value; };\n"
+        "layout(std430,binding=0) buffer Output { uint result; };\n"
+        "layout(location=5) uniform uint addend;\n"
+        "void main() { result = value + addend; }\n");
+    CHECK("link compute with overlapping UBO/SSBO binding points and default uniform",
+          program != 0, "link failed");
+    if (!program) return;
+
+    GLuint buffers[2];
+    const GLuint input[4] = {17, 0, 0, 0};
+    GLuint result = 0;
+    glCreateBuffers(2, buffers);
+    glNamedBufferStorage(buffers[0], sizeof(input), input, 0);
+    glNamedBufferStorage(buffers[1], sizeof(result), &result, 0);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, buffers[0]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[1]);
+    glUseProgram(program);
+    glUniform1ui(5, 29);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetNamedBufferSubData(buffers[1], 0, sizeof(result), &result);
+    CHECK("default uniform is visible alongside argument buffer resources",
+          result == 46 && glGetError() == GL_NO_ERROR, "expected 46, got %u", result);
+    glUseProgram(0);
+    glDeleteProgram(program);
+    glDeleteBuffers(2, buffers);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -560,6 +633,12 @@ int main(int argc, char **argv)
     fprintf(stderr, "\n[4] Diagnostic: GPU-written args with glFinish sync before indirect dispatch\n");
     test_gpu_written_groups_with_finish_sync();
     drain_errors();
+
+    fprintf(stderr, "\n[5] Replace a previously dispatched compute program\n");
+    test_compute_pipeline_relink();
+    drain_errors();
+
+    test_default_uniform_with_buffer_blocks();
 
     fprintf(stderr, "\n========================================\n");
     fprintf(stderr, "  PASS: %d   FAIL: %d\n", g_pass, g_fail);

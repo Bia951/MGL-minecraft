@@ -377,6 +377,40 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
     return copiedMask;
 }
 
+- (BOOL)copyComputeImageFromTexture:(id<MTLTexture>)source
+                              level:(NSUInteger)sourceLevel
+                          toTexture:(id<MTLTexture>)destination
+                              level:(NSUInteger)destinationLevel
+{
+    /* An 8-bit RGBA UNORM channel round-trips exactly through float.
+     * Copy it texture-to-texture in one encoder. The raw path preserves
+     * bits for formats that need it or textures without shader-write usage. */
+    if (source.pixelFormat == MTLPixelFormatRGBA8Unorm &&
+        source.pixelFormat == destination.pixelFormat && source.sampleCount == 1u &&
+        destination.sampleCount == 1u && (source.usage & MTLTextureUsageShaderRead) &&
+        (destination.usage & MTLTextureUsageShaderWrite)) {
+        NSRange slice = NSMakeRange(0u, 1u);
+        id<MTLTexture> src = sourceLevel == 0u ? source :
+            [source newTextureViewWithPixelFormat:source.pixelFormat textureType:MTLTextureType2D
+                levels:NSMakeRange(sourceLevel, 1u) slices:slice];
+        id<MTLTexture> dst = destinationLevel == 0u ? destination :
+            [destination newTextureViewWithPixelFormat:destination.pixelFormat textureType:MTLTextureType2D
+                levels:NSMakeRange(destinationLevel, 1u) slices:slice];
+        if (src && dst && ([self computeSampledCopyFromTexture:src toTexture:dst mipLevels:1u mask:1u] & 1u)) {
+            return YES;
+        }
+    }
+
+    NSUInteger bytesPerPixel = mglCopyImageRawPixelSize(source.pixelFormat);
+    if (!bytesPerPixel) return NO;
+    MTLSize size = MTLSizeMake(MAX((NSUInteger)1u, source.width >> sourceLevel),
+                              MAX((NSUInteger)1u, source.height >> sourceLevel), 1u);
+    MTLOrigin zero = MTLOriginMake(0, 0, 0);
+    return [self copyImageFlippedRowsFromTexture:source level:sourceLevel origin:zero
+        toTexture:destination level:destinationLevel origin:zero size:size
+        bytesPerPixel:bytesPerPixel];
+}
+
 /* Reverse physical rows without interpreting texels: NaN payloads, integer
  * values, sRGB bytes and depth bits all pass through unchanged. The two
  * private buffers are reused on our serial queue with tracked GPU hazards. */

@@ -714,6 +714,11 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
     if (tex->mtl_data && tex->is_render_target) {
         id<MTLTexture> existingTexture = (__bridge id<MTLTexture>)(tex->mtl_data);
         MTLTextureUsage requiredRenderTargetUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        BOOL imageAccessChanged = (tex->dirty_bits & DIRTY_TEXTURE_ACCESS) != 0 &&
+            (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA)) == 0;
+        if (imageAccessChanged && tex->access != GL_READ_ONLY) {
+            requiredRenderTargetUsage |= MTLTextureUsageShaderWrite;
+        }
         NSUInteger requiredMipLevels =
             (tex->target == GL_RENDERBUFFER || tex->samples > 1u)
                 ? 1u
@@ -780,6 +785,9 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                 // Fallback: use the old CPU-data-upload path
                 tex->dirty_bits |= DIRTY_TEXTURE_DATA;
             }
+        } else if (imageAccessChanged) {
+            /* A change to image access does not redefine existing texels. */
+            tex->dirty_bits &= ~DIRTY_TEXTURE_ACCESS;
         }
     }
 
@@ -1051,6 +1059,9 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
 	            Spirv *stage = &ptr->spirv[i];
 	            mglSafeReleaseMetalObj((void **)&stage->mtl_function);
 	            mglSafeReleaseMetalObj((void **)&stage->mtl_library);
+                mglSafeReleaseMetalObj(&stage->mtl_compute_pipeline);
+                mglSafeReleaseMetalObj(&stage->mtl_compute_storage_flip_pipeline);
+                stage->compute_storage_flip_attempted = GL_FALSE;
 	            mglSafeReleaseMetalObj((void **)&stage->mtl_zero_to_one_function);
 	            mglSafeReleaseMetalObj((void **)&stage->mtl_zero_to_one_library);
 	            mglSafeReleaseMetalObj((void **)&stage->mtl_upper_left_function);
@@ -3518,6 +3529,10 @@ create_new_command_buffer:
     if (limit > 64u) limit = 64u;
     for (uint32_t flipIndex = 0; flipIndex < limit; flipIndex++) {
         MGLSpirvSampleFlipResource *flipResource = &spirv->sample_flip_resources[flipIndex];
+        /* 1-v does not preserve NEAREST's texel choice at exact boundaries
+         * (notably with REPEAT). Mixed sample/fetch users share a binding,
+         * so keep the mirror unless every access is an integer fetch. */
+        if (flipResource->sample_ops != 0u) continue;
         SpirvResource *resource = NULL;
         GLuint resourceIndex = 0u;
         for (GLuint i = 0; i < resources->count; i++) {

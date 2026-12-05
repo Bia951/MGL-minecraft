@@ -52,6 +52,11 @@ static bool isImageQuery(uint16_t op)
            op == SpvOpImageQuerySamples;
 }
 
+static bool isStorageAccess(uint16_t op)
+{
+    return op == SpvOpImageRead || op == SpvOpImageWrite;
+}
+
 static bool isSampling(uint16_t op)
 {
     switch (op) {
@@ -206,8 +211,10 @@ extern "C" bool mglTransformSPIRVSampleFlip(
         std::map<uint32_t,Resource> resources;
         std::set<uint32_t> usedSpecIds;
         uint32_t bound=inlined[3], boolType=0, floatType=0, intType=0, vec2Int=0;
+        bool compute = false;
         for(const Inst &i:ins) {
             uint16_t op=opcode(i);
+            if (op == SpvOpEntryPoint && i.size() >= 3 && i[1] == SpvExecutionModelGLCompute) compute = true;
             bool hasResult=false,hasType=false;
             SpvHasResultAndType(static_cast<SpvOp>(op),&hasResult,&hasType);
             if(hasResult&&hasType&&i.size()>=3) valueTypes[i[2]]=i[1];
@@ -228,7 +235,8 @@ extern "C" bool mglTransformSPIRVSampleFlip(
                 auto im=imageTypes.find(imageId);
                 if(im!=imageTypes.end()) {
                     Resource r; r.id=i[2];r.imageType=imageId;
-                    r.eligible=im->second.dim==SpvDim2D&&im->second.arrayed==0&&im->second.ms==0&&im->second.sampled==1&&im->second.depth!=2;
+                    r.eligible=im->second.dim==SpvDim2D&&im->second.arrayed==0&&im->second.ms==0&&
+                        im->second.sampled==(compute?2u:1u)&&im->second.depth!=2;
                     resources[r.id]=r;
                 }
             }
@@ -236,7 +244,7 @@ extern "C" bool mglTransformSPIRVSampleFlip(
         std::map<uint32_t,Origins> origins;
         for(auto &r:resources) origins[r.first].insert(r.first);
         std::map<uint32_t,bool> rejected;
-        std::map<uint32_t,uint32_t> sampleCounts,fetchCounts;
+        std::map<uint32_t,uint32_t> sampleCounts,fetchCounts,storageCounts;
         auto mergeOrigin=[&](uint32_t destination,uint32_t source) {
             auto it=origins.find(source); if(!destination||it==origins.end()) return false;
             Origins &to=origins[destination]; size_t old=to.size(); to.insert(it->second.begin(),it->second.end()); return to.size()!=old;
@@ -272,10 +280,24 @@ extern "C" bool mglTransformSPIRVSampleFlip(
                 continue;
             }
             Origins used;
-            if(isSampling(op)||isImageQuery(op)) originsAt(i,3,&used);
+            if (op == SpvOpImageWrite) originsAt(i,1,&used);
+            else if(isSampling(op)||isImageQuery(op)||isStorageAccess(op)) originsAt(i,3,&used);
             else hasOrigin(i,origins,&used);
             if(used.empty()) continue;
             if(isImageQuery(op)) continue;
+            if (compute && isStorageAccess(op)) {
+                const size_t coordIndex = op == SpvOpImageWrite ? 2u : 4u;
+                const size_t operandCount = op == SpvOpImageWrite ? 4u : 5u;
+                for (uint32_t r : used) {
+                    if (used.size() != 1 || i.size() != operandCount || !resources[r].eligible ||
+                        !typeVector(types, valueTypes[i[coordIndex]], 2, false)) {
+                        rejected[r] = true;
+                    } else {
+                        ++storageCounts[r];
+                    }
+                }
+                continue;
+            }
             if(isSampling(op)) {
                 if(used.size()!=1) {for(uint32_t r:used)rejected[r]=true;continue;}
                 if(i.size()<4) {for(uint32_t r:used)rejected[r]=true;continue;}
@@ -307,7 +329,7 @@ extern "C" bool mglTransformSPIRVSampleFlip(
         }
 
         std::vector<uint32_t> accepted;
-        for(auto &p:resources) if(p.second.eligible&&!rejected[p.first]&&(sampleCounts[p.first]||fetchCounts[p.first])) accepted.push_back(p.first);
+        for(auto &p:resources) if(p.second.eligible&&!rejected[p.first]&&(sampleCounts[p.first]||fetchCounts[p.first]||storageCounts[p.first])) accepted.push_back(p.first);
         if(out_stats) {out_stats->candidate_resources=static_cast<uint32_t>(resources.size());out_stats->rejected_resources=static_cast<uint32_t>(resources.size()-accepted.size());}
         if(accepted.size()>resource_capacity||accepted.size()>MGL_SPIRV_SAMPLE_FLIP_MAX_RESOURCES) {
             accepted.resize(std::min(resource_capacity,static_cast<size_t>(MGL_SPIRV_SAMPLE_FLIP_MAX_RESOURCES)));
@@ -324,7 +346,7 @@ extern "C" bool mglTransformSPIRVSampleFlip(
         std::map<uint32_t,uint32_t> specFor;
         std::vector<Inst> annotations, typeDeclarations, declarations, preFunction;
         if(std::find_if(ins.begin(),ins.end(),[](const Inst&i){return opcode(i)==SpvOpTypeBool;})==ins.end()) typeDeclarations.push_back(makeInst(SpvOpTypeBool,{boolType}));
-        bool needsImageQuery=std::any_of(accepted.begin(),accepted.end(),[&](uint32_t r){return fetchCounts[r]!=0;});
+        bool needsImageQuery=std::any_of(accepted.begin(),accepted.end(),[&](uint32_t r){return fetchCounts[r]!=0 || storageCounts[r]!=0;});
         bool needsSample=std::any_of(accepted.begin(),accepted.end(),[&](uint32_t r){return sampleCounts[r]!=0;});
         if(needsSample) {
             if(!floatType) {fail("32-bit float type unavailable for sample coordinates");return false;}
@@ -344,7 +366,7 @@ extern "C" bool mglTransformSPIRVSampleFlip(
             annotations.push_back(makeInst(SpvOpDecorate,{spec,SpvDecorationSpecId,sid}));
             declarations.push_back(makeInst(SpvOpSpecConstantFalse,{boolType,spec}));
             if(*out_resource_count<MGL_SPIRV_SAMPLE_FLIP_MAX_RESOURCES && *out_resource_count<resource_capacity) {
-                out_resources[*out_resource_count]={r,sid}; ++*out_resource_count;
+                out_resources[*out_resource_count]={r,sid,sampleCounts[r],fetchCounts[r],storageCounts[r]}; ++*out_resource_count;
             }
         }
         std::vector<Inst> transformed;
@@ -357,6 +379,28 @@ extern "C" bool mglTransformSPIRVSampleFlip(
             if(!insertedDecl&&op==SpvOpFunction) {transformed.insert(transformed.end(),declarations.begin(),declarations.end());insertedDecl=true;}
             Inst i=orig; Origins used;
             if(isSampling(op)) originsAt(orig,3,&used);
+            if (compute && isStorageAccess(op)) {
+                const size_t imageIndex = op == SpvOpImageWrite ? 1u : 3u;
+                const size_t coordIndex = imageIndex + 1u;
+                Origins images;
+                originsAt(orig, imageIndex, &images);
+                if (images.size() == 1) {
+                    auto flip = specFor.find(*images.begin());
+                    if (flip != specFor.end()) {
+                        uint32_t coord = i[coordIndex], coordType = valueTypes[coord];
+                        uint32_t extent = alloc(), height = alloc(), lastRow = alloc(), y = alloc();
+                        uint32_t reflected = alloc(), selected = alloc(), newCoord = alloc();
+                        transformed.push_back(makeInst(SpvOpImageQuerySize,{vec2Int,extent,i[imageIndex]}));
+                        transformed.push_back(makeInst(SpvOpCompositeExtract,{intType,height,extent,1}));
+                        transformed.push_back(makeInst(SpvOpISub,{intType,lastRow,height,oneInt}));
+                        transformed.push_back(makeInst(SpvOpCompositeExtract,{intType,y,coord,1}));
+                        transformed.push_back(makeInst(SpvOpISub,{intType,reflected,lastRow,y}));
+                        transformed.push_back(makeInst(SpvOpSelect,{intType,selected,flip->second,reflected,y}));
+                        transformed.push_back(makeInst(SpvOpCompositeInsert,{coordType,newCoord,selected,coord,1}));
+                        i[coordIndex] = newCoord;
+                    }
+                }
+            }
             if(isSampling(op)&&!used.empty()) {
                 uint32_t root=*used.begin(); auto sf=specFor.find(root);
                 if(sf!=specFor.end()) {
