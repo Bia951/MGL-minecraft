@@ -2301,6 +2301,7 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
 // mtlSwapBuffersLocked:.  These are only called within this file.
 @interface MGLIndirectCountCompletion : NSObject
 @property (atomic) BOOL completed;
+@property (nonatomic, weak) id<MTLCommandBuffer> commandBuffer;
 @end
 
 @implementation MGLIndirectCountCompletion
@@ -10803,6 +10804,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     }
     if (cb != _indirectCountTrackedCommandBuffer) {
         MGLIndirectCountCompletion *completion = [MGLIndirectCountCompletion new];
+        completion.commandBuffer = cb;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
             completion.completed = finished.status == MTLCommandBufferStatusCompleted;
         }];
@@ -10825,7 +10827,21 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     if (!backing || backing.storageMode != MTLStorageModeShared || !backing.contents ||
         offset > backing.length || sizeof(*count) > backing.length - offset) return false;
     MGLIndirectCountCompletion *completion = (id)[_indirectCountWriters objectForKey:backing];
-    if (!completion.completed) return false;
+    if (!completion.completed) {
+        id<MTLCommandBuffer> writer = completion.commandBuffer;
+        if (!mglEnvFlagEnabled("MGL_WAIT_INDIRECT_COUNT_WRITER") || !writer ||
+            writer == _currentCommandBuffer || writer.status < MTLCommandBufferStatusCommitted ||
+            writer.status == MTLCommandBufferStatusError) return false;
+        /* Earlier draws encoded on the current command buffer are independent
+         * of this count. Keep them queued while the tracked writer completes. */
+        [writer waitUntilCompleted];
+        if (writer.status != MTLCommandBufferStatusCompleted) return false;
+        uint64_t frame = mglBufferSyncAuditFrame();
+        if (frame) {
+            fprintf(stderr, "MGL BUFFER SYNC frame=%llu path=indirect_count_writer_wait offset=%zu\n",
+                    (unsigned long long)frame, offset);
+        }
+    }
     memcpy(count, (const uint8_t *)backing.contents + offset, sizeof(*count));
     /* The legacy readback refreshed this part of the CPU shadow too. */
     if (buf->data.buffer_data && offset <= buf->data.buffer_size &&
