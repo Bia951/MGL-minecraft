@@ -175,8 +175,7 @@ static void mglMarkTextureParameterDirty(GLMContext ctx, Texture *tex, GLenum pn
         return;
     }
 
-    if ((tex->name == 21u || tex->name == 27u) &&
-        mglTraceTextureNameDiagnosticsEnabled()) {
+    if (mglTraceTextureNameDiagnosticsEnabled()) {
         mglTraceLogExternal("TEX_PARAM tex=%u pname=0x%x minFilter=0x%x magFilter=0x%x wrapS=0x%x wrapT=0x%x base=%u max=%u minLod=%.3f maxLod=%.3f mips=%u",
                             (unsigned)tex->name,
                             (unsigned)pname,

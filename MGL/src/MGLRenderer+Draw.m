@@ -2248,6 +2248,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                         boundSampledCopy = YES;
                     }
                 }
+                if (boundSampledCopy) mglAuditGLSampledCopy(ptr, "bind", 0u, "sample_binding");
                 if (!boundSampledCopy && ptr->mtl_gl_sampled_data &&
                     !mglTextureCanUseGLSampledRenderTargetCopy(ptr)) {
                     mglLogSkippedGLSampledRenderTargetCopy(ctx,
@@ -2577,6 +2578,13 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             }
             if (directFlip && ptr->mtl_data) {
                 texture = [self sampleFlipTextureViewForObject:ptr];
+                if (texture && expectedKind == MGLTextureDataKindFloat &&
+                    !mglMetalPixelFormatHasDepth(texture.pixelFormat)) {
+                    const MGLSpirvSampleFlipResource *entry =
+                        &sampleProgram->spirv[_FRAGMENT_SHADER].sample_flip_resources[flipIndex];
+                    mglAuditGLSampledCopy(ptr, "direct", 0u,
+                        entry->sample_ops ? "normalized_sampling" : "integer_texel_fetch");
+                }
                 if (directFlip && mglEnvFlagEnabled("MGL_SAMPLE_FLIP_TRACE")) {
                     static unsigned traceCount;
                     if (traceCount++ < 64u) NSLog(@"MGL SAMPLE FLIP DIRECT program=%u resource=%u texture=%u format=%lu levels=%lu",
@@ -3081,6 +3089,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                     boundSampledCopy = YES;
                 }
             }
+            if (boundSampledCopy) mglAuditGLSampledCopy(ptr, "bind", 0u, "sample_binding");
             if (!boundSampledCopy && ptr->mtl_gl_sampled_data &&
                 !mglTextureCanUseGLSampledRenderTargetCopy(ptr)) {
                 mglLogSkippedGLSampledRenderTargetCopy(ctx,
@@ -4233,6 +4242,15 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                 int flipIndex = stage == _FRAGMENT_SHADER
                     ? mglSampleFlipResourceIndex(program, resource) : -1;
                 if (flipIndex >= 0 && ((directSampleMask >> flipIndex) & 1u)) continue;
+                if (stage == _FRAGMENT_SHADER && program->spirv[stage].sample_flip_attempted) {
+                    const char *reason = flipIndex < 0 ? "ir_unsupported"
+                        : program->spirv[stage].sample_flip_resources[flipIndex].sample_ops
+                            ? "normalized_sampling"
+                        : object->params.swizzled ? "component_swizzle"
+                        : mglTextureIsAttachmentOfFramebuffer(ctx->state.framebuffer, object)
+                            ? "current_attachment" : "runtime_gate";
+                    mglAuditGLSampledCopy(object, "fallback", 0u, reason);
+                }
                 if (!mglGLSampledCopyIsFresh(object, source)) {
                     if (batchColorCopies) {
                         unsigned index = 0;

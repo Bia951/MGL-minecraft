@@ -1163,7 +1163,7 @@ void mglMarkTextureLevelRenderTargetWrittenImpl(Texture *tex,
      * injection and the RT holds Metal-top-origin data. */
     tex->mtl_render_yflip_authority = (tex->mtl_render_target_write_version << 1);
 
-    if (tex->name == 8u && mglEnvFlagEnabled("MGL_TRACE_RT_WRITE_MARKS")) {
+    if (mglEnvFlagEnabled("MGL_TRACE_RT_WRITE_MARKS")) {
         id<MTLTexture> mtlTexture = tex->mtl_data ? (__bridge id<MTLTexture>)(tex->mtl_data) : nil;
         mglTraceLog("RT_WRITE_MARK tex=%u level=%u oldRtVer=%u newRtVer=%u caller=%s:%d mtl=%p fmt=%lu size=%lux%lu dirty=0x%x sampledVer=%u copy=%p",
                     (unsigned)tex->name,
@@ -2159,7 +2159,7 @@ void mglLogSkippedGLSampledRenderTargetCopy(GLMContext glctx,
                     tex ? (unsigned)tex->width : 0u,
                     tex ? (unsigned)tex->height : 0u,
                     reason ? reason : "",
-                    mglProgramHasExistingFramebufferSampleYFlip(program) ? 1 : 0);
+                    0);
     }
 }
 

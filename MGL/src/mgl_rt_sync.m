@@ -19,6 +19,34 @@
  */
 
 #import "mgl_rt_sync.h"
+#import "mgl_frame_activity.h"
+#include <stdlib.h>
+
+void mglAuditGLSampledCopy(Texture *tex, const char *event, uint32_t mask,
+                          const char *reason)
+{
+    static bool enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("MGL_RT_SAMPLE_COPY_AUDIT");
+        enabled = value && atoi(value) != 0;
+    });
+    if (!enabled || !tex) return;
+    uint64_t frame = MGL_FRAME_LOAD(g_mglSwapCallCount);
+    if (frame % 30u != 0u) return;
+    /* Bound accidental long diagnostic sessions; sampled-frame boundaries
+     * remain unknown to the audit consumer, not evidence of unused work. */
+    static _Atomic uint64_t events;
+    if (atomic_fetch_add_explicit(&events, 1u, memory_order_relaxed) >= 200000u) return;
+    id<MTLTexture> source = (__bridge id<MTLTexture>)tex->mtl_data;
+    NSLog(@"MGL COPY AUDIT frame=%llu event=%s object=%p source=%p copy=%p version=%u copied_version=%u mask=0x%x dirty=0x%x size=%lux%lu format=%lu levels=%u reason=%s",
+          (unsigned long long)frame, event, tex, source, tex->mtl_gl_sampled_data,
+          tex->mtl_render_target_write_version, tex->mtl_gl_sampled_write_version,
+          mask, tex->mtl_gl_sampled_dirty_mip_mask,
+          (unsigned long)source.width, (unsigned long)source.height,
+          (unsigned long)source.pixelFormat,
+          tex->mtl_gl_sampled_levels, reason ? reason : "unknown");
+}
 
 /* findTexture is implemented in textures.c and resolves a GL texture name to
  * a Texture *.  Declared here so this module does not need to include the
