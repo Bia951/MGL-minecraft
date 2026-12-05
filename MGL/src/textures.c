@@ -997,6 +997,7 @@ static void mglDetachTextureFromFramebuffers(GLuint name, void *data, void *user
         if (fbo->color_attachments[i].buf.tex == deleted) {
             fbo->color_attachments[i].buf.tex = NULL;
             fbo->color_attachments[i].texture = 0u;
+            fbo->color_attachment_bitfield &= ~(1u << i);
             fbo->dirty_bits |= DIRTY_FBO_TEX;
         }
     }
@@ -1947,6 +1948,21 @@ bool checkTexLevelParams(GLMContext ctx, Texture *tex, GLint level, GLuint inter
     {
         if (level != 0)
         {
+            GLsizei max_size = mglSafeMaxTextureSize(ctx);
+            GLint max_level = 0;
+            while (max_size > 1) {
+                max_size >>= 1;
+                max_level++;
+            }
+            if (level > max_level) {
+                fprintf(stderr,
+                        "MGL ERROR: checkTexLevelParams level exceeds GL_MAX_TEXTURE_SIZE tex=%u level=%d maxLevel=%d\n",
+                        tex->name,
+                        level,
+                        max_level);
+                return false;
+            }
+
             GLint check_level = level;
             base_width = tex->width;
             base_height = tex->height;
@@ -1957,7 +1973,11 @@ bool checkTexLevelParams(GLMContext ctx, Texture *tex, GLint level, GLuint inter
                 base_height = MAX(base_height >> 1, 1u);
             }
 
-            if (width != base_width || height != base_height)
+            /* TexImage accepts zero dimensions. They make this level
+             * incomplete, but do not preserve the previous image or fail
+             * because its dimensions differ from the expected mip size. */
+            if (width != 0 && height != 0 &&
+                (width != base_width || height != base_height))
             {
                 fprintf(stderr,
                         "MGL ERROR: checkTexLevelParams size mismatch tex=%u level=%d got=%dx%d expected=%ux%u base=%ux%u\n",
@@ -2577,48 +2597,7 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
     // all the levels are created on a tex storage call.. if we get here we should just assert
     if (tex->immutable_storage)
     {
-        // Compatibility: Treat glTexImage* on immutable texture as glTexSubImage*
-        // This allows guests to update content using glTexImage* which is common in some drivers
-        // We pass 0 for offsets. texSubImage will handle validation.
-        if (pixels == NULL) {
-            // Allocation-only call against immutable storage: nothing to upload.
-            return true;
-        }
-        return texSubImage(ctx, tex, face, level, 0, 0, 0, width, height, depth, format, type, pixels);
-    }
-
-    /*
-     * Minecraft/LWJGL can submit a zero-sized tail mip (for example 16x16
-     * level 5 -> 0x0) while walking a mip chain. GL accepts non-negative
-     * dimensions, but there is no Metal/CPU storage to create for a zero-sized
-     * image. Treat this as a successful no-op instead of turning it into a
-     * repeated INVALID_OPERATION from checkTexLevelParams().
-     */
-    if (level > 0 && (width == 0 || height == 0 || depth == 0))
-    {
-        static uint64_t s_zero_tail_mip_logs = 0;
-        uint64_t hit = ++s_zero_tail_mip_logs;
-
-        if (hit <= 64ull || (hit % 1024ull) == 0ull)
-        {
-            fprintf(stderr,
-                    "MGL TRACE createTextureLevel skip zero-sized tail mip tex=%u target=0x%x face=%u level=%d size=%dx%dx%d base=%ux%ux%u numLevels=%u mipmapLevels=%u hit=%llu\n",
-                    tex ? tex->name : 0u,
-                    tex ? tex->target : 0u,
-                    face,
-                    level,
-                    width,
-                    height,
-                    depth,
-                    tex ? tex->width : 0u,
-                    tex ? tex->height : 0u,
-                    tex ? tex->depth : 0u,
-                    tex ? tex->num_levels : 0u,
-                    tex ? tex->mipmap_levels : 0u,
-                    (unsigned long long)hit);
-        }
-
-        return true;
+        ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
     }
 
     /* Remap compressed internalformat to sized uncompressed equivalent early,
@@ -2752,6 +2731,7 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
         tex->faces[face].levels[level].last_upload_size = 0u;
         tex->faces[face].levels[level].last_src_ptr = NULL;
         tex->faces[face].levels[level].last_src_hash = 0ull;
+        tex->faces[face].levels[level].metal_data_authoritative = GL_FALSE;
         tex->faces[face].levels[level].complete = true;
         tex->complete = true;
         return true;
@@ -2759,6 +2739,8 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
 
     if (width == 0 || height == 0 || depth == 0)
     {
+        TextureLevel *lvl = &tex->faces[face].levels[level];
+        tex->is_array = is_array;
         fprintf(stderr,
                 "MGL TRACE createTextureLevel zero-sized image tex=%u target=0x%x face=%u level=%d size=%dx%dx%d\n",
                 tex->name,
@@ -2768,19 +2750,36 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
                 width,
                 height,
                 depth);
-        tex->faces[face].levels[level].pitch = 0;
-        tex->faces[face].levels[level].data_size = 0;
-        tex->faces[face].levels[level].data = 0;
-        tex->faces[face].levels[level].has_initialized_data = GL_FALSE;
-        tex->faces[face].levels[level].ever_written = GL_FALSE;
-        tex->faces[face].levels[level].suspicious_zero_upload = GL_FALSE;
-        tex->faces[face].levels[level].last_init_source = kTexInitNone;
-        tex->faces[face].levels[level].last_upload_size = 0u;
-        tex->faces[face].levels[level].last_src_ptr = NULL;
-        tex->faces[face].levels[level].last_src_hash = 0ull;
-        tex->faces[face].levels[level].complete = false;
+        if (lvl->data && lvl->data_size > 0u) {
+            kern_return_t kr = vm_deallocate((vm_map_t)mach_task_self(),
+                                             lvl->data,
+                                             lvl->data_size);
+            if (kr != KERN_SUCCESS) {
+                fprintf(stderr,
+                        "MGL WARNING: createTextureLevel zero-sized image vm_deallocate failed tex=%u face=%u level=%d data=%p size=%zu kr=%d\n",
+                        tex->name,
+                        face,
+                        level,
+                        (void *)(uintptr_t)lvl->data,
+                        lvl->data_size,
+                        kr);
+            }
+        }
+        lvl->pitch = 0;
+        lvl->data_size = 0;
+        lvl->data = 0;
+        lvl->has_initialized_data = GL_FALSE;
+        lvl->ever_written = GL_FALSE;
+        lvl->suspicious_zero_upload = GL_FALSE;
+        lvl->last_init_source = kTexInitNone;
+        lvl->last_upload_size = 0u;
+        lvl->last_src_ptr = NULL;
+        lvl->last_src_hash = 0ull;
+        lvl->metal_data_authoritative = GL_FALSE;
+        lvl->complete = false;
         tex->complete = false;
         tex->dirty_bits |= DIRTY_TEXTURE_LEVEL;
+        mglReleaseGLSampledTextureCopy(ctx, tex, "zero-sized texImage");
         STATE(dirty_bits) |= DIRTY_TEX;
         return true;
     }
@@ -2800,6 +2799,7 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
         tex->faces[face].levels[level].last_upload_size = 0u;
         tex->faces[face].levels[level].last_src_ptr = pixels;
         tex->faces[face].levels[level].last_src_hash = 0ull;
+        tex->faces[face].levels[level].metal_data_authoritative = GL_FALSE;
         tex->faces[face].levels[level].complete = true;
         tex->dirty_bits |= DIRTY_TEXTURE_LEVEL;
         STATE(dirty_bits) |= DIRTY_TEX;
@@ -3011,6 +3011,8 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
         }
     };
 
+    /* Successful TexImage commits a new image, including same-size redefinitions. */
+    tex->faces[face].levels[level].metal_data_authoritative = GL_FALSE;
     tex->faces[face].levels[level].complete = true;
     if (!has_upload_source) {
         tex->faces[face].levels[level].has_initialized_data = GL_FALSE;
@@ -5715,8 +5717,16 @@ void mglGetTextureImage(GLMContext ctx, GLuint texture, GLint level, GLenum form
         return;
     }
     
-    GLsizei width = tex->width >> level;
-    GLsizei height = tex->height >> level;
+    /* Resolve queued draws before choosing a CPU shadow. DSA reads have the
+     * same visibility contract as glGetTexImage. */
+    mglFlushPendingDrawsForTexture(ctx, tex);
+    TextureLevel *lvl = &tex->faces[0].levels[level];
+    if (!lvl->complete) {
+        ERROR_RETURN(GL_INVALID_OPERATION);
+        return;
+    }
+    GLsizei width = (GLsizei)lvl->width;
+    GLsizei height = (GLsizei)lvl->height;
     if (width < 1) width = 1;
     if (height < 1) height = 1;
     
@@ -5744,14 +5754,11 @@ void mglGetTextureImage(GLMContext ctx, GLuint texture, GLint level, GLenum form
         return;
     }
 
-    TextureLevel *lvl = &tex->faces[0].levels[level];
-    if (!lvl || !lvl->complete) {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-
-
-    if (mglCopyTextureLevelToPackBuffer(lvl, tex->internalformat, width, height, 1, format, type, &pack_layout, pixels, ctx->state.pack.swap_bytes == GL_TRUE)) {
+    bool needs_gpu_readback =
+        (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
+        tex->metal_data_authoritative || lvl->metal_data_authoritative;
+    if (!needs_gpu_readback &&
+        mglCopyTextureLevelToPackBuffer(lvl, tex->internalformat, width, height, 1, format, type, &pack_layout, pixels, ctx->state.pack.swap_bytes == GL_TRUE)) {
         return;
     }
 
@@ -5886,7 +5893,11 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
         return;
     }
 
-    if (mglCopyTextureSubRectToPackBuffer(lvl,
+    mglFlushPendingDrawsForTexture(ctx, tex);
+    bool needs_gpu_readback =
+        (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
+        tex->metal_data_authoritative || lvl->metal_data_authoritative;
+    if (!needs_gpu_readback && mglCopyTextureSubRectToPackBuffer(lvl,
                                           tex->internalformat,
                                           xoffset,
                                           yoffset,

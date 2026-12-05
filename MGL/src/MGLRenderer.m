@@ -6211,6 +6211,13 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         if (check_end < check_start)
             check_end = check_start;
 
+        /* Non-mipmap minification filters only require the base image.
+         * Keep the backing mip allocation independent of this sampling check:
+         * other levels may be rendered or exposed by a later mip window. */
+        if (tex->params.min_filter == GL_NEAREST || tex->params.min_filter == GL_LINEAR) {
+            check_end = check_start;
+        }
+
         for(int face=0; face<completeness_check_faces; face++)
         {
             for (GLuint i=check_start; i<=check_end; i++)

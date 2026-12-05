@@ -2132,6 +2132,13 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
         return;
     }
 
+    id<MTLTexture> originalBase = tex->mtl_data ? (__bridge id<MTLTexture>)tex->mtl_data : nil;
+    /* A generated mip chain may require replacement storage. A GPU-owned
+     * 2D base image cannot be reconstructed from its stale CPU allocation. */
+    BOOL preserveBase = originalBase && tex->target == GL_TEXTURE_2D &&
+        (tex->faces[0].levels[0].last_init_source == kTexRenderTargetWrite ||
+         tex->faces[0].levels[0].metal_data_authoritative);
+    BOOL originalOrientation = mglRTWriteAuthorityIsCurrentAndUsesOriginal(tex);
     RETURN_ON_FAILURE([self processGLState: false]);
 
     // end encoding on current render encoder
@@ -2164,8 +2171,34 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     }
 
     @try {
+        if (preserveBase && originalBase != texture) {
+            [blitCommandEncoder copyFromTexture:originalBase sourceSlice:0 sourceLevel:0
+                sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(originalBase.width, originalBase.height, 1)
+                toTexture:texture destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            tex->faces[0].levels[0].metal_data_authoritative = GL_TRUE;
+            mglInvalidateSampledCopiesForTextureLevel(tex, 0u);
+            tex->mtl_render_yflip_authority = (tex->mtl_render_target_write_version << 1) |
+                (originalOrientation ? 1u : 0u);
+        }
         [blitCommandEncoder generateMipmapsForTexture:texture];
         [blitCommandEncoder endEncoding];
+
+        /* Generation writes every derived mip after endRenderEncoding may
+         * already have refreshed the sampled copy of the base-level draw.
+         * Invalidate those levels too, preserving the source orientation. */
+        NSUInteger faceCount = (tex->target == GL_TEXTURE_CUBE_MAP ||
+                                tex->target == GL_TEXTURE_CUBE_MAP_ARRAY) ? 6u : 1u;
+        for (NSUInteger level = 1u; level < texture.mipmapLevelCount; ++level) {
+            mglInvalidateSampledCopiesForTextureLevel(tex, (GLuint)level);
+            for (NSUInteger face = 0u; face < faceCount; ++face) {
+                TextureLevel *generated = &tex->faces[face].levels[level];
+                generated->ever_written = GL_TRUE;
+                generated->has_initialized_data = GL_TRUE;
+                generated->metal_data_authoritative = GL_TRUE;
+            }
+        }
     } @catch (NSException *exception) {
         NSLog(@"MGL ERROR: generateMipmapsForTexture failed for texture %u: %@",
               tex->name,
