@@ -69,7 +69,7 @@ typedef struct {
     KEY_SET(key.state, 3, ctx->state.caps.sample_alpha_to_coverage);
     KEY_SET(key.state, 4, ctx->state.caps.sample_alpha_to_one);
     KEY_SET(key.state, 5, mglEnvFlagEnabled("MGL_ENABLE_ICB_PIPELINES"));
-    KEY_SET(key.state, 33, mglEnvFlagEnabled("MGL_SPARSE_VERTEX_SIGNATURE"));
+    KEY_SET(key.state, 33, mglEnvFlagEnabledDefaultOn("MGL_SPARSE_VERTEX_SIGNATURE"));
     KEY_SET(key.state, 6, ctx->state.max_color_attachments);
     KEY_SET(key.state, 7, ctx->state.framebuffer != NULL);
     KEY_SET(key.state, 8, ctx->pixel_format.format);

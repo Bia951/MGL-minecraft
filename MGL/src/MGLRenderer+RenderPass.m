@@ -5678,11 +5678,14 @@ stencil_format_ok:;
 
 	            if (!pipelineResolvedFromCache && _pipelineStateCache && currentProgramName != 0) {
 	                uint64_t pipelineSig = mglPipelineDescriptorSignature(pipelineStateDescriptor);
-                uint64_t vertexSig = mglEnvFlagEnabled("MGL_SPARSE_VERTEX_SIGNATURE")
+                /* Unconfigured slots retain reset defaults. Reading them just
+                 * to hash the descriptor allocates unused Metal subobjects. */
+                BOOL sparseVertexSignature = mglEnvFlagEnabledDefaultOn("MGL_SPARSE_VERTEX_SIGNATURE");
+                uint64_t vertexSig = sparseVertexSignature
                     ? mglVertexDescriptorSignatureForMasks(vertexDescriptor,
                         _vertexDescriptorAttributeMask, _vertexDescriptorLayoutMask)
                     : mglVertexDescriptorSignature(vertexDescriptor);
-	                const uint64_t pipelineCacheKeyWords[11] = {
+	                const uint64_t pipelineCacheKeyWords[12] = {
 	                    (uint64_t)currentProgramName,
 	                    (uint64_t)(unsigned)state->var.clip_origin,
 	                    (uint64_t)(unsigned)state->var.clip_depth_mode,
@@ -5693,7 +5696,9 @@ stencil_format_ok:;
                     currentFragmentProgram ? currentFragmentProgram->msl_texture_cache_instance_id : 0u,
                     currentFragmentProgram ? currentFragmentProgram->msl_texture_cache_generation : 0u,
                     (uint64_t)(uintptr_t)(__bridge void *)pipelineStateDescriptor.vertexFunction,
-                    (uint64_t)(uintptr_t)(__bridge void *)pipelineStateDescriptor.fragmentFunction
+                    (uint64_t)(uintptr_t)(__bridge void *)pipelineStateDescriptor.fragmentFunction,
+                    /* Keep the two hash algorithms in separate cache domains. */
+                    (uint64_t)sparseVertexSignature
 	                };
 	                pipelineCacheKey = [NSData dataWithBytes:pipelineCacheKeyWords
 	                                                  length:sizeof(pipelineCacheKeyWords)];
