@@ -5159,6 +5159,26 @@ void glBlendFuncSeparatei(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAl
     ctx->dispatch.blend_func_separatei(ctx, buf, srcRGB, dstRGB, srcAlpha, dstAlpha);
 }
 
+void glBlendEquationiARB(GLuint buf, GLenum mode)
+{
+    glBlendEquationi(buf, mode);
+}
+
+void glBlendEquationSeparateiARB(GLuint buf, GLenum modeRGB, GLenum modeAlpha)
+{
+    glBlendEquationSeparatei(buf, modeRGB, modeAlpha);
+}
+
+void glBlendFunciARB(GLuint buf, GLenum src, GLenum dst)
+{
+    glBlendFunci(buf, src, dst);
+}
+
+void glBlendFuncSeparateiARB(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha)
+{
+    glBlendFuncSeparatei(buf, srcRGB, dstRGB, srcAlpha, dstAlpha);
+}
+
 void glDrawArraysIndirect(GLenum mode, const void *indirect)
 {
     GLMContext ctx = GET_CONTEXT();

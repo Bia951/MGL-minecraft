@@ -960,6 +960,18 @@ static int test_program_switch(unsigned char *pixels, const char *out_path)
 static int test_blend(unsigned char *pixels, const char *out_path)
 {
     (void)out_path;
+    GLint extension_count = 0;
+    GLboolean has_indexed_blend = GL_FALSE;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &extension_count);
+    for (GLint i = 0; i < extension_count; i++) {
+        const char *name = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (name && strcmp(name, "GL_ARB_draw_buffers_blend") == 0) {
+            has_indexed_blend = GL_TRUE;
+            break;
+        }
+    }
+    if (!has_indexed_blend) return 1;
+
     GLuint fbo, tex;
     fbo = make_fbo(REG_W, REG_H, &tex);
     if (!fbo) return 1;
@@ -997,7 +1009,9 @@ static int test_blend(unsigned char *pixels, const char *out_path)
 
     /* Semi-transparent red triangle over it, blending on */
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquationSeparateiARB(0, GL_FUNC_ADD, GL_FUNC_ADD);
+    glBlendFuncSeparateiARB(0, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                            GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     GLuint vbo_t = make_vbo(TRI_VERTS, sizeof(TRI_VERTS));
     glBindBuffer(GL_ARRAY_BUFFER, vbo_t);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
