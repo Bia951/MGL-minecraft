@@ -121,6 +121,38 @@ static void mglUpdateDepthShadowForClear(GLMContext ctx)
                 (GLfloat)ctx->state.var.depth_clear_value;
 }
 
+static bool mglCopyShadowRows(GLMContext ctx,
+                             const Texture *source, const Texture *destination,
+                             const void *sourceShadow, void *destinationShadow,
+                             size_t pixelSize,
+                             GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                             GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1)
+{
+    if (source == destination || ctx->state.caps.scissor_test ||
+        srcX0 < 0 || srcY0 < 0 || dstX0 < 0 || dstY0 < 0 ||
+        srcX1 > (GLint)source->width || srcY1 > (GLint)source->height ||
+        dstX1 > (GLint)destination->width || dstY1 > (GLint)destination->height ||
+        srcX1 - srcX0 != dstX1 - dstX0 || srcY1 - srcY0 != dstY1 - dstY0) {
+        return false;
+    }
+
+    const uint8_t *src = sourceShadow;
+    uint8_t *dst = destinationShadow;
+    const size_t srcPitch = (size_t)source->width * pixelSize;
+    const size_t dstPitch = (size_t)destination->width * pixelSize;
+    const size_t rowBytes = (size_t)(srcX1 - srcX0) * pixelSize;
+    src += (size_t)srcY0 * srcPitch + (size_t)srcX0 * pixelSize;
+    dst += (size_t)dstY0 * dstPitch + (size_t)dstX0 * pixelSize;
+    if (rowBytes == srcPitch && rowBytes == dstPitch) {
+        memcpy(dst, src, rowBytes * (size_t)(dstY1 - dstY0));
+    } else {
+        for (GLint row = 0; row < dstY1 - dstY0; row++) {
+            memcpy(dst + (size_t)row * dstPitch, src + (size_t)row * srcPitch, rowBytes);
+        }
+    }
+    return true;
+}
+
 void mglBlitDepthShadow(GLMContext ctx,
                         GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
                         GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1)
@@ -131,6 +163,11 @@ void mglBlitDepthShadow(GLMContext ctx,
     Texture *destination = drawFBO ? mglStencilAttachmentTexture(&drawFBO->depth) : NULL;
     if (!source || !destination || !source->depth_shadow || !mglEnsureDepthShadow(destination) ||
         srcX1 <= srcX0 || srcY1 <= srcY0 || dstX1 <= dstX0 || dstY1 <= dstY0) return;
+    if (source->depth_shadow_width == source->width &&
+        source->depth_shadow_height == source->height &&
+        mglCopyShadowRows(ctx, source, destination, source->depth_shadow,
+                          destination->depth_shadow, sizeof(GLfloat),
+                          srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1)) return;
     GLint srcW = srcX1 - srcX0, srcH = srcY1 - srcY0;
     GLint dstW = dstX1 - dstX0, dstH = dstY1 - dstY0;
     for (GLint y = dstY0; y < dstY1; y++) {
@@ -194,6 +231,11 @@ void mglBlitStencilShadow(GLMContext ctx,
         srcX1 <= srcX0 || srcY1 <= srcY0 || dstX1 <= dstX0 || dstY1 <= dstY0) {
         return;
     }
+    if (source->stencil_shadow_width == source->width &&
+        source->stencil_shadow_height == source->height &&
+        mglCopyShadowRows(ctx, source, destination, source->stencil_shadow,
+                          destination->stencil_shadow, sizeof(GLubyte),
+                          srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1)) return;
     GLint srcW = srcX1 - srcX0;
     GLint srcH = srcY1 - srcY0;
     GLint dstW = dstX1 - dstX0;
