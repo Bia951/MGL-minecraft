@@ -2,7 +2,32 @@
 #import "mgl_gpu_profile.h"
 #import "mgl_frame_activity.h"
 #import <objc/runtime.h>
+#include <limits.h>
 #include <stdlib.h>
+#include <string.h>
+
+/* Global rather than per-CB: independent upload/readback buffers must also
+ * invalidate an otherwise empty current command buffer's reusable fence. */
+static uint64_t mglFenceWorkGeneration = 1;
+bool mglEmptyFenceReuseEnabled(void)
+{
+    static bool enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("MGL_EMPTY_FENCE_REUSE");
+        enabled = value && strcmp(value, "1") == 0;
+    });
+    return enabled;
+}
+uint64_t mglFenceWorkSerial(void)
+{
+    return __atomic_load_n(&mglFenceWorkGeneration, __ATOMIC_RELAXED);
+}
+void mglFenceRecordWork(void)
+{
+    if (mglEmptyFenceReuseEnabled())
+        __atomic_add_fetch(&mglFenceWorkGeneration, 1u, __ATOMIC_RELAXED);
+}
 
 @interface MGLGPUProfile : NSObject
 @property id<MTLCounterSampleBuffer> samples;
@@ -23,6 +48,22 @@ static int profileMode(void)
     return enabled;
 }
 
+static int profileInterval(void)
+{
+    static int interval = 30;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("MGL_GPU_PROFILE_INTERVAL");
+        if (!value) return;
+        char *end = NULL;
+        long parsed = strtol(value, &end, 10);
+        if (end != value && *end == '\0' && parsed > 0 && parsed <= INT_MAX) {
+            interval = (int)parsed;
+        }
+    });
+    return interval;
+}
+
 bool mglGPUProfileEnabled(void) { return profileMode() != 0; }
 
 static MGLGPUProfile *profileForBuffer(id<MTLCommandBuffer> cb)
@@ -32,7 +73,7 @@ static MGLGPUProfile *profileForBuffer(id<MTLCommandBuffer> cb)
     MGLGPUProfile *p = objc_getAssociatedObject(cb, &key);
     if (p) return p;
     uint64_t frame = MGL_FRAME_LOAD(g_mglSwapCallCount);
-    if (frame % 30 != 0) return nil;
+    if (frame % (uint64_t)profileInterval() != 0) return nil;
     id<MTLDevice> device = cb.device;
     if (profileMode() == 1 && ![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
         static dispatch_once_t warning;
@@ -127,18 +168,21 @@ static MTLRenderPassDescriptor *profileRenderDescriptor(id<MTLCommandBuffer> cb,
 
 id<MTLRenderCommandEncoder> mglProfileRender(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *pass, const char *site, unsigned line, unsigned program, unsigned fbo)
 {
+    mglFenceRecordWork();
     if (mglGPUProfileEnabled()) pass = profileRenderDescriptor(cb,pass,site,line,program,fbo);
     return [cb renderCommandEncoderWithDescriptor:pass];
 }
 
 id<MTLParallelRenderCommandEncoder> mglProfileParallelRender(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *pass, const char *site, unsigned line, unsigned program, unsigned fbo)
 {
+    mglFenceRecordWork();
     if (mglGPUProfileEnabled()) pass = profileRenderDescriptor(cb,pass,site,line,program,fbo);
     return [cb parallelRenderCommandEncoderWithDescriptor:pass];
 }
 
 id<MTLComputeCommandEncoder> mglProfileCompute(id<MTLCommandBuffer> cb, const char *site, unsigned line)
 {
+    mglFenceRecordWork();
     if (!mglGPUProfileEnabled()) return [cb computeCommandEncoder];
     MGLGPUProfile *p = profileForBuffer(cb);
     if (!p.samples) return [cb computeCommandEncoder];
@@ -153,6 +197,7 @@ id<MTLComputeCommandEncoder> mglProfileCompute(id<MTLCommandBuffer> cb, const ch
 
 id<MTLBlitCommandEncoder> mglProfileBlit(id<MTLCommandBuffer> cb, const char *site, unsigned line)
 {
+    mglFenceRecordWork();
     if (!mglGPUProfileEnabled()) return [cb blitCommandEncoder];
     MGLGPUProfile *p = profileForBuffer(cb);
     if (!p.samples) return [cb blitCommandEncoder];

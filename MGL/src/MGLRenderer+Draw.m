@@ -4974,7 +4974,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                     [self saveDedupStateToWorker:&preGroupState];
 
                     if (_currentCommandBuffer) {
-                        [self commitCommandBufferWithAGXRecovery:_currentCommandBuffer];
+                        [self commitCommandBufferWithAGXRecovery:_currentCommandBuffer reason:"parallel_group"];
                         _currentCommandBuffer = nil;
                     }
                     if (![self newCommandBufferLocked]) {
