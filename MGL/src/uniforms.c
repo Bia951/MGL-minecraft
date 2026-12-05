@@ -329,16 +329,9 @@ static GLboolean mglActiveUniformResourceHasName(const SpirvResource *res)
     return res && mglSafeCStringLength(res->name, NULL);
 }
 
-static GLboolean mglActiveUniformNamesMatch(const char *resource_name, const char *query_name)
+static GLboolean mglActiveUniformNamesMatchWithLengths(const char *resource_name, size_t resource_len,
+                                                       const char *query_name, size_t query_len)
 {
-    size_t resource_len = 0u;
-    size_t query_len = 0u;
-
-    if (!mglSafeCStringLength(resource_name, &resource_len) ||
-        !mglSafeCStringLength(query_name, &query_len)) {
-        return GL_FALSE;
-    }
-
     if (resource_len == query_len && memcmp(resource_name, query_name, resource_len) == 0) {
         return GL_TRUE;
     }
@@ -388,6 +381,15 @@ static GLboolean mglActiveUniformNamesMatch(const char *resource_name, const cha
 
     return GL_FALSE;
 }
+
+static GLboolean mglActiveUniformNamesMatch(const char *resource_name, const char *query_name)
+{
+    size_t resource_len, query_len;
+    return mglSafeCStringLength(resource_name, &resource_len) &&
+           mglSafeCStringLength(query_name, &query_len) &&
+           mglActiveUniformNamesMatchWithLengths(resource_name, resource_len, query_name, query_len);
+}
+
 
 static GLboolean mglActiveUniformBlockMemberNamesMatch(const char *block_name,
                                                        const char *member_name,
@@ -1268,29 +1270,9 @@ static GLboolean mglUniformBlockReferencedByStage(Program *program, const SpirvR
     return GL_FALSE;
 }
 
-GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
+static bool mglFindUniformLocation(Program *ptr, const GLchar *name, size_t query_name_len,
+                                   GLint *result)
 {
-    if (!ctx) {
-        return -1;
-    }
-
-    if (!name || !mglSafeCStringLength(name, NULL)) {
-        ERROR_RETURN_VALUE(GL_INVALID_VALUE, -1);
-    }
-
-    if (isProgram(ctx, program) == GL_FALSE) {
-        ERROR_RETURN_VALUE(GL_INVALID_VALUE, -1);
-    }
-
-    Program *ptr = mglUniformGetNamedProgram(ctx, program, __FUNCTION__);
-    if (!ptr) {
-        ERROR_RETURN_VALUE(GL_INVALID_VALUE, -1);
-    }
-
-    if (ptr->linked_glsl_program == NULL) {
-        ERROR_RETURN_VALUE(GL_INVALID_OPERATION, -1);
-    }
-
     const int resource_types[] = {
         SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT,
         SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
@@ -1313,9 +1295,11 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
             {
                 SpirvResource *list = resources->list;
                 const char *str = list[i].name;
-                if (!mglSafeCStringLength(str, NULL)) {
-                    continue;
-                }
+                /* Reflection owns these NUL-terminated strings. Only the
+                 * application-provided query needs a virtual-memory probe. */
+                if (!str) continue;
+                size_t resource_name_len = strnlen(str, MGL_SAFE_CSTRING_MAX);
+                if (resource_name_len == MGL_SAFE_CSTRING_MAX) continue;
 
                 if (res_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
                     list[i].ubo_members &&
@@ -1325,17 +1309,21 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
                         for (GLuint m = 0; m < list[i].ubo_member_count; m++) {
                             const SpirvUBOMember *member = &list[i].ubo_members[m];
                             const char *mqn = member->query_name ? member->query_name : member->name;
-                            if (mglSafeCStringEquals(mqn, name)) {
-                                return base_location + member->location_offset;
+                            if (!mqn) continue;
+                            size_t mqn_len = strnlen(mqn, MGL_SAFE_CSTRING_MAX);
+                            if (mqn_len == MGL_SAFE_CSTRING_MAX) continue;
+                            if (mqn_len == query_name_len &&
+                                memcmp(mqn, name, query_name_len) == 0) {
+                                *result = base_location + member->location_offset;
+                                return true;
                             }
                             /* Handle array-element queries like "u0[0].m1[1]"
                              * when the reflected member is "u0[0].m1[0]".
                              * Match the base name (everything before the last
                              * "[N]" suffix) and add the parsed index to the
                              * member's location_offset. */
-                            if (mqn && member->size > 1) {
-                                size_t mqn_len = strlen(mqn);
-                                size_t q_len = strlen(name);
+                            if (member->size > 1) {
+                                size_t q_len = query_name_len;
                                 if (mqn_len >= 3u &&
                                     mqn[mqn_len - 3u] == '[' &&
                                     mqn[mqn_len - 2u] == '0' &&
@@ -1347,9 +1335,8 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
                                     size_t sub_len = q_len - mqn_len + 3u - 2u; /* content between [ and ] */
                                     long parsed = mglParseStrictArraySubscript(name + mqn_len - 2u, sub_len);
                                     if (parsed >= 0 && parsed < member->size) {
-                                        return base_location +
-                                               member->location_offset +
-                                               (GLint)parsed;
+                                        *result = base_location + member->location_offset + (GLint)parsed;
+                                        return true;
                                     }
                                 }
                             }
@@ -1357,10 +1344,9 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
                     }
                 }
 
-                size_t resource_name_len = strlen(str);
-                size_t query_name_len = strlen(name);
                 GLint array_element = 0;
-                GLboolean name_matches = mglSafeCStringEquals(str, name);
+                GLboolean name_matches = resource_name_len == query_name_len &&
+                    memcmp(str, name, query_name_len) == 0;
                 if (!name_matches && list[i].gl_array_size > 0 &&
                     query_name_len > resource_name_len + 2u &&
                     strncmp(str, name, resource_name_len) == 0 &&
@@ -1375,7 +1361,7 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
                 }
                 /* Multi-dimensional array: query "a[2][1]" matches
                  * resource "a[2][1][0]" (query omits trailing [0]). */
-                if (!name_matches && mglActiveUniformNamesMatch(str, name)) {
+                if (!name_matches && mglActiveUniformNamesMatchWithLengths(str, resource_name_len, name, query_name_len)) {
                     name_matches = GL_TRUE;
                 }
 
@@ -1391,11 +1377,42 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
                                 ? list[i].uniform_location
                                 : ((list[i].location != 0xffffffffu) ? (GLint)list[i].location : (GLint)gl_binding)));
 
-                    return location >= 0 ? location + array_element : location;
+                    *result = location >= 0 ? location + array_element : location;
+                    return true;
                 }
             }
         }
     }
+
+    return false;
+}
+
+GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
+{
+    if (!ctx) {
+        return -1;
+    }
+
+    size_t query_name_len;
+    if (!mglSafeCStringLength(name, &query_name_len)) {
+        ERROR_RETURN_VALUE(GL_INVALID_VALUE, -1);
+    }
+
+    if (isProgram(ctx, program) == GL_FALSE) {
+        ERROR_RETURN_VALUE(GL_INVALID_VALUE, -1);
+    }
+
+    Program *ptr = mglUniformGetNamedProgram(ctx, program, __FUNCTION__);
+    if (!ptr) {
+        ERROR_RETURN_VALUE(GL_INVALID_VALUE, -1);
+    }
+
+    if (ptr->linked_glsl_program == NULL) {
+        ERROR_RETURN_VALUE(GL_INVALID_OPERATION, -1);
+    }
+
+    GLint location;
+    if (mglFindUniformLocation(ptr, name, query_name_len, &location)) return location;
 
     /* Fallback: try "_mgl_loose." prefix for aggregated loose uniforms.
      * mglAggregateLooseUniforms packs loose uniforms into a struct
@@ -1404,18 +1421,17 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
      * retry with the prefixed name here. */
     if (strncmp(name, "_mgl_loose", 10) != 0) {
         char alias[256];
-        size_t name_len = strlen(name);
         static const char *prefixes[] = {
             "_mgl_loose_v.", "_mgl_loose_f.", "_mgl_loose_c.",
             "_mgl_loose_g.", "_mgl_loose_tc.", "_mgl_loose_te."
         };
         for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
             size_t prefix_len = strlen(prefixes[i]);
-            if (name_len + prefix_len >= sizeof(alias)) continue;
+            if (query_name_len + prefix_len >= sizeof(alias)) continue;
             memcpy(alias, prefixes[i], prefix_len);
-            memcpy(alias + prefix_len, name, name_len + 1);
-            GLint location = mglGetUniformLocation(ctx, program, alias);
-            if (location >= 0) return location;
+            memcpy(alias + prefix_len, name, query_name_len + 1);
+            if (mglFindUniformLocation(ptr, alias, prefix_len + query_name_len, &location) &&
+                location >= 0) return location;
         }
     }
 
@@ -2126,7 +2142,7 @@ static void mglUniformCore(GLMContext ctx, GLint location, void *ptr,
         uniformSlot->buf = newBuffer(ctx, GL_UNIFORM_BUFFER, internalName);
         buf = uniformSlot->buf;
         if (buf) {
-            buf->plain_uniform_snapshot_private = mglPackedUniformReuseEnabled();
+            buf->plain_uniform_snapshot_private = GL_TRUE;
             insertHashElement(&ctx->state.buffer_table, internalName, buf);
         }
     }

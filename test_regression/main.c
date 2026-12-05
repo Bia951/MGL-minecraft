@@ -1086,7 +1086,60 @@ static int test_shared_uniform(unsigned char *pixels, const char *out_path)
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
-    /* x=0.4 shifts right; g=1,b=1 -> teal fragment. One write, both stages. */
+    /* Probe several private plain uniforms before restoring the golden draw.
+     * Four matrix translations place one triangle in each quadrant. */
+    GLuint progProbe = link_program(
+        "#version 330 core\n"
+        "layout(location=0) in vec2 a_pos;\n"
+        "uniform mat4 u_transform;\n"
+        "void main(){ gl_Position=u_transform*vec4(a_pos,0.0,1.0); }\n",
+        "#version 330 core\n"
+        "uniform vec4 u_color; out vec4 f;\n"
+        "void main(){ f=u_color; }\n");
+    if (!progProbe) return 3;
+    glUseProgram(progProbe);
+    GLint transformLoc = glGetUniformLocation(progProbe, "u_transform");
+    GLint colorLoc = glGetUniformLocation(progProbe, "u_color");
+    const float transforms[4][16] = {
+        {0.4f,0,0,0, 0,0.4f,0,0, 0,0,1,0, -0.5f,0.5f,0,1},
+        {0.4f,0,0,0, 0,0.4f,0,0, 0,0,1,0,  0.5f,0.5f,0,1},
+        {0.4f,0,0,0, 0,0.4f,0,0, 0,0,1,0, -0.5f,-0.5f,0,1},
+        {0.4f,0,0,0, 0,0.4f,0,0, 0,0,1,0,  0.5f,-0.5f,0,1},
+    };
+    const float colors[4][4] = {
+        {1,0,0,1}, {0,1,0,1}, {0,0,1,1}, {1,1,1,1},
+    };
+    for (int i = 0; i < 4; ++i) {
+        glUniformMatrix4fv(transformLoc, 1, GL_FALSE, transforms[i]);
+        glUniform4fv(colorLoc, 1, colors[i]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glFinish();
+    glReadPixels(0, 0, REG_W, REG_H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        fprintf(stderr, "  [shared_uniform matrix probe: GL error 0x%x]\n", error);
+        return 4;
+    }
+    const int probe_x[4] = {32, 96, 32, 96};
+    const int probe_y[4] = {90, 90, 26, 26};
+    for (int i = 0; i < 4; ++i) {
+        const unsigned char *p = pixels + ((probe_y[i] * REG_W + probe_x[i]) * 4);
+        int ok = (colors[i][0] ? p[0] > 200 : p[0] < 40) &&
+                 (colors[i][1] ? p[1] > 200 : p[1] < 40) &&
+                 (colors[i][2] ? p[2] > 200 : p[2] < 40) && p[3] > 200;
+        if (!ok) {
+            fprintf(stderr, "  [shared_uniform matrix probe %d: rgba=%u,%u,%u,%u]\n",
+                    i, p[0], p[1], p[2], p[3]);
+            return 5;
+        }
+    }
+    glDeleteProgram(progProbe);
+
+    /* Original cross-stage shared write: x shifts the triangle; g/b color it. */
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    clear_color(0.1f, 0.1f, 0.1f);
+    glUseProgram(prog);
     glUniform4f(glGetUniformLocation(prog, "u_tint"), 0.4f, 1.0f, 1.0f, 1.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glFinish();
