@@ -6208,6 +6208,9 @@ static void mglTextureBufferRangeImpl(GLMContext ctx, GLuint texture, GLenum int
     ERROR_CHECK_RETURN(offset <= buf->size, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(attach_size <= buf->size - offset, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(((size_t)attach_size / bytes_per_texel) > 0, GL_INVALID_VALUE);
+    buf->upload_source_exposed = GL_TRUE;
+    buf->upload_replace_exposed = GL_TRUE;
+    buf->indirect_count_other_writer = GL_TRUE;
 
     /*
      * Some render paths re-specify the same texel-buffer attachment before

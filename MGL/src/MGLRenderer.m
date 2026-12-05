@@ -2299,6 +2299,13 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
 // Forward declarations for private helpers extracted from
 // createMTLTextureFromGLTexture:, mapGLBuffersToMTLBufferMap:stage:, and
 // mtlSwapBuffersLocked:.  These are only called within this file.
+@interface MGLIndirectCountCompletion : NSObject
+@property (atomic) BOOL completed;
+@end
+
+@implementation MGLIndirectCountCompletion
+@end
+
 @interface MGLRenderer ()
 // createMTLTextureFromGLTexture: helpers
 - (id<MTLTexture>)createMTLTexelBufferTexture:(Texture *)tex;
@@ -4375,6 +4382,18 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                     entry->metal_binding_index = metal_binding;
                     entry->has_metal_binding = GL_TRUE;
                     entry->buf = buf;
+                    if (_indirectCountReadEnabled && stage != _COMPUTE_SHADER &&
+                        ((spvc_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER &&
+                          !resource->storage_read_only) ||
+                         spvc_type == SPVC_RESOURCE_TYPE_ATOMIC_COUNTER)) {
+                        buf->indirect_count_other_writer = GL_TRUE;
+                    }
+                    if ((buf->storage_flags & GL_CLIENT_STORAGE_BIT) &&
+                        ((spvc_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER &&
+                          !resource->storage_read_only) ||
+                         spvc_type == SPVC_RESOURCE_TYPE_ATOMIC_COUNTER)) {
+                        buf->upload_source_exposed = GL_TRUE;
+                    }
                     entry->offset = baseBinding->offset;
                     entry->size = baseBinding->size;
                     if (spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
@@ -4845,6 +4864,10 @@ static BOOL mglSnapshotSharedDirtyBuffer(id<MTLDevice> device,
     if (!device || !ptr || !buffer || buffer.storageMode != MTLStorageModeShared ||
         !cpuData || (uintptr_t)cpuData < 0x1000u ||
         cpuData == buffer.contents) {
+        return YES;
+    }
+    if (ptr->shared_persistent_read) {
+        /* The client owns a pointer into this backing until unmap. */
         return YES;
     }
 
@@ -8597,6 +8620,11 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
             continue;
         }
 
+        if (_indirectCountReadEnabled && ptr->indirect_count_candidate &&
+            (map->resource_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER ||
+             map->resource_type == SPVC_RESOURCE_TYPE_ATOMIC_COUNTER)) {
+            [self recordIndirectCountShaderBinding:ptr stage:_COMPUTE_SHADER];
+        }
         [computeCommandEncoder setBuffer:buffer offset:bindOffset atIndex:metalBindingIndex];
     }
 
@@ -10748,6 +10776,113 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 }
 
 #pragma mark C interface to mtlMapUnmapBuffer
+- (void)recordIndirectCountShaderBinding:(Buffer *)buf stage:(int)stage
+{
+    if (!_indirectCountReadEnabled || !buf) return;
+    if (stage != _COMPUTE_SHADER) {
+        buf->indirect_count_other_writer = GL_TRUE;
+        return;
+    }
+    if (!buf->indirect_count_candidate || buf->indirect_count_other_writer) return;
+    id<MTLBuffer> backing = (__bridge id<MTLBuffer>)buf->data.mtl_data;
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    if (!backing || !cb || cb.status != MTLCommandBufferStatusNotEnqueued) {
+        buf->indirect_count_other_writer = GL_TRUE;
+        return;
+    }
+    if (!_indirectCountWriters) {
+        _indirectCountWriters = [NSMapTable weakToStrongObjectsMapTable];
+    }
+    if (cb != _indirectCountTrackedCommandBuffer) {
+        MGLIndirectCountCompletion *completion = [MGLIndirectCountCompletion new];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            completion.completed = finished.status == MTLCommandBufferStatusCompleted;
+        }];
+        _indirectCountTrackedCommandBuffer = cb;
+        _indirectCountCompletion = completion;
+    }
+    [_indirectCountWriters setObject:_indirectCountCompletion forKey:backing];
+}
+
+- (bool)mtlTryReadCompletedIndirectCount:(GLMContext)glm_ctx buffer:(Buffer *)buf
+                                 offset:(size_t)offset count:(GLuint *)count
+{
+    if (!_indirectCountReadEnabled || glm_ctx != ctx || ctx->sync_strict ||
+        !_device.hasUnifiedMemory || [self parallelEncodeEnabled] ||
+        buf->indirect_count_other_writer || buf->mapped ||
+        !(buf->immutable_storage & BUFFER_IMMUTABLE_STORAGE_FLAG) ||
+        buf->storage_flags != 0 || buf->data.dirty_bits != 0) return false;
+
+    id<MTLBuffer> backing = (__bridge id<MTLBuffer>)buf->data.mtl_data;
+    if (!backing || backing.storageMode != MTLStorageModeShared || !backing.contents ||
+        offset > backing.length || sizeof(*count) > backing.length - offset) return false;
+    MGLIndirectCountCompletion *completion = (id)[_indirectCountWriters objectForKey:backing];
+    if (!completion.completed) return false;
+    memcpy(count, (const uint8_t *)backing.contents + offset, sizeof(*count));
+    /* The legacy readback refreshed this part of the CPU shadow too. */
+    if (buf->data.buffer_data && offset <= buf->data.buffer_size &&
+        sizeof(*count) <= buf->data.buffer_size - offset) {
+        memcpy((uint8_t *)(uintptr_t)buf->data.buffer_data + offset, count, sizeof(*count));
+    }
+    return true;
+}
+
+- (bool)mtlReplaceBufferFromUpload:(GLMContext)glm_ctx source:(Buffer *)src destination:(Buffer *)dst
+                      sourceOffset:(size_t)offset
+{
+    const char *flag = dst->upload_compute_alias ? "MGL_COPY_COMPUTE_UPLOAD_REPLACE"
+                                                : "MGL_COPY_UPLOAD_REPLACE";
+    if (!mglEnvFlagEnabledDefaultOn(flag) || glm_ctx != ctx ||
+        !_device.hasUnifiedMemory || src == dst || [self parallelEncodeEnabled] ||
+        !src->data.mtl_data || !dst->data.buffer_data || dst->size <= 0 ||
+        (size_t)dst->size > dst->data.buffer_size) return false;
+
+    /* Replay may discover a writable storage alias in deferred shader state. */
+    mglFlushCommandBuffer(glm_ctx);
+    if (src->upload_source_exposed) return false;
+    id<MTLBuffer> source = (__bridge id<MTLBuffer>)src->data.mtl_data;
+    NSUInteger length = (NSUInteger)dst->size;
+    if (source.storageMode != MTLStorageModeShared || !source.contents ||
+        source.contents == (void *)(uintptr_t)src->data.buffer_data ||
+        offset > source.length || length > source.length - offset) return false;
+
+    const uint8_t *bytes = (const uint8_t *)source.contents + offset;
+    /* Shader binding may require more than the logical GL length. Match
+     * the physical allocation used by the ordinary buffer path. */
+    id<MTLBuffer> replacement = [_device newBufferWithLength:dst->data.buffer_size
+                                                    options:MTLResourceStorageModeShared];
+    if (!replacement) return false;
+    memcpy(replacement.contents, bytes, length);
+
+    /* The active encoder can still hold the previous binding. Close it so
+     * subsequent draws bind the replacement; keep the command buffer alive. */
+    [self endRenderEncoding];
+    memcpy((void *)(uintptr_t)dst->data.buffer_data, bytes, length);
+    mglSafeReleaseMetalObj((void **)&dst->data.mtl_data);
+    dst->data.mtl_data = (void *)CFBridgingRetain(replacement);
+    dst->data.dirty_bits = 0;
+    return true;
+}
+
+-(bool)mtlCopyBufferToSharedReadMap:(GLMContext)glm_ctx source:(Buffer *)src destination:(Buffer *)dst
+                       sourceOffset:(size_t)srcOffset destinationOffset:(size_t)dstOffset size:(size_t)size
+{
+    if (glm_ctx != ctx || ![self processBuffer:src]) return false;
+    id<MTLBuffer> source = (__bridge id<MTLBuffer>)src->data.mtl_data;
+    id<MTLBuffer> destination = (__bridge id<MTLBuffer>)dst->data.mtl_data;
+    if (!source || !destination ||
+        srcOffset > source.length || size > source.length - srcOffset ||
+        dstOffset > destination.length || size > destination.length - dstOffset) return false;
+    [self endRenderEncoding];
+    if (![self ensureWritableCommandBuffer:"copy_buffer_to_read_map"]) return false;
+    id<MTLBlitCommandEncoder> encoder = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
+    if (!encoder) return false;
+    [encoder copyFromBuffer:source sourceOffset:srcOffset
+                   toBuffer:destination destinationOffset:dstOffset size:size];
+    [encoder endEncoding];
+    return true;
+}
+
 -(void *) mtlMapUnmapBuffer:(GLMContext) glm_ctx buf:(Buffer *)buf offset:(size_t) offset size:(size_t) size access:(GLenum) access map:(bool)map
 {
     id<MTLBuffer> mtl_buffer = nil;
@@ -10756,6 +10891,15 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         NSLog(@"MGL ERROR: mtlMapUnmapBuffer called with NULL buffer");
         return NULL;
     }
+
+    bool sharedRead = map && access == (GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT) &&
+        buf->storage_flags == (GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT) &&
+        !glm_ctx->sync_strict && _device.hasUnifiedMemory &&
+        mglEnvFlagEnabledDefaultOn("MGL_ASYNC_PERSISTENT_READ");
+    if (!map && buf->shared_persistent_read && access == (GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT)) {
+        return NULL;
+    }
+    if (sharedRead && ![self processBuffer:buf]) return NULL;
 
     if (buf->data.mtl_data == NULL)
     {
@@ -10776,6 +10920,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         return NULL;
     }
     NSUInteger safeLen = MIN((NSUInteger)size, (mtlLen - (NSUInteger)offset));
+    if (sharedRead && mtl_buffer.storageMode == MTLStorageModeShared && mtlBase && safeLen == size) {
+        buf->shared_persistent_read = GL_TRUE;
+        return mtlBase + offset;
+    }
 
     uint8_t *cpuBase = NULL;
     if (buf->data.buffer_data && ((uintptr_t)buf->data.buffer_data >= 0x1000ull)) {
@@ -12235,6 +12383,11 @@ Buffer *getIndirectBuffer(GLMContext ctx)
     glm_ctx->mtl_funcs.mtlBlitFramebuffer = mtlBlitFramebuffer;
 
     glm_ctx->mtl_funcs.mtlBufferSubData = mtlBufferSubData;
+    glm_ctx->mtl_funcs.mtlCopyBufferToSharedReadMap = mtlCopyBufferToSharedReadMap;
+    glm_ctx->mtl_funcs.mtlTryMaskIndexedIndirectCount =
+        mglEnvFlagEnabledDefaultOn("MGL_MASK_INDEXED_INDIRECT_COUNT") ? mtlTryMaskIndexedIndirectCount : NULL;
+    glm_ctx->mtl_funcs.mtlTryReadCompletedIndirectCount = mtlTryReadCompletedIndirectCount;
+    glm_ctx->mtl_funcs.mtlReplaceBufferFromUpload = mtlReplaceBufferFromUpload;
     glm_ctx->mtl_funcs.mtlMapUnmapBuffer = mtlMapUnmapBuffer;
     glm_ctx->mtl_funcs.mtlFlushBufferRange = mtlFlushBufferRange;
 
@@ -12529,6 +12682,8 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     _layer = [[CAMetalLayer alloc] init];
     _swapInterval = 1;
     _earlySamplePreflightEnabled = mglEnvFlagEnabled("MGL_EARLY_SAMPLE_PREFLIGHT");
+    _indirectCountReadEnabled = mglEnvFlagEnabledDefaultOn("MGL_INDIRECT_COUNT_COMPLETED_WRITER") &&
+        !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
     _deferDrawableAcquireEnabled = mglEnvFlagEnabledDefaultOn("MGL_DEFER_DRAWABLE_ACQUIRE");
     _layer.displaySyncEnabled = YES;
     if (!_layer) {
@@ -12962,6 +13117,9 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     NSLog(@"MGL INFO: Performing full Metal state reset for AGX recovery");
 
     [self cleanupCommandBuffer];
+    [_indirectCountWriters removeAllObjects];
+    _indirectCountTrackedCommandBuffer = nil;
+    _indirectCountCompletion = nil;
 
     // CRITICAL: Recreate command queue to clear AGX driver error state
     NSLog(@"MGL AGX RECOVERY: Recreating command queue to clear GPU error state");

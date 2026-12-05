@@ -569,50 +569,19 @@ static bool mgl_patch_shader_storage_block_bindings(char *src, size_t src_capaci
             continue;
         }
 
-        /* Also skip if "buffer" is preceded by GLSL memory qualifiers
-         * (readonly, writeonly, coherent, volatile, restrict) that follow
-         * a ")" from a layout(...) qualifier.  Without this, pass 2 would
-         * incorrectly inject a second layout(...) for declarations like
-         * "layout(binding=0) readonly buffer Block { ... }". */
+        /* Memory qualifiers may be macros before preprocessing (for example
+         * ACCESS restrict buffer). Walk identifier tokens back to the layout
+         * close instead of recognizing only a fixed list of qualifier names.
+         * Injecting another binding here would override the application's
+         * explicit binding differently in each shader stage. */
         {
-            static const char *mem_quals[] = {
-                "readonly", "writeonly", "coherent", "volatile", "restrict"
-            };
-            const size_t mem_qual_lens[] = { 8, 9, 9, 8, 8 };
-            const int num_mem_quals = (int)(sizeof(mem_quals) / sizeof(mem_quals[0]));
-
             char *scan = buffer_kw;
-            bool found_layout_close = false;
             while (scan > src) {
-                /* Skip whitespace */
-                while (scan > src && isspace((unsigned char)scan[-1])) {
-                    scan--;
-                }
-                if (scan == src) break;
-
-                if (scan[-1] == ')') {
-                    found_layout_close = true;
-                    break;
-                }
-
-                /* Check for a memory qualifier keyword ending at scan */
-                bool matched = false;
-                for (int qi = 0; qi < num_mem_quals; qi++) {
-                    size_t qlen = mem_qual_lens[qi];
-                    if ((size_t)(scan - src) >= qlen &&
-                        memcmp(scan - qlen, mem_quals[qi], qlen) == 0) {
-                        /* Ensure it's not part of a larger identifier */
-                        char before_q = (scan - qlen > src) ? (char)scan[-qlen - 1] : '\0';
-                        if (!mgl_is_identifier_char(before_q)) {
-                            scan -= qlen;
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-                if (!matched) break;
+                while (scan > src && isspace((unsigned char)scan[-1])) --scan;
+                if (scan == src || !mgl_is_identifier_char(scan[-1])) break;
+                while (scan > src && mgl_is_identifier_char(scan[-1])) --scan;
             }
-            if (found_layout_close) {
+            if (scan > src && scan[-1] == ')') {
                 cursor = buffer_kw + 6;
                 continue;
             }

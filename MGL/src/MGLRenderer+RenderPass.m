@@ -235,6 +235,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         NSLog(@"MGL ERROR: bindMTLBuffer called with NULL buffer");
         return;
     }
+    if (ptr->shared_persistent_read && ptr->data.mtl_data) return;
 
     // Corrupted buffer sizes can crash Metal validation immediately.
     if (ptr->size == 0 || ptr->size > kMaxSafeBufferSize) {

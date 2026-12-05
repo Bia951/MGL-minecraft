@@ -147,6 +147,7 @@ void mglEnableIndirectCommandBuffersForPipeline(MTLRenderPipelineDescriptor *pip
 - (bool)bindMTLTextureLocked:(Texture *)tex;
 - (void)flushCommandBufferLocked:(bool)finish;
 - (bool)processGLStateLocked:(bool)draw_command;
+- (void)recordIndirectCountShaderBinding:(Buffer *)buffer stage:(int)stage;
 
 // === Public wrapper methods (non-locking; call the *Locked variants) ===
 - (bool)ensureWritableCommandBuffer:(const char *)reason;

@@ -15,13 +15,9 @@
  *   A. GPU writes count=4, maxDrawCount=8 → exactly 4 draws execute.
  *   B. GPU writes count=6, maxDrawCount=3 → clamp to 3 draws (count > max).
  *
- * When MGL_ENABLE_INDIRECT_COUNT_GPU is set, the GPU path (compute kernel
- * patches a shadow indirect buffer, native Metal indirect draws, no CPU
- * readback) is exercised.  When unset, the CPU fallback (commit+wait+readback)
- * is used.  Both paths must produce the same functional result.
- *
- * Build:  make test-indirect-count-icb
- * Run:    build/test_indirect_count_icb
+ * Run with MGL_MASK_INDEXED_INDIRECT_COUNT=0 to compare eligible indexed
+ * draws against the CPU count reader.
+ * Build and run with scripts/test_voxy_compat.sh.
  *
  * Exit code: 0 if all PASS, 1 if any FAIL.
  */
@@ -132,14 +128,8 @@ static void drain_errors(void)
 
 static int readback_ssbo(GLuint buffer, GLintptr offset, GLsizeiptr size, void *out)
 {
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
-    void *mapped = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, offset, size, GL_MAP_READ_BIT);
-    if (!mapped) {
-        fprintf(stderr, "  [readback_ssbo] glMapBufferRange failed for buffer %u\n", buffer);
-        return 1;
-    }
-    memcpy(out, mapped, (size_t)size);
-    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    glGetNamedBufferSubData(buffer, offset, size, out);
+    if (glGetError() != GL_NO_ERROR) return 1;
     return 0;
 }
 
@@ -152,6 +142,8 @@ static int readback_ssbo(GLuint buffer, GLintptr offset, GLsizeiptr size, void *
  * so each draw contributes exactly 1 fragment to the atomic counter. */
 static const char *kFullscreenVS =
     "#version 460 core\n"
+    "#define COUNTER_ACCESS restrict\n"
+    "layout(std430, binding = 0) COUNTER_ACCESS buffer Counter { uint value; } counter;\n"
     "void main() {\n"
     "    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0,\n"
     "                  (gl_VertexID == 2) ? 3.0 : -1.0);\n"
@@ -161,34 +153,37 @@ static const char *kFullscreenVS =
 /* Fragment shader: atomicAdd 1 to counter SSBO at binding 0. */
 static const char *kCountFS =
     "#version 460 core\n"
-    "layout(std430, binding = 0) buffer Counter { uint value; } counter;\n"
+    "layout(std430, binding = 3) buffer Other { uint spare; };\n"
+    "#define COUNTER_ACCESS restrict\n"
+    "layout(std430, binding = 0) COUNTER_ACCESS buffer Counter { uint value; } counter;\n"
     "void main() {\n"
     "    atomicAdd(counter.value, 1u);\n"
     "}\n";
 
-/* Compute shader: writes the draw count into the parameter buffer at offset 0. */
+/* Compute shader: writes a word in the parameter buffer. */
 static const char *kWriteCountCS =
     "#version 460 core\n"
     "layout(local_size_x = 1) in;\n"
-    "layout(std430, binding = 0) writeonly buffer CountBuf { uint value; } cnt;\n"
+    "layout(std430, binding = 0) writeonly buffer CountBuf { uint value[]; } cnt;\n"
     "layout(location = 0) uniform uint u_drawCount;\n"
+    "layout(location = 1) uniform uint u_word;\n"
     "void main() {\n"
-    "    cnt.value = u_drawCount;\n"
+    "    cnt.value[u_word] = u_drawCount;\n"
     "}\n";
 
 /* ------------------------------------------------------------------ */
-/* Test A: GPU-written count=4, maxDrawCount=8 → 4 draws               */
+/* Test A: completed writer reuse, then compute, graphics and CPU writes. */
 /*                                                                   */
 /* CS writes count=4 into GL_PARAMETER_BUFFER. After a command barrier, */
 /* glMultiDrawElementsIndirectCount reads the count (GPU-side if the    */
 /* GPU path is enabled, CPU-side otherwise) and dispatches 4 draws.    */
 /* Each draw covers the 1x1 FBO, atomicAdd'ing the counter once.       */
-/* Expected counter = 4.                                              */
+/* Expected counter = 4 + 4 + 1 + 3 + 2 + 4 + 1.                      */
 /* ------------------------------------------------------------------ */
 
 static void test_elements_count_gpu_written(void)
 {
-    const char *name = "elements_count_gpu_written_4_of_8";
+    const char *name = "elements_count_completed_then_new_writers";
     const uint32_t EXPECTED_DRAWS = 4u;
     const uint32_t MAX_DRAWS = 8u;
 
@@ -244,8 +239,9 @@ static void test_elements_count_gpu_written(void)
     GLuint param_buf;
     glGenBuffers(1, &param_buf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, param_buf);
-    uint32_t zero = 0;
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_COPY);
+    uint32_t initial_counts[2] = {0, 0};
+    glBufferStorage(GL_SHADER_STORAGE_BUFFER, sizeof(initial_counts), initial_counts, 0);
+    glBindBuffer(GL_PARAMETER_BUFFER, param_buf);
 
     /* Counter SSBO: zero-initialized. */
     GLuint counter_buf;
@@ -259,6 +255,10 @@ static void test_elements_count_gpu_written(void)
     glUseProgram(write_prog);
     glUniform1ui(glGetUniformLocation(write_prog, "u_drawCount"), EXPECTED_DRAWS);
     glDispatchCompute(1, 1, 1);
+    GLint word_uniform = glGetUniformLocation(write_prog, "u_word");
+    glUniform1ui(word_uniform, 1u);
+    glDispatchCompute(1, 1, 1);
+    glUniform1ui(word_uniform, 0u);
 
     /* Step 2: barrier — encoder ordering, no commit+wait.
      * GL_COMMAND_BARRIER_BIT covers the parameter buffer (indirect command
@@ -287,10 +287,52 @@ static void test_elements_count_gpu_written(void)
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
 
     drain_errors();
-    glMultiDrawElementsIndirectCount(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
                                      0, (GLsizei)MAX_DRAWS, 0);
 
-    /* Step 4: wait + readback counter. */
+    /* A second read can use the completed writer without waiting on the
+     * earlier draw. A new unsynchronized compute write must supersede it. */
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+                                     0, (GLsizei)MAX_DRAWS, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, param_buf);
+    glUseProgram(write_prog);
+    glUniform1ui(glGetUniformLocation(write_prog, "u_drawCount"), 1u);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    glUseProgram(draw_prog);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counter_buf);
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+                                     0, (GLsizei)MAX_DRAWS, 0);
+
+    /* A graphics write to the same backing must revoke the shortcut even
+     * after the buffer is removed from the SSBO binding. */
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, param_buf);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (const void *)0);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (const void *)0);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counter_buf);
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+                                     0, (GLsizei)MAX_DRAWS, 0);
+
+    /* Neither the clear nor the query result can depend on the parameter
+     * buffer also happening to be bound to the current shader. */
+    const uint32_t two = 2;
+    glClearNamedBufferSubData(param_buf, GL_R32UI, 0, sizeof(two),
+                              GL_RED_INTEGER, GL_UNSIGNED_INT, &two);
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+                                        0, (GLsizei)MAX_DRAWS, 0);
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+                                        sizeof(two), (GLsizei)MAX_DRAWS, 0);
+    GLuint query;
+    glGenQueries(1, &query);
+    glQueryCounter(query, GL_TIMESTAMP);
+    GLuint64 timestamp;
+    glGetQueryObjectui64v(query, GL_QUERY_RESULT, &timestamp);
+    glGetQueryBufferObjectuiv(query, param_buf, GL_QUERY_RESULT_AVAILABLE, 0);
+    glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
+                                        0, (GLsizei)MAX_DRAWS, 0);
+    glDeleteQueries(1, &query);
+
     glFinish();
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
 
@@ -300,9 +342,8 @@ static void test_elements_count_gpu_written(void)
         goto cleanup;
     }
 
-    CHECK(name, counter == EXPECTED_DRAWS,
-          "expected counter=%u (4 draws on 1x1 FBO), got %u",
-          EXPECTED_DRAWS, counter);
+    CHECK(name, counter == 19u,
+          "expected counter=19 (4 + 4 + 1 + 3 + 2 + 4 + 1 draws), got %u", counter);
 
 cleanup:
     glDeleteVertexArrays(1, &vao);
@@ -363,8 +404,9 @@ static void test_elements_count_clamp(void)
         uint32_t firstIndex;
         int32_t  baseVertex;
         uint32_t baseInstance;
-    } cmds[6];
-    for (int i = 0; i < 6; i++) {
+        uint32_t padding;
+    } cmds[7] = {0};
+    for (int i = 1; i < 7; i++) {
         cmds[i].count = 3;
         cmds[i].instanceCount = 1;
         cmds[i].firstIndex = 0;
@@ -376,8 +418,9 @@ static void test_elements_count_clamp(void)
     GLuint param_buf;
     glGenBuffers(1, &param_buf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, param_buf);
-    uint32_t zero = 0;
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_COPY);
+    uint32_t zeros[2] = {0, 0};
+    glBufferStorage(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, 0);
+    glBindBuffer(GL_PARAMETER_BUFFER, param_buf);
 
     GLuint counter_buf;
     glGenBuffers(1, &counter_buf);
@@ -388,6 +431,7 @@ static void test_elements_count_clamp(void)
     /* GPU-write count=6. */
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, param_buf);
     glUseProgram(write_prog);
+    glUniform1ui(glGetUniformLocation(write_prog, "u_word"), 1u);
     glUniform1ui(glGetUniformLocation(write_prog, "u_drawCount"), GPU_WRITTEN_COUNT);
     glDispatchCompute(1, 1, 1);
 
@@ -397,8 +441,8 @@ static void test_elements_count_clamp(void)
     if (getenv("MGL_DEBUG_INDIRECT_COUNT_SHADOW")) {
         glFinish();
         uint32_t debug_count = 0;
-        readback_ssbo(param_buf, 0, sizeof(debug_count), &debug_count);
-        fprintf(stderr, "  [DEBUG-TEST-B] After kWriteCountCS: param_buf[0]=%u (expected %u)\n",
+        readback_ssbo(param_buf, sizeof(uint32_t), sizeof(debug_count), &debug_count);
+        fprintf(stderr, "  [DEBUG-TEST-B] After kWriteCountCS: param_buf[1]=%u (expected %u)\n",
                 debug_count, GPU_WRITTEN_COUNT);
     }
 
@@ -414,8 +458,21 @@ static void test_elements_count_clamp(void)
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
 
     drain_errors();
-    glMultiDrawElementsIndirectCount(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)0,
-                                     0, (GLsizei)MAX_DRAWS, 0);
+    glMultiDrawElementsIndirectCount(GL_TRIANGLES, GL_UNSIGNED_SHORT,
+                                     (const void *)sizeof(cmds[0]), sizeof(uint32_t),
+                                     (GLsizei)MAX_DRAWS, sizeof(cmds[0]));
+
+    /* Reusing the scratch arguments with a new zero count must draw nothing. */
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, param_buf);
+    glUseProgram(write_prog);
+    glUniform1ui(glGetUniformLocation(write_prog, "u_drawCount"), 0u);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    glUseProgram(draw_prog);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counter_buf);
+    glMultiDrawElementsIndirectCount(GL_TRIANGLES, GL_UNSIGNED_SHORT,
+                                     (const void *)sizeof(cmds[0]), sizeof(uint32_t),
+                                     (GLsizei)MAX_DRAWS, sizeof(cmds[0]));
 
     glFinish();
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
@@ -526,7 +583,7 @@ static void test_arrays_count_gpu_written(void)
     glBindVertexArray(vao);
 
     drain_errors();
-    glMultiDrawArraysIndirectCount(GL_TRIANGLES, (const void *)0,
+    glMultiDrawArraysIndirectCountARB(GL_TRIANGLES, (const void *)0,
                                    0, (GLsizei)MAX_DRAWS, 0);
 
     glFinish();
@@ -562,15 +619,9 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    /* Enable the GPU path (compute kernel + native indirect draws, no CPU
-     * readback) if available. Falls through to CPU fallback if the flag
-     * is not supported or prerequisites fail. */
-    setenv("MGL_ENABLE_INDIRECT_COUNT_GPU", "1", 1);
-
-    fprintf(stderr,
-            "=== MGL MultiDraw*IndirectCount GPU path test (Spec R6 / Task 6.2 + 6.3) ===\n");
-    fprintf(stderr, "MGL_ENABLE_INDIRECT_COUNT_GPU=%s\n\n",
-            getenv("MGL_ENABLE_INDIRECT_COUNT_GPU") ? "1" : "(unset)");
+    const char *mask = getenv("MGL_MASK_INDEXED_INDIRECT_COUNT");
+    fprintf(stderr, "=== MGL MultiDraw*IndirectCount test ===\n");
+    fprintf(stderr, "MGL_MASK_INDEXED_INDIRECT_COUNT=%s\n\n", mask ? mask : "(unset)");
 
     GLMContext glm_ctx = createGLMContext(
         GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
@@ -585,6 +636,20 @@ int main(int argc, char **argv)
         return 1;
     }
     MGLsetCurrentContext(glm_ctx);
+    glViewport(0, 0, 1, 1);
+
+    /* LWJGL only resolves the ARB aliases when this extension is advertised,
+     * even in a 4.6 context. Exercise those aliases in A/C and core in B. */
+    GLint extension_count = 0;
+    int has_indirect_parameters = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &extension_count);
+    for (GLint i = 0; i < extension_count; ++i) {
+        const char *extension = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (extension && strcmp(extension, "GL_ARB_indirect_parameters") == 0)
+            has_indirect_parameters = 1;
+    }
+    CHECK("ARB indirect parameters advertised", has_indirect_parameters,
+          "ARB entry points would be hidden from LWJGL");
 
     fprintf(stderr, "[A] glMultiDrawElementsIndirectCount: GPU-written count=4, maxDrawCount=8\n");
     test_elements_count_gpu_written();

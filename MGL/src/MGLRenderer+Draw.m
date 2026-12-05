@@ -11519,6 +11519,105 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                 (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
 }
 
+enum { kMaxMaskedIndexedDraws = 1024 };
+
+- (bool)prepareIndexedCountMask
+{
+    if (!_indexedCountMaskInitialized) {
+        _indexedCountMaskInitialized = YES;
+        NSString *source =
+            @"#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct Draw { uint indices, instances, first; int baseVertex; uint baseInstance; };"
+            "kernel void mask_indexed(device const uint *commands [[buffer(0)]],"
+            " device const uint &count [[buffer(1)]], device Draw *output [[buffer(2)]],"
+            " constant uint &strideWords [[buffer(3)]], uint i [[thread_position_in_grid]]) {"
+            " Draw draw = {0, 0, 0, 0, 0};"
+            " if (i < count) draw = *reinterpret_cast<device const Draw *>(commands + i * strideWords);"
+            " output[i] = draw; }";
+        NSError *error = nil;
+        id<MTLLibrary> library = [_device newLibraryWithSource:source options:nil error:&error];
+        id<MTLFunction> function = [library newFunctionWithName:@"mask_indexed"];
+        if (function) _indexedCountMaskPipeline = [_device newComputePipelineStateWithFunction:function error:&error];
+        if (!_indexedCountMaskPipeline) NSLog(@"MGL indexed count mask unavailable: %@", error);
+    }
+    return _indexedCountMaskPipeline != nil;
+}
+
+- (bool)mtlTryMaskIndexedIndirectCount:(GLMContext)glm_ctx parameter:(Buffer *)parameter
+                         countOffset:(size_t)countOffset type:(GLenum)type offset:(size_t)offset
+                             maximum:(GLsizei)maximum stride:(GLsizei)stride
+{
+    if (!_indirectCountReadEnabled || glm_ctx != ctx || ctx->sync_strict ||
+        !_device.hasUnifiedMemory || maximum < 1 || maximum > kMaxMaskedIndexedDraws ||
+        (offset & 3) || stride < 0 || (stride & 3) ||
+        parameter->mapped || parameter->indirect_count_other_writer || parameter->data.dirty_bits ||
+        !_currentCommandBuffer || _currentCommandBuffer != _indirectCountTrackedCommandBuffer ||
+        ctx->state.conditional_render_active || ctx->state.transform_feedback || _sampleQueryActive ||
+        ctx->state.caps.primitive_restart || ctx->state.caps.primitive_restart_fixed_index ||
+        ctx->state.caps.rasterizer_discard || !ctx->state.vao ||
+        mglPolygonModePointForDrawMode(ctx, GL_TRIANGLES) ||
+        mglPolygonModeLineForDrawMode(ctx, GL_TRIANGLES)) return false;
+
+    Program *program = mglResolveProgramFromState(ctx);
+    if (!program || !program->shader_slots[_VERTEX_SHADER] ||
+        program->shader_slots[_GEOMETRY_SHADER] || program->shader_slots[_TESS_CONTROL_SHADER] ||
+        program->shader_slots[_TESS_EVALUATION_SHADER]) return false;
+
+    id<MTLBuffer> count = (__bridge id<MTLBuffer>)parameter->data.mtl_data;
+    if (!count || [_indirectCountWriters objectForKey:count] != _indirectCountCompletion ||
+        countOffset > count.length || sizeof(GLuint) > count.length - countOffset) return false;
+
+    Buffer *commands = ctx->state.buffers[_DRAW_INDIRECT_BUFFER];
+    Buffer *elements = getElementBuffer(ctx);
+    const NSUInteger commandSize = sizeof(DrawElementsIndirectCommand);
+    NSUInteger step = stride ? (NSUInteger)stride : commandSize;
+    /* Bounds for the largest possible prefix determine eligibility only.
+     * The reference path still validates against the actual count. */
+    if (!commands || !elements || commands->mapped || elements->mapped || commands->size < 0 ||
+        step < commandSize || offset > (NSUInteger)commands->size ||
+        commandSize + ((NSUInteger)maximum - 1) * step > (NSUInteger)commands->size - offset ||
+        !validate_vao(ctx, true) || ![self prepareIndexedCountMask]) return false;
+
+    if (!_indexedCountMaskedArgs) {
+        // Metal tracks the direct compute-write / render-read dependency between uses.
+        _indexedCountMaskedArgs = [_device newBufferWithLength:kMaxMaskedIndexedDraws * commandSize
+                                                       options:MTLResourceStorageModePrivate];
+        if (!_indexedCountMaskedArgs) return false;
+    }
+
+    if (![self processBuffer:commands] || ![self processBuffer:elements]) return false;
+    id<MTLBuffer> args = (__bridge id<MTLBuffer>)commands->data.mtl_data;
+    id<MTLBuffer> index = (__bridge id<MTLBuffer>)elements->data.mtl_data;
+    if (!args || !index || offset > args.length ||
+        commandSize + ((NSUInteger)maximum - 1) * step > args.length - offset) return false;
+
+    [self endRenderEncoding];
+    if (![self ensureWritableCommandBuffer:"indexed_count_mask"]) return false;
+    id<MTLComputeCommandEncoder> compute = mglProfileCompute(_currentCommandBuffer, __func__, __LINE__);
+    if (!compute) return false;
+    [compute setComputePipelineState:_indexedCountMaskPipeline];
+    [compute setBuffer:args offset:offset atIndex:0];
+    [compute setBuffer:count offset:countOffset atIndex:1];
+    [compute setBuffer:_indexedCountMaskedArgs offset:0 atIndex:2];
+    uint32_t strideWords = (uint32_t)(step / 4);
+    [compute setBytes:&strideWords length:sizeof(strideWords) atIndex:3];
+    [compute dispatchThreads:MTLSizeMake((NSUInteger)maximum, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(_indexedCountMaskPipeline.threadExecutionWidth, 1, 1)];
+    [compute endEncoding];
+
+    if (![self processGLState:true]) return false;
+    if ([self currentDrawRasterizationIsEmpty] || [self currentDrawModeIsFullyCulled:GL_TRIANGLES]) return true;
+    [self applyPolygonOffsetForDrawMode:GL_TRIANGLES];
+    for (NSUInteger slot = 0; slot < (NSUInteger)maximum; ++slot) {
+        [_currentRenderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:getMTLIndexType(type)
+                                         indexBuffer:index indexBufferOffset:0 indirectBuffer:_indexedCountMaskedArgs
+                                indirectBufferOffset:slot * commandSize];
+    }
+    [self recordElementDrawSubmittedMode:GL_TRIANGLES indexCount:0u];
+    return true;
+}
+
 -(void) mtlMultiDrawElementsIndirect: (GLMContext)glm_ctx mode:(GLenum) mode type:(GLenum)type indirect:(const void *)indirect drawcount:(GLsizei) drawcount stride:(GLsizei)stride
 {
     MTLPrimitiveType primitiveType;

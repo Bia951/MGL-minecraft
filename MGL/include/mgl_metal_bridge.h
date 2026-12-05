@@ -65,6 +65,15 @@
 - (void)mtlBlitFramebuffer:(GLMContext)glm_ctx srcX0:(GLint)srcX0 srcY0:(GLint)srcY0 srcX1:(GLint)srcX1 srcY1:(GLint)srcY1 dstX0:(GLint)dstX0 dstY0:(GLint)dstY0 dstX1:(GLint)dstX1 dstY1:(GLint)dstY1 mask:(GLbitfield)mask filter:(GLenum)filter;
 - (void)mtlInvalidateRenderPass:(GLMContext)glm_ctx;
 - (void)mtlBufferSubData:(GLMContext)glm_ctx buf:(Buffer *)buf offset:(size_t)offset size:(size_t)size ptr:(const void *)ptr;
+- (bool)mtlCopyBufferToSharedReadMap:(GLMContext)ctx source:(Buffer *)src destination:(Buffer *)dst
+                        sourceOffset:(size_t)srcOffset destinationOffset:(size_t)dstOffset size:(size_t)size;
+- (bool)mtlReplaceBufferFromUpload:(GLMContext)ctx source:(Buffer *)src destination:(Buffer *)dst
+                      sourceOffset:(size_t)srcOffset;
+- (bool)mtlTryMaskIndexedIndirectCount:(GLMContext)ctx parameter:(Buffer *)parameter
+                         countOffset:(size_t)countOffset type:(GLenum)type offset:(size_t)offset
+                             maximum:(GLsizei)maximum stride:(GLsizei)stride;
+- (bool)mtlTryReadCompletedIndirectCount:(GLMContext)ctx buffer:(Buffer *)buf
+                                 offset:(size_t)offset count:(GLuint *)count;
 - (void *)mtlMapUnmapBuffer:(GLMContext)glm_ctx buf:(Buffer *)buf offset:(size_t)offset size:(size_t)size access:(GLenum)access map:(bool)map;
 - (void)mtlFlushMappedBufferRange:(GLMContext)glm_ctx buf:(Buffer *)buf offset:(GLintptr)offset length:(GLsizeiptr)length;
 - (void)mtlReadDrawable:(GLMContext)glm_ctx pixelBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region;
@@ -134,6 +143,11 @@ void mtlInvalidateRenderPass(GLMContext glm_ctx);
 
 /* Buffer */
 void mtlBufferSubData(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, const void *ptr);
+bool mtlCopyBufferToSharedReadMap(GLMContext ctx, Buffer *src, Buffer *dst, size_t srcOffset, size_t dstOffset, size_t size);
+bool mtlReplaceBufferFromUpload(GLMContext ctx, Buffer *src, Buffer *dst, size_t srcOffset);
+bool mtlTryMaskIndexedIndirectCount(GLMContext ctx, Buffer *parameter, size_t countOffset,
+                                    GLenum type, size_t offset, GLsizei maximum, GLsizei stride);
+bool mtlTryReadCompletedIndirectCount(GLMContext ctx, Buffer *buf, size_t offset, GLuint *count);
 void *mtlMapUnmapBuffer(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, GLenum access, bool map);
 void mtlFlushBufferRange(GLMContext glm_ctx, Buffer *buf, GLintptr offset, GLsizeiptr length);
 

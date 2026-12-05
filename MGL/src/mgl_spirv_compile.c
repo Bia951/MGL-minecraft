@@ -4687,6 +4687,18 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             ptr->spirv_resources_list[stage][res_type].list[i]._id = list[i].id;
             ptr->spirv_resources_list[stage][res_type].list[i].base_type_id = list[i].base_type_id;
             ptr->spirv_resources_list[stage][res_type].list[i].type_id = list[i].type_id;
+            if (res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER) {
+                spvc_type block = spvc_compiler_get_type_handle(compiler_msl, list[i].base_type_id);
+                unsigned count = block ? spvc_type_get_num_member_types(block) : 0;
+                bool read_only = count != 0;
+                for (unsigned member = 0; member < count && read_only; member++) {
+                    read_only = spvc_compiler_has_member_decoration(compiler_msl,
+                        list[i].base_type_id, member, SpvDecorationNonWritable);
+                }
+                ptr->spirv_resources_list[stage][res_type].list[i].storage_read_only =
+                    read_only || spvc_compiler_has_decoration(compiler_msl, list[i].id,
+                                                             SpvDecorationNonWritable);
+            }
             ptr->spirv_resources_list[stage][res_type].list[i].name = strdup(list[i].name);
             if (!ptr->spirv_resources_list[stage][res_type].list[i].name) {
                 spvc_context_destroy(context);

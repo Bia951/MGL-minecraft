@@ -183,6 +183,12 @@ static NSUInteger mglABSizeConstantCapacity(Program *program, int stage)
                         if (![self processBuffer:bufferObject]) {
                             return false;
                         }
+                        if (resourceType == SPVC_RESOURCE_TYPE_STORAGE_BUFFER && !resource->storage_read_only) {
+                            if (_indirectCountReadEnabled) bufferObject->indirect_count_other_writer = GL_TRUE;
+                            if (bufferObject->storage_flags & GL_CLIENT_STORAGE_BIT) {
+                                bufferObject->upload_source_exposed = GL_TRUE;
+                            }
+                        }
                         metalBuffer = (__bridge id<MTLBuffer>)bufferObject->data.mtl_data;
                         if (base->offset > 0) {
                             offset = (NSUInteger)base->offset;
@@ -409,6 +415,12 @@ static NSUInteger mglABSizeConstantCapacity(Program *program, int stage)
                     NSUInteger offset = 0u, visible = resource->required_size;
                     id<MTLBuffer> metal = nil;
                     if (buffer) {
+                        if (type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER && !resource->storage_read_only) {
+                            if (_indirectCountReadEnabled) buffer->indirect_count_other_writer = GL_TRUE;
+                            if (buffer->storage_flags & GL_CLIENT_STORAGE_BIT) {
+                                buffer->upload_source_exposed = GL_TRUE;
+                            }
+                        }
                         NSValue *identity = [NSValue valueWithPointer:buffer];
                         if (![processed containsObject:identity]) {
                             if (![self processBuffer:buffer]) return false;

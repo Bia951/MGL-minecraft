@@ -826,6 +826,7 @@ void mglVertexArrayElementBuffer(GLMContext ctx, GLuint vaobj, GLuint buffer)
 
     buf_ptr = findBuffer(ctx, buffer);
     ERROR_CHECK_RETURN(buf_ptr, GL_INVALID_VALUE);
+    buf_ptr->upload_replace_exposed = GL_TRUE;
 
     if (ptr->element_array.buffer != buf_ptr) {
         mglFlushPendingDrawsForVertexArray(ctx, ptr);
