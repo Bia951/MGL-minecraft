@@ -298,7 +298,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
 @implementation MGLRenderer (Blit)
 - (BOOL)canComputeSampledCopyForTexture:(id<MTLTexture>)source
 {
-    if (!mglEnvFlagEnabled("MGL_RT_SAMPLE_COMPUTE") ||
+    if (_sampledCopyComputePipelineFailed || !mglEnvFlagEnabled("MGL_RT_SAMPLE_COMPUTE") ||
         source.sampleCount != 1 || !(source.usage & MTLTextureUsageShaderRead)) return NO;
     /* Writable, unpacked float/normalized color formats. sRGB, packed color,
      * depth/stencil and integer resources retain their existing paths. */
@@ -321,6 +321,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                               mipLevels:(NSUInteger)mipLevels
                                    mask:(uint32_t)mask
 {
+    if (_sampledCopyComputePipelineFailed) return 0u;
     if (!_sampledCopyComputePipeline) {
         NSString *code = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "kernel void mgl_sampled_copy_flip(texture2d<float, access::read> src [[texture(0)]], "
@@ -330,11 +331,11 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
             "if (p.x >= w || p.y >= h) return; "
             "dst.write(src.read(uint2(p.x, h - 1u - p.y)), p); }";
         NSError *error = nil;
-        id<MTLLibrary> library = [self newMetalLibraryWithSource:code options:nil
-            label:@"sampled_copy_compute_flip" error:&error];
+        id<MTLLibrary> library = [_device newLibraryWithSource:code options:nil error:&error];
         id<MTLFunction> function = [library newFunctionWithName:@"mgl_sampled_copy_flip"];
         if (function) _sampledCopyComputePipeline = [_device newComputePipelineStateWithFunction:function error:&error];
         if (!_sampledCopyComputePipeline) {
+            _sampledCopyComputePipelineFailed = YES;
             NSLog(@"MGL ERROR: sampled-copy compute pipeline: %@", error);
             return 0u;
         }
@@ -1315,6 +1316,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         tex->mtl_gl_sampled_height != (GLuint)source.height ||
         tex->mtl_gl_sampled_format != (GLuint)source.pixelFormat ||
         tex->mtl_gl_sampled_levels != (GLuint)copyLevelCount;
+    BOOL useCompute = [self canComputeSampledCopyForTexture:source];
     if (needsNewCopy) {
         [self releaseGLSampledRenderTargetCopyForTexture:tex];
 
@@ -1338,10 +1340,14 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
             desc.mipmapLevelCount = copyLevelCount;
         }
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-        if ([self canComputeSampledCopyForTexture:source]) desc.usage |= MTLTextureUsageShaderWrite;
+        if (useCompute) desc.usage |= MTLTextureUsageShaderWrite;
         desc.storageMode = MTLStorageModePrivate;
 
         id<MTLTexture> copy = [_device newTextureWithDescriptor:desc];
+        if (!copy && useCompute) {
+            desc.usage &= ~MTLTextureUsageShaderWrite;
+            copy = [_device newTextureWithDescriptor:desc];
+        }
         if (!copy) {
             static uint64_t s_copyCreateFailCount = 0;
             uint64_t hit = ++s_copyCreateFailCount;
@@ -1365,22 +1371,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
     }
 
     id<MTLTexture> destination = (__bridge id<MTLTexture>)(tex->mtl_gl_sampled_data);
-    id<MTLRenderPipelineState> pipeline = [self scaledBlitPipelineForPixelFormat:destination.pixelFormat];
-    id<MTLSamplerState> sampler = [self scaledBlitSamplerForFilter:GL_NEAREST];
-    if (!destination || !pipeline || !sampler) {
-        static uint64_t s_copySetupFailCount = 0;
-        uint64_t hit = ++s_copySetupFailCount;
-        if (hit <= 32ull || (hit % 512ull) == 0ull) {
-            NSLog(@"MGL RT-SAMPLE-COPY setup failed tex=%u dst=%p pipeline=%p sampler=%p reason=%s hit=%llu",
-                  (unsigned)tex->name,
-                  destination,
-                  pipeline,
-                  sampler,
-                  reason ? reason : "(null)",
-                  (unsigned long long)hit);
-        }
-        return NO;
-    }
+    if (!destination) return NO;
 
     if (![self ensureWritableCommandBuffer:reason ? reason : "rt_sample_copy"]) {
         return NO;
@@ -1454,10 +1445,26 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         copyMask = mipMask;
     }
     uint32_t copiedMask = 0u;
-    if ([self canComputeSampledCopyForTexture:source] &&
-        (destination.usage & MTLTextureUsageShaderWrite)) {
+    if (useCompute && (destination.usage & MTLTextureUsageShaderWrite)) {
         copiedMask = [self computeSampledCopyFromTexture:source toTexture:destination
                                              mipLevels:mipLevels mask:copyMask];
+    }
+    id<MTLRenderPipelineState> pipeline = nil;
+    id<MTLSamplerState> sampler = nil;
+    if (copyMask & ~copiedMask) {
+        pipeline = [self scaledBlitPipelineForPixelFormat:destination.pixelFormat];
+        sampler = [self scaledBlitSamplerForFilter:GL_NEAREST];
+        if (!pipeline || !sampler) {
+            static uint64_t s_copySetupFailCount = 0;
+            uint64_t hit = ++s_copySetupFailCount;
+            if (hit <= 32ull || (hit % 512ull) == 0ull) {
+                NSLog(@"MGL RT-SAMPLE-COPY setup failed tex=%u dst=%p pipeline=%p sampler=%p reason=%s hit=%llu",
+                      (unsigned)tex->name, destination, pipeline, sampler,
+                      reason ? reason : "(null)", (unsigned long long)hit);
+            }
+            tex->mtl_gl_sampled_dirty_mip_mask |= copyMask;
+            return NO;
+        }
     }
     for (NSUInteger lvl = 0u; lvl < mipLevels; lvl++) {
         if (copiedMask & ((uint32_t)1u << lvl)) continue;
@@ -1546,6 +1553,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
 
     mglVerifySampledCopyIfSelected(_device, _currentCommandBuffer,
                                   source, destination, mipLevels, copiedMask);
+    tex->mtl_gl_sampled_dirty_mip_mask |= copyMask;
     tex->mtl_gl_sampled_dirty_mip_mask &= ~copiedMask;
     if ((tex->mtl_gl_sampled_dirty_mip_mask & mipMask) == 0u) {
         tex->mtl_gl_sampled_write_version = tex->mtl_render_target_write_version;
@@ -1573,7 +1581,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                     reason ? reason : "(null)");
     }
 
-    return YES;
+    return (copiedMask & copyMask) == copyMask;
 }
 
 - (BOOL)updateGLSampledRenderTargetCopiesForTextures:(Texture * const *)textures
@@ -3555,14 +3563,8 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
 }
 
 
-/* Texture-to-texture blit path for glCopyTexImage2D / glCopyTexSubImage when
- * the destination texture uses a non-BGRA8-compatible Metal pixel format
- * (depth, integer, packed). Resolves the matching framebuffer attachment
- * (depth attachment for depth-format destinations, color attachment for
- * color-format destinations) and performs a direct GPU blit when the source
- * and destination Metal pixel formats match. Returns YES if the blit
- * succeeded and the caller should return; NO to fall through to the CPU
- * BGRA8 conversion path. */
+/* Copy from a matching framebuffer attachment through the Metal queue.
+ * Return NO when the caller needs the BGRA8 readback and conversion path. */
 -(BOOL)mtlCopyTexSubImageViaTextureBlit:(GLMContext)glm_ctx
                                     tex:(Texture *)tex
                            destTexture:(id<MTLTexture>)destTexture
@@ -3620,10 +3622,12 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         return NO;
     }
 
-    /* Only blit when source and destination Metal pixel formats match. */
-    if (srcTexture.pixelFormat != destFormat) {
-        return NO;
-    }
+    BOOL colorGPU = destFormat == MTLPixelFormatRGBA8Unorm || destFormat == MTLPixelFormatBGRA8Unorm;
+    if (srcTexture.pixelFormat != destFormat ||
+        (colorGPU && (srcTexture == destTexture || srcTexture.sampleCount != 1u ||
+         destTexture.sampleCount != 1u || srcTexture.textureType != MTLTextureType2D ||
+         destTexture.textureType != MTLTextureType2D || srcTexObj->params.swizzled ||
+         tex->params.swizzled))) return NO;
 
     if ([srcTexture isFramebufferOnly]) {
         return NO;
@@ -3703,6 +3707,10 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         destLevelHeight - ((NSUInteger)yoffset + height);
     BOOL reverseRows = sourceBottomOrigin != destinationBottomOrigin;
 
+    /* The linear color fast path uses a single rectangular Metal copy.
+     * Its source rows must match the readback path's top-origin convention. */
+    if (colorGPU && (reverseRows || sourceBottomOrigin)) return NO;
+
     /* Depth32 can reverse rows in one render pass, without a staging texture.
      * Packed and integer formats use exact row blits to retain every bit. */
     BOOL copied = NO;
@@ -3777,6 +3785,10 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         (destinationBottomOrigin ? 1u : 0u);
     tex->dirty_bits &= ~(DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_LEVEL);
     glm_ctx->state.dirty_bits |= DIRTY_TEX | DIRTY_TEX_BINDING;
+    if (colorGPU && mglBufferSyncAuditFrame()) {
+        fprintf(stderr, "MGL COPY TEX gpu size=%lux%lu\n",
+                (unsigned long)width, (unsigned long)height);
+    }
     return YES;
 }
 
@@ -3814,18 +3826,17 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         return;
     }
 
-    /* Fast path: try a direct GPU texture-to-texture blit from the matching
-     * framebuffer attachment. This handles glCopyTexImage2D/glCopyTexSubImage
-     * for depth, integer, and packed internal formats where the source FBO
-     * attachment shares the same Metal pixel format as the destination
-     * texture. For BGRA8/RGBA8 destinations the CPU path below is sufficient,
-     * so we skip the blit attempt to avoid unnecessary encoder churn. */
+    /* Copy compatible FBO attachments without a synchronous readback. Other
+     * formats and the default framebuffer use the conversion path below. */
     BOOL destIsPlainBGRA8 =
         (destTexture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
          destTexture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
          destTexture.pixelFormat == MTLPixelFormatRGBA8Unorm ||
          destTexture.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
-    if (!destIsPlainBGRA8) {
+    BOOL destIsLinearRGBA8 = destTexture.pixelFormat == MTLPixelFormatRGBA8Unorm ||
+        destTexture.pixelFormat == MTLPixelFormatBGRA8Unorm;
+    if (!destIsPlainBGRA8 ||
+        (destIsLinearRGBA8 && !mglEnvFlagEnabled("MGL_DISABLE_GPU_COLOR_COPY_TEX_SUB_IMAGE"))) {
         BOOL blitted = [self mtlCopyTexSubImageViaTextureBlit:glm_ctx
                                                           tex:tex
                                                   destTexture:destTexture
@@ -3841,6 +3852,12 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
             return;
         }
         /* Fall through to the BGRA8 path if the blit was not applicable. */
+    }
+    if (mglBufferSyncAuditFrame()) {
+        fprintf(stderr, "MGL COPY TEX cpu size=%lux%lu format=%lu usage=%lu read_fbo=%u\n",
+                (unsigned long)width, (unsigned long)height, (unsigned long)destTexture.pixelFormat,
+                (unsigned long)destTexture.usage,
+                glm_ctx->state.readbuffer ? glm_ctx->state.readbuffer->name : 0u);
     }
 
     if (width > (NSUInteger)(SIZE_MAX / 4u)) {

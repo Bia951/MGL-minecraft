@@ -345,6 +345,8 @@ typedef struct MGLPlainUniformArenaCacheEntry_t {
     id<MTLComputePipelineState> _depthReadDirectMipPipeline[2];
     id<MTLComputePipelineState> _copyImageRowFlipPipeline;
     id<MTLComputePipelineState> _sampledCopyComputePipeline;
+    BOOL _sampledCopyComputePipelineFailed;
+    id<MTLTexture> _computeImageStagingTexture;
     id<MTLBuffer> _copyImageRowFlipSourceBuffer;
     id<MTLBuffer> _copyImageRowFlipDestinationBuffer;
     MGLPlainUniformVersion *_replayUniformVersions[_MAX_SHADER_TYPES];
