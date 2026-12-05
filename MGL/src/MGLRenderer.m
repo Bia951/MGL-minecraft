@@ -8309,7 +8309,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
 /* newRenderEncoder moved to MGLRenderer+RenderPass.m */
 
-/* shouldUseDontCareLoadForColorTexture:firstUseThisFrame: moved to MGLRenderer+RenderPass.m */
+
 
 /* newRenderEncoderLocked moved to MGLRenderer+RenderPass.m */
 

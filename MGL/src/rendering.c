@@ -615,6 +615,18 @@ static void mglStoreCurrentReadBufferSelection(GLMContext ctx)
     }
 }
 
+/* Pending clears already capture the masks at the time they were issued.
+ * Inspect every attachment so a no-op request cannot discard earlier work. */
+static GLboolean mglDrawFramebufferHasPendingClear(GLMContext ctx)
+{
+    Framebuffer *fbo = ctx->state.framebuffer;
+    if (!fbo) return ctx->state.default_fbo_clear_bitmask != 0;
+    for (GLuint i = 0; i < MAX_COLOR_ATTACHMENTS; ++i) {
+        if (fbo->color_attachments[i].clear_bitmask) return GL_TRUE;
+    }
+    return (fbo->depth.clear_bitmask | fbo->stencil.clear_bitmask) != 0;
+}
+
 void mglClear(GLMContext ctx, GLbitfield mask)
 {
     static uint64_t s_mglClearCallCount = 0;
@@ -709,7 +721,7 @@ void mglClear(GLMContext ctx, GLbitfield mask)
                     att->clear_color[2] = ctx->state.color_clear_value[2];
                     att->clear_color[3] = ctx->state.color_clear_value[3];
                     Texture *clearTex = mglStencilAttachmentTexture(att);
-                    if (clearTex && clearTex->name == 8u) {
+                    if (clearTex && mglTraceLogIsEnabled()) {
                         mglTraceLogExternal("PENDING_COLOR_CLEAR_SET tex=%u call=%llu fbo=%u attachment=%u slot=%d drawBuf=0x%x readBuf=0x%x mask=0x%x clearMask=0x%x rgba=(%.3f,%.3f,%.3f,%.3f) scissor(test=%d box=%d,%d,%d,%d) colorMask=%d%d%d%d",
                                             (unsigned)clearTex->name,
                                             (unsigned long long)callCount,
@@ -786,6 +798,13 @@ clear_stencil:
     }
 
 clear_done:
+    if (!mglDrawFramebufferHasPendingClear(ctx)) {
+        /* No clear was queued (for example all writes were masked off).
+         * Do not create an empty Load/Store pass or introduce dirty state
+         * that would merely postpone that pass until a later flush. */
+        ctx->state.clear_bitmask = 0;
+        return;
+    }
     ctx->state.dirty_bits |= DIRTY_FBO | DIRTY_STATE;
 
     if (mglShouldTraceClearCall(callCount)) {

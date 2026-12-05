@@ -3651,16 +3651,24 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     }
 }
 
+/* Match the Metal pipeline's per-color-slot write mask. An all-disabled
+ * mask cannot modify color storage, even when the draw writes depth. */
+static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
+{
+    if (!context || slot >= MAX_COLOR_ATTACHMENTS) return false;
+    if (!context->state.caps.use_color_mask[slot]) return true;
+    const GLboolean *mask = context->state.var.color_writemask[slot];
+    return mask[0] || mask[1] || mask[2] || mask[3];
+}
+
 - (void)markCurrentFramebufferDrawAttachmentsWritten
 {
     Framebuffer *fbo = ctx ? ctx->state.framebuffer : NULL;
     if (!fbo) {
         return;
     }
-    /* Native depth consumers need the same GPU-write/orientation authority
-     * as color consumers. Do not leave an uploaded CPU shadow authoritative
-     * after a depth-writing draw. Disabled mode retains existing behavior. */
-    if (_nativeDepthSamplingEnabled && ctx->state.caps.depth_test &&
+    /* Sampled depth copies are invalidated by every depth-writing draw. */
+    if (ctx->state.caps.depth_test &&
         ctx->state.var.depth_writemask && _renderPassDescriptor.depthAttachment.texture) {
         Texture *depthTexture = [self framebufferAttachmentTexture:&fbo->depth];
         if (depthTexture) {
@@ -3680,7 +3688,8 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     GLsizei drawBufferCount = mglMetalDrawBufferCount(ctx);
     for (GLsizei slot = 0; slot < drawBufferCount; ++slot) {
         GLuint attachmentIndex = 0u;
-        if (mglMetalResolveFboDrawAttachmentIndex(ctx,
+        if (mglDrawColorSlotAllowsWrite(ctx, mglMetalColorSlotForDrawBuffer(ctx, (GLuint)slot)) &&
+            mglMetalResolveFboDrawAttachmentIndex(ctx,
                                                   mglMetalDrawBufferAt(ctx, (GLuint)slot),
                                                   &attachmentIndex)) {
             [self markCurrentFramebufferColorAttachmentWrittenAtIndex:attachmentIndex];
@@ -3725,7 +3734,8 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             continue;
         }
         for (GLuint colorSlot = 0u; colorSlot < MAX_COLOR_ATTACHMENTS; colorSlot++) {
-            if (_renderPassDescriptor.colorAttachments[colorSlot].texture == mtlTex) {
+            if (_renderPassDescriptor.colorAttachments[colorSlot].texture == mtlTex &&
+                mglDrawColorSlotAllowsWrite(ctx, colorSlot)) {
                 [self markCurrentFramebufferColorAttachmentWrittenAtIndex:attachmentIndex];
                 break;
             }

@@ -118,8 +118,7 @@ void mglEnableIndirectCommandBuffersForPipeline(MTLRenderPipelineDescriptor *pip
                                                             mask:(uint64_t)mask;
 - (bool)processDirtyStateDomainsLocked:(bool)draw_command
                    mappedCommandBuffer:(id<MTLCommandBuffer> *)mappedCommandBuffer;
-- (BOOL)shouldUseDontCareLoadForColorTexture:(Texture *)tex
-                             firstUseThisFrame:(BOOL)firstUseThisFrame;
+
 - (BOOL)prepareRenderPassIfFBOChanged:(MGLDrawBatch *)batch
                               context:(GLMContext)glm_ctx
                           replayError:(GLenum *)replayError;
