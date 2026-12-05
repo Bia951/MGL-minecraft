@@ -1998,45 +1998,6 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
     return result;
 }
 
-/*
- * Stage 4.2 — DontCare load-action inference for a color attachment.
- *
- * Returns YES only when it is provably safe to skip loading the attachment's
- * existing tile contents at pass start, i.e. the pass fully defines them:
- *   - env flag MGL_ENABLE_DONTCARE_LOAD is enabled (default OFF);
- *   - a real backing texture exists;
- *   - blending is disabled (a blend reads the destination, so contents live);
- *   - this is the texture's FIRST render-target use this frame (its stamped
- *     generation differs from the renderer's current frame generation) — a
- *     later pass to the same attachment must Load to preserve earlier draws.
- *
- * On a YES it stamps the texture with the current generation so any subsequent
- * pass this frame correctly falls back to Load. Callers invoke this only on the
- * no-pending-clear branch (a clear already fully defines contents via Clear).
- */
-- (BOOL)shouldUseDontCareLoadForColorTexture:(Texture *)tex
-                             firstUseThisFrame:(BOOL)firstUseThisFrame
-{
-    /* Pure decision — the caller is responsible for stamping the texture's
-     * frame generation on EVERY render-target use (clear/load/dontcare), so
-     * this predicate must not mutate state. DontCare is safe only on a frame's
-     * first use of the attachment, with no pending clear (caller gates that),
-     * blending off, and the flag enabled. */
-    if (!mglEnvFlagEnabled("MGL_ENABLE_DONTCARE_LOAD")) {
-        return NO;
-    }
-    if (!tex || !tex->mtl_data) {
-        return NO;
-    }
-    if (ctx && ctx->state.caps.blend) {
-        return NO;
-    }
-    if (!firstUseThisFrame) {
-        return NO;
-    }
-    return YES;
-}
-
 - (bool) configureUserFBOAttachmentsLocked
 {
     Framebuffer *fbo;
@@ -2369,11 +2330,6 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
 {
     Framebuffer *fbo = ctx->state.framebuffer;
     GLsizei drawBufferCount = mglMetalDrawBufferCount(ctx);
-    /* Stage 4.2: read the DontCare flag once per pass so the feature-off
-     * (default) path skips both the per-attachment stamp write and the
-     * shouldUse call entirely — avoiding per-attachment getenv and a
-     * cache-line write on the common no-DontCare path. */
-    BOOL dontCareLoadEnabled = mglEnvFlagEnabled("MGL_ENABLE_DONTCARE_LOAD");
     for (int i = 0; i < drawBufferCount; ++i) {
         GLuint attachmentIndex = 0u;
         GLuint colorSlot = mglMetalColorSlotForDrawBuffer(ctx, (GLuint)i);
@@ -2395,21 +2351,8 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         }
 
         Texture *attachmentTextureForClear = [self framebufferAttachmentTexture:att];
-        /* Stage 4.2: stamp this attachment's frame generation on EVERY
-         * render-target use (clear/load/dontcare), capturing whether this
-         * is its first use this frame BEFORE stamping. A clear-then-resume
-         * within one frame must record the clear as a use so the resume is
-         * not mistaken for a first use (which would wrongly DontCare and
-         * discard the cleared+drawn content). */
-        BOOL colorFirstUseThisFrame = NO;
-        if (dontCareLoadEnabled && attachmentTextureForClear) {
-            colorFirstUseThisFrame =
-                (attachmentTextureForClear->mtl_rt_frame_generation != _dontCareFrameGeneration);
-            attachmentTextureForClear->mtl_rt_frame_generation = _dontCareFrameGeneration;
-        }
         if (att->clear_bitmask & GL_COLOR_BUFFER_BIT) {
             if (attachmentTextureForClear &&
-                attachmentTextureForClear->name == 8u &&
                 mglTraceLogIsEnabled()) {
                 mglTraceLog("PENDING_COLOR_CLEAR_CONSUME tex=%u fbo=%u attachment=%u slot=%d program=%u clearMask=0x%x rgba=(%.3f,%.3f,%.3f,%.3f) drawBuf=0x%x readBuf=0x%x scissor(test=%d box=%d,%d,%d,%d) colorMask=%d%d%d%d depth(test=%d write=%d)",
                             (unsigned)attachmentTextureForClear->name,
@@ -2449,12 +2392,6 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
 
             (*outFboColorClearCount)++;
             *outFboColorClearMask |= (GLbitfield)(1u << attachmentIndex);
-        } else if (dontCareLoadEnabled &&
-                   [self shouldUseDontCareLoadForColorTexture:attachmentTextureForClear
-                                                firstUseThisFrame:colorFirstUseThisFrame]) {
-            /* Stage 4.2: first render-target use this frame, no clear, no
-             * blend — prior tile contents are dead, skip the load. */
-            _renderPassDescriptor.colorAttachments[colorSlot].loadAction = MTLLoadActionDontCare;
         } else {
             _renderPassDescriptor.colorAttachments[colorSlot].loadAction = MTLLoadActionLoad;
         }

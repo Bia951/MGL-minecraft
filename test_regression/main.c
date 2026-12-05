@@ -1742,11 +1742,42 @@ static int test_multibatch_same_fbo(unsigned char *pixels, const char *out_path)
  * B's so B samples the freshly-rendered red, not stale contents. This is the
  * exact render-to-texture-then-sample pattern (shadow map / post-process) that
  * parallel command recording must preserve. Gate: FBO B must be solid red. */
+static int sample_texture_pixel(GLuint fboOut, GLuint progSample, GLuint texture,
+                                unsigned char rgba[4], const char *label)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, fboOut);
+    glViewport(0, 0, REG_W, REG_H);
+    clear_color(0.0f, 0.0f, 0.0f);
+    glUseProgram(progSample);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+    glReadPixels(REG_W / 2, REG_H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        fprintf(stderr, "  [%s: GL error 0x%x]\n", label, error);
+        return 0;
+    }
+    return 1;
+}
+
+static int expect_sample_pixel(const unsigned char rgba[4], int r, int g, int b,
+                               int tolerance, const char *label)
+{
+    int ok = abs((int)rgba[0] - r) <= tolerance &&
+             abs((int)rgba[1] - g) <= tolerance &&
+             abs((int)rgba[2] - b) <= tolerance;
+    if (!ok) fprintf(stderr, "  [%s: expected (%d,%d,%d), got (%u,%u,%u)]\n",
+                     label, r, g, b, rgba[0], rgba[1], rgba[2]);
+    return ok;
+}
+
 static int test_render_to_texture_sample(unsigned char *pixels, const char *out_path)
 {
     (void)out_path;
-    GLuint fboA, texT;
-    fboA = make_fbo(REG_W, REG_H, &texT);
+    GLuint fboA, texT, depthT;
+    fboA = make_fbo_depth_tex(REG_W, REG_H, &texT, &depthT);
     if (!fboA) return 1;
 
     /* FBO B: default-configured separate color target. */
@@ -1754,9 +1785,23 @@ static int test_render_to_texture_sample(unsigned char *pixels, const char *out_
     fboB = make_fbo(REG_W, REG_H, &texB);
     if (!fboB) return 1;
 
-    /* Pass 1: draw a fullscreen RED quad to FBO A (writes texture T). */
-    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
-    clear_color(0.0f, 0.0f, 0.0f);
+    /* Two FBO names target the same nonzero mip of the color texture. */
+    glBindTexture(GL_TEXTURE_2D, texT);
+    /* A non-mipmap filter permits a partially defined mip chain. Leave the
+     * default MAX_LEVEL in place for the initial clear-and-sample checks. */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, REG_W / 2, REG_H / 2, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GLuint fboAliasA, fboAliasB;
+    glGenFramebuffers(1, &fboAliasA);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboAliasA);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texT, 1);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 2;
+    glGenFramebuffers(1, &fboAliasB);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboAliasB);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texT, 1);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 2;
+
     glViewport(0, 0, REG_W, REG_H);
     glDisable(GL_SCISSOR_TEST);
     GLuint progFill = link_program(
@@ -1775,14 +1820,7 @@ static int test_render_to_texture_sample(unsigned char *pixels, const char *out_
     glEnableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
-    glUseProgram(progFill);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
 
-    /* Pass 2: FBO B samples T (just written) and draws it fullscreen.
-     * The Hazard Tracker must flush A before B so the sample sees red. */
-    glBindFramebuffer(GL_FRAMEBUFFER, fboB);
-    clear_color(0.0f, 0.0f, 0.0f);
-    glViewport(0, 0, REG_W, REG_H);
     GLuint progSample = link_program(
         "#version 330 core\nlayout(location=0) in vec2 p;\n"
         "out vec2 v_uv;\n"
@@ -1791,18 +1829,278 @@ static int test_render_to_texture_sample(unsigned char *pixels, const char *out_
         "out vec4 f; void main(){ f=texture(u_tex, v_uv); }\n");
     if (!progSample) return 3;
     glUseProgram(progSample);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texT);
     glUniform1i(glGetUniformLocation(progSample, "u_tex"), 0);
+
+    unsigned char sample[4];
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glClearColor(0.25f, 0.50f, 0.75f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "clear-only color 1, linear min filter") ||
+        !expect_sample_pixel(sample, 64, 128, 191, 2, "clear-only color 1, linear min filter")) return 4;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glClearDepth(0.25);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, depthT, sample, "depth before masked clear") ||
+        !expect_sample_pixel(sample, 64, 0, 0, 2, "depth before masked clear")) return 17;
+
+    /* A clear blocked by both write masks must preserve color and depth. */
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDepthMask(GL_FALSE);
+    glClearColor(0.90f, 0.10f, 0.40f, 1.0f);
+    glClearDepth(0.75);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "masked color and depth clear") ||
+        !expect_sample_pixel(sample, 64, 128, 191, 2, "masked color and depth clear") ||
+        !sample_texture_pixel(fboB, progSample, depthT, sample, "masked depth clear") ||
+        !expect_sample_pixel(sample, 64, 0, 0, 2, "masked depth clear")) return 18;
+
+    /* GL_NONE suppresses the color clear, but must still clear depth. */
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glDrawBuffer(GL_NONE);
+    glDepthMask(GL_TRUE);
+    glClearDepth(0.75);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "GL_NONE color clear") ||
+        !expect_sample_pixel(sample, 64, 128, 191, 2, "GL_NONE color clear") ||
+        !sample_texture_pixel(fboB, progSample, depthT, sample, "GL_NONE depth clear") ||
+        !expect_sample_pixel(sample, 191, 0, 0, 2, "GL_NONE depth clear")) return 19;
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, REG_W, REG_H);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+
+    /* A color-masked producer draw must not invalidate/overwrite the fresh
+     * sampled copy. A later R-only write updates red while preserving G/B. */
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glUseProgram(progFill);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glDrawArrays(GL_TRIANGLES, 0, 6);
-    glFinish();
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "all color channels masked") ||
+        !expect_sample_pixel(sample, 64, 128, 191, 2, "all color channels masked")) return 12;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glUseProgram(progFill);
+    glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "red-only color write") ||
+        !expect_sample_pixel(sample, 255, 128, 191, 2, "red-only color write")) return 13;
+
+    /* Indexed masks follow draw-buffer slots after the [ATT1, ATT0] remap:
+     * output 0 targets texT on slot 0; output 1 targets extra on slot 1. */
+    GLuint mrtFbo = 0, extraTex = 0, progMrt = 0;
+    glGenFramebuffers(1, &mrtFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, mrtFbo);
+    glGenTextures(1, &extraTex);
+    glBindTexture(GL_TEXTURE_2D, extraTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, REG_W, REG_H, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, extraTex, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, texT, 0);
+    const GLenum mrtDrawBuffers[2] = { GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT0 };
+    glDrawBuffers(2, mrtDrawBuffers);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "  [MRT color-mask probe FBO incomplete]\n");
+        glDeleteFramebuffers(1, &mrtFbo);
+        glDeleteTextures(1, &extraTex);
+        return 14;
+    }
+    progMrt = link_program(
+        "#version 330 core\nlayout(location=0) in vec2 p;\n"
+        "void main(){ gl_Position=vec4(p,0.0,1.0); }\n",
+        "#version 330 core\nlayout(location=0) out vec4 out0;\n"
+        "layout(location=1) out vec4 out1;\n"
+        "void main(){ out0=vec4(1.0,0.0,0.0,1.0); out1=vec4(0.8,0.2,0.1,1.0); }\n");
+    if (!progMrt) {
+        glDeleteFramebuffers(1, &mrtFbo);
+        glDeleteTextures(1, &extraTex);
+        return 15;
+    }
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0.25f, 0.50f, 0.75f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(progMrt);
+    glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glColorMaski(1, GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "MRT slot 0 masked after remap") ||
+        !expect_sample_pixel(sample, 64, 128, 191, 2, "MRT slot 0 masked after remap") ||
+        !sample_texture_pixel(fboB, progSample, extraTex, sample, "MRT slot 1 red-only after remap") ||
+        !expect_sample_pixel(sample, 204, 128, 191, 2, "MRT slot 1 red-only after remap")) {
+        glDeleteProgram(progMrt);
+        glDeleteFramebuffers(1, &mrtFbo);
+        glDeleteTextures(1, &extraTex);
+        return 16;
+    }
+    glDeleteProgram(progMrt);
+    glDeleteFramebuffers(1, &mrtFbo);
+    glDeleteTextures(1, &extraTex);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glViewport(0, 0, REG_W, REG_H);
+    glUseProgram(progFill);
+
+    glBindTexture(GL_TEXTURE_2D, texT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glClearColor(0.75f, 0.25f, 0.125f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "clear-only color 2") ||
+        !expect_sample_pixel(sample, 191, 64, 32, 2, "clear-only color 2")) return 5;
+
+    glBindTexture(GL_TEXTURE_2D, texT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboAliasA);
+    glClearColor(0.125f, 0.75f, 0.25f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "mip 1 clear through FBO A") ||
+        !expect_sample_pixel(sample, 32, 191, 64, 2, "mip 1 clear through FBO A")) return 6;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboAliasB);
+    glClearColor(0.875f, 0.50f, 0.125f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "mip 1 clear through FBO B") ||
+        !expect_sample_pixel(sample, 223, 128, 32, 2, "mip 1 clear through FBO B")) return 7;
+
+    glBindTexture(GL_TEXTURE_2D, texT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "mip 0 retained after mip 1 writes") ||
+        !expect_sample_pixel(sample, 191, 64, 32, 2, "mip 0 retained after mip 1 writes")) return 8;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glClearDepth(0.25);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, depthT, sample, "depth clear 0.25") ||
+        !expect_sample_pixel(sample, 64, 0, 0, 2, "depth clear 0.25")) return 9;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    glClearDepth(0.75);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    if (!sample_texture_pixel(fboB, progSample, depthT, sample, "depth clear 0.75") ||
+        !expect_sample_pixel(sample, 191, 0, 0, 2, "depth clear 0.75")) return 10;
+
+    /* A reflected, repeating nearest lookup must preserve exact texel-boundary
+     * choices too. Pixel-center-only probes miss the v=0 and v=1/2 cases. */
+    GLuint progRows = link_program(
+        "#version 330 core\nlayout(location=0) in vec2 p; out float y;\n"
+        "void main(){ y=p.y*0.5+0.5; gl_Position=vec4(p,0,1); }\n",
+        "#version 330 core\nin float y; out vec4 f;\n"
+        "void main(){ f=y<0.5?vec4(1,0,0,1):vec4(0,1,0,1); }\n");
+    GLuint progEdge = link_program(
+        "#version 330 core\nlayout(location=0) in vec2 p;\n"
+        "void main(){ gl_Position=vec4(p,0,1); }\n",
+        "#version 330 core\nuniform sampler2D u_tex; uniform float v; out vec4 f;\n"
+        "void main(){ f=texture(u_tex,vec2(0.5,v)); }\n");
+    GLuint progFetch = link_program(
+        "#version 330 core\nlayout(location=0) in vec2 p;\n"
+        "void main(){ gl_Position=vec4(p,0,1); }\n",
+        "#version 330 core\nuniform sampler2D u_tex; uniform int row; uniform int lod; out vec4 f;\n"
+        "void main(){ f=texelFetch(u_tex,ivec2(0,row),lod); }\n");
+    if (!progRows || !progEdge || !progFetch) return 18;
+    GLuint probeTex, probeFbo = make_fbo(REG_W, REG_H, &probeTex);
+    if (!probeFbo) return 18;
+    glBindTexture(GL_TEXTURE_2D, probeTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glBindFramebuffer(GL_FRAMEBUFFER, probeFbo);
+    glUseProgram(progRows);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUseProgram(progEdge);
+    glUniform1i(glGetUniformLocation(progEdge, "u_tex"), 0);
+    const float lookupY[] = {0.0f, 0.5f, 0.125f, 0.875f};
+    const int expectedGreen[] = {0, 1, 0, 1};
+    for (unsigned i = 0; i < sizeof(lookupY) / sizeof(lookupY[0]); ++i) {
+        glUseProgram(progEdge);
+        glUniform1f(glGetUniformLocation(progEdge, "v"), lookupY[i]);
+        if (!sample_texture_pixel(fboB, progEdge, probeTex, sample, "nearest repeat boundary") ||
+            !expect_sample_pixel(sample, expectedGreen[i] ? 0 : 255,
+                                 expectedGreen[i] ? 255 : 0, 0, 2,
+                                 "nearest repeat boundary")) return 19;
+    }
+    glUseProgram(progFetch);
+    glUniform1i(glGetUniformLocation(progFetch, "u_tex"), 0);
+    const int fetchRows[] = {0, REG_H / 2, REG_H - 1};
+    for (unsigned i = 0; i < sizeof(fetchRows) / sizeof(fetchRows[0]); ++i) {
+        glUseProgram(progFetch);
+        glUniform1i(glGetUniformLocation(progFetch, "row"), fetchRows[i]);
+        if (!sample_texture_pixel(fboB, progFetch, probeTex, sample, "integer fetch boundary") ||
+            !expect_sample_pixel(sample, i ? 0 : 255, i ? 255 : 0, 0, 2,
+                                 "integer fetch boundary")) return 20;
+    }
+    glBindTexture(GL_TEXTURE_2D, probeTex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    unsigned char mipRead[REG_W * REG_H * 4];
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, mipRead);
+    if (!expect_sample_pixel(mipRead, 255, 0, 0, 2, "GPU base retained after mip generation")) return 22;
+    glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, mipRead);
+    if (!expect_sample_pixel(mipRead, 255, 0, 0, 2, "generated mip direct readback")) return 23;
+    glUseProgram(progFetch);
+    glUniform1i(glGetUniformLocation(progFetch, "lod"), 1);
+    const int mipRows[] = {0, REG_H / 4, REG_H / 2 - 1};
+    for (unsigned i = 0; i < sizeof(mipRows) / sizeof(mipRows[0]); ++i) {
+        glUseProgram(progFetch);
+        glUniform1i(glGetUniformLocation(progFetch, "row"), mipRows[i]);
+        if (!sample_texture_pixel(fboB, progFetch, probeTex, sample, "integer mip fetch boundary") ||
+            !expect_sample_pixel(sample, i ? 0 : 255, i ? 255 : 0, 0, 2,
+                                 "integer mip fetch boundary")) return 21;
+    }
+    /* CPU replacement supersedes the old GPU base. Preservation must not
+     * copy the previous render-target contents over this new image. */
+    for (unsigned i = 0; i < sizeof(mipRead); i += 4) {
+        mipRead[i] = mipRead[i + 1] = 0;
+        mipRead[i + 2] = mipRead[i + 3] = 255;
+    }
+    glBindTexture(GL_TEXTURE_2D, probeTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, REG_W, REG_H, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, mipRead);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, mipRead);
+    if (!expect_sample_pixel(mipRead, 0, 0, 255, 2, "CPU replacement retained in generated mip")) return 24;
+    glUseProgram(progFetch);
+    glUniform1i(glGetUniformLocation(progFetch, "row"), 0);
+    if (!sample_texture_pixel(fboB, progFetch, probeTex, sample, "CPU replacement mip fetch") ||
+        !expect_sample_pixel(sample, 0, 0, 255, 2, "CPU replacement mip fetch")) return 25;
+    glDeleteProgram(progRows);
+    glDeleteProgram(progEdge);
+    glDeleteProgram(progFetch);
+
+    glDeleteFramebuffers(1, &probeFbo);
+    glDeleteTextures(1, &probeTex);
+
+    /* Preserve the original draw-to-texture then sample-to-FBO golden. */
+    glClearDepth(1.0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    clear_color(0.0f, 0.0f, 0.0f);
+    glUseProgram(progFill);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    if (!sample_texture_pixel(fboB, progSample, texT, sample, "draw red then sample") ||
+        !expect_sample_pixel(sample, 255, 0, 0, 2, "draw red then sample")) return 11;
+    glBindFramebuffer(GL_FRAMEBUFFER, fboB);
     glReadPixels(0, 0, REG_W, REG_H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(progFill); glDeleteProgram(progSample);
     glDeleteFramebuffers(1, &fboA); glDeleteFramebuffers(1, &fboB);
-    glDeleteTextures(1, &texT); glDeleteTextures(1, &texB);
+    glDeleteFramebuffers(1, &fboAliasA); glDeleteFramebuffers(1, &fboAliasB);
+    glDeleteTextures(1, &texT); glDeleteTextures(1, &depthT); glDeleteTextures(1, &texB);
     return 0;
 }
 
