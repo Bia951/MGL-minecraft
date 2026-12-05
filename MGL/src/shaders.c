@@ -1179,6 +1179,8 @@ static int mglIsLooseUniformLine(const char *line_start, const char *line_end,
     if (name_len >= name_cap) return 0;
     memcpy(out_name, name_start, name_len);
     out_name[name_len] = '\0';
+    /* GL state is supplied separately at bind time. */
+    if (strcmp(out_name, "mgl_DepthRange") == 0) return 0;
 
     /* Must end with ; (possibly after array spec or trailing space) */
     while (p < line_end && *p != ';') {
@@ -1563,6 +1565,18 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
         input->code = src;
     } else {
         strcpy(modified_src, src);
+
+        /* glslang omits the GL state uniform in SPIR-V mode. Preserve its
+         * runtime semantics through an internal uniform supplied at binding. */
+        if (strstr(modified_src, "gl_DepthRange")) {
+            mgl_replace_identifier(modified_src, modified_src_size, "gl_DepthRangeParameters",
+                "mgl_DepthRangeParameters");
+            mgl_replace_identifier(modified_src, modified_src_size, "gl_DepthRange",
+                "mgl_DepthRangeParameters(mgl_DepthRange.x, mgl_DepthRange.y, mgl_DepthRange.z)");
+            mgl_inject_after_version(modified_src, modified_src_size,
+                "\nstruct mgl_DepthRangeParameters { float near; float far; float diff; };\n"
+                "uniform vec3 mgl_DepthRange;\n", true);
+        }
 
         if (original_version < glsl_version) {
             fprintf(stderr, "[MGL] Upgrading GLSL shader from version %d to %d%s\n",
