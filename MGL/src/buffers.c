@@ -393,6 +393,11 @@ Buffer *getBuffer(GLMContext ctx, GLenum target, GLuint buffer)
         ptr->upload_source_exposed = GL_TRUE;
         ptr->indirect_count_other_writer = GL_TRUE;
     }
+    if (target == GL_PIXEL_PACK_BUFFER && ptr->queued_upload_copy && ctx->mtl_funcs.mtlFlush) {
+        mglFlushCommandBuffer(ctx);
+        ctx->mtl_funcs.mtlFlush(ctx, true);
+        ptr->queued_upload_copy = GL_FALSE;
+    }
     if (target == GL_PARAMETER_BUFFER_ARB) ptr->indirect_count_candidate = GL_TRUE;
     if (target == GL_SHADER_STORAGE_BUFFER || target == GL_DISPATCH_INDIRECT_BUFFER) {
         ptr->upload_compute_alias = GL_TRUE;
@@ -912,6 +917,7 @@ void bufferStorage(GLMContext ctx, Buffer *ptr, GLenum target, GLuint index, GLs
     ptr->mapped_length = 0;
     ptr->mapped_ptr = NULL;
     ptr->storage_flags = storage_flags;
+    ptr->queued_upload_copy = GL_FALSE;
 
     if (mglTraceLogIsEnabled()) {
         mglTraceLogExternal("MGL TRACE BufferStorage buffer=%u size=%lld flags=0x%x persistent=%d coherent=%d clientStorage=%d dynamic=%d",
@@ -1089,12 +1095,12 @@ bool clearBufferData(GLMContext ctx, Buffer *ptr, GLenum internalformat, GLintpt
         ptr->access_flags == (GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT) &&
         ctx->mtl_funcs.mtlFlush && ctx->mtl_funcs.mtlBufferSubData &&
         ctx->mtl_funcs.mtlMapUnmapBuffer;
-    /* Parameter counts can be read immediately after a GL clear, even when
-     * the object is not in a current shader map. Publish just the cleared
-     * range so GPU-written words outside it survive. */
-    bool publishParameter = ptr->indirect_count_candidate && !ptr->mapped &&
+    /* Publish only the cleared range when a GL clear follows a queued
+     * upload or targets an indirect parameter buffer. The rest of the
+     * backing can contain GPU writes outside the CPU shadow. */
+    bool publishRange = (ptr->indirect_count_candidate || ptr->queued_upload_copy) && !ptr->mapped &&
         ptr->data.mtl_data && ctx->mtl_funcs.mtlFlush && ctx->mtl_funcs.mtlMapUnmapBuffer;
-    if (publishToReadMap || (publishParameter && !ctx->sync_strict)) {
+    if (publishToReadMap || (publishRange && !ctx->sync_strict)) {
         mglFlushCommandBuffer(ctx);
         ctx->mtl_funcs.mtlFlush(ctx, true);
         /* The fallback upload may replace its Metal backing from the CPU
@@ -1113,7 +1119,8 @@ bool clearBufferData(GLMContext ctx, Buffer *ptr, GLenum internalformat, GLintpt
 
     if (publishToReadMap) {
         ctx->mtl_funcs.mtlBufferSubData(ctx, ptr, (size_t)offset, (size_t)size, dst);
-    } else if (publishParameter) {
+    } else if (publishRange) {
+        ptr->queued_upload_copy = GL_FALSE;
         ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, ptr, (size_t)offset, (size_t)size, GL_WRITE_ONLY, false);
     } else {
         ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
@@ -2410,6 +2417,29 @@ void copyBufferSubData(GLMContext ctx, Buffer *src_buf, Buffer *dst_buf, GLintpt
         return;
     }
 
+    /* A streaming upload captures the published range before the caller can
+     * reuse the persistent mapping. The destination keeps its Metal identity. */
+    const GLbitfield mapHints = GL_MAP_UNSYNCHRONIZED_BIT |
+        GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+    const GLbitfield uploadAccess = GL_MAP_PERSISTENT_BIT | GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT;
+    if (!ctx->sync_strict && src_buf != dst_buf && !src_buf->upload_source_exposed &&
+        src_buf->mapped && !dst_buf->mapped &&
+        src_buf->storage_flags == (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_WRITE_BIT) &&
+        (src_buf->access_flags & ~mapHints) == uploadAccess &&
+        ((readOffset | writeOffset | size) & 3) == 0 &&
+        ctx->mtl_funcs.mtlCopyBufferRange &&
+        ctx->mtl_funcs.mtlCopyBufferRange(ctx, src_buf, dst_buf,
+                (size_t)readOffset, (size_t)writeOffset, (size_t)size, true)) {
+        dst_buf->indirect_count_other_writer = GL_TRUE;
+        ctx->state.dirty_bits |= DIRTY_BUFFER;
+        mglBufferMarkWrite(dst_buf, kInitCopyBufferSubData, writeOffset, size, NULL, 0);
+        if (audit_frame) {
+            fprintf(stderr, "MGL BUFFER SYNC frame=%" PRIu64 " path=copy_upload_blit bytes=%ld total_ns=%" PRIu64 "\n",
+                    audit_frame, size, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin_ns);
+        }
+        return;
+    }
+
     /* Only read-only persistent destinations backed by shared Metal memory
      * can be published by a later GL fence without copying a CPU shadow.
      * Keep CPU-writable sources on the synchronous path. */
@@ -2417,9 +2447,9 @@ void copyBufferSubData(GLMContext ctx, Buffer *src_buf, Buffer *dst_buf, GLintpt
         (src_buf->immutable_storage & BUFFER_IMMUTABLE_STORAGE_FLAG) &&
         !(src_buf->storage_flags & (GL_MAP_WRITE_BIT | GL_DYNAMIC_STORAGE_BIT)) &&
         ((readOffset | writeOffset | size) & 3) == 0 &&
-        ctx->mtl_funcs.mtlCopyBufferToSharedReadMap &&
-        ctx->mtl_funcs.mtlCopyBufferToSharedReadMap(ctx, src_buf, dst_buf,
-                (size_t)readOffset, (size_t)writeOffset, (size_t)size)) {
+        ctx->mtl_funcs.mtlCopyBufferRange &&
+        ctx->mtl_funcs.mtlCopyBufferRange(ctx, src_buf, dst_buf,
+                (size_t)readOffset, (size_t)writeOffset, (size_t)size, false)) {
         dst_buf->indirect_count_other_writer = GL_TRUE;
         mglBufferMarkWrite(dst_buf, kInitCopyBufferSubData, writeOffset, size, NULL, 0);
         if (audit_frame) {
@@ -2689,8 +2719,8 @@ void *mglMapBuffer(GLMContext ctx, GLenum target, GLenum access)
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL);
     }
 
-    /* For read maps, ensure all pending GPU operations (including compute
-     * dispatches) are complete before the CPU reads the buffer contents. */
+    /* Read maps need completed GPU writes. Write maps also need any queued
+     * upload into this backing to complete before they publish changes. */
     if (access == GL_READ_ONLY || access == GL_READ_WRITE) {
         mglFlushCommandBuffer(ctx);
         if (ctx->mtl_funcs.mtlFlush) {
@@ -3040,10 +3070,11 @@ void *mglMapBufferRange(GLMContext ctx, GLenum target, GLintptr offset, GLsizeip
      *
      * MGL_SYNC_STRICT: 此处已执行 mglFlushCommandBuffer + mtlFlush(ctx, true)
      * (commit + waitUntilCompleted)，属于保守路径，无需额外 strict 分支。 */
-    if (access_flags & GL_MAP_READ_BIT) {
+    if ((access_flags & GL_MAP_READ_BIT) || ptr->queued_upload_copy) {
         mglFlushCommandBuffer(ctx);
         if (ctx->mtl_funcs.mtlFlush) {
             ctx->mtl_funcs.mtlFlush(ctx, true);
+            ptr->queued_upload_copy = GL_FALSE;
         }
     }
 
@@ -3220,10 +3251,11 @@ void *mglMapNamedBufferRange(GLMContext ctx, GLuint buffer, GLintptr offset, GLs
 
     /* For read maps, ensure all pending GPU operations (including compute
      * dispatches) are complete before the CPU reads the buffer contents. */
-    if (access & GL_MAP_READ_BIT) {
+    if ((access & GL_MAP_READ_BIT) || ptr->queued_upload_copy) {
         mglFlushCommandBuffer(ctx);
         if (ctx->mtl_funcs.mtlFlush) {
             ctx->mtl_funcs.mtlFlush(ctx, true);
+            ptr->queued_upload_copy = GL_FALSE;
         }
     }
 

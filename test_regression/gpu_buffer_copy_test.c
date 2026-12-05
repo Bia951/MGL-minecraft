@@ -74,6 +74,43 @@ static int test_partial_upload(void)
     return failed;
 }
 
+static int test_upload_followed_by_cpu_writes(void)
+{
+    const GLbitfield uploadFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+    const uint32_t original[] = {10, 20, 30, 40};
+    GLuint buffers[2];
+    glCreateBuffers(2, buffers);
+    glNamedBufferStorage(buffers[0], sizeof(original), NULL, uploadFlags | GL_CLIENT_STORAGE_BIT);
+    glNamedBufferStorage(buffers[1], sizeof(original), original,
+                         GL_DYNAMIC_STORAGE_BIT | GL_MAP_WRITE_BIT);
+    uint32_t *src = glMapNamedBufferRange(buffers[0], 0, sizeof(original),
+                                         uploadFlags | GL_MAP_FLUSH_EXPLICIT_BIT);
+    if (!src) return 1;
+    memcpy(src, original, sizeof(original));
+    glFlushMappedNamedBufferRange(buffers[0], 0, sizeof(original));
+    const GLsizeiptr word = sizeof(uint32_t);
+
+    glCopyNamedBufferSubData(buffers[0], buffers[1], 0, word, 2 * word);
+    const uint32_t replacement = 99;
+    glNamedBufferSubData(buffers[1], 2 * word, word, &replacement);
+
+    glCopyNamedBufferSubData(buffers[0], buffers[1], 0, 3 * word, word);
+    uint32_t *dst = glMapNamedBufferRange(buffers[1], 3 * word, word, GL_MAP_WRITE_BIT);
+    if (!dst) return 1;
+    *dst = 111;
+    glUnmapNamedBuffer(buffers[1]);
+
+    uint32_t actual[4] = {0};
+    const uint32_t expected[4] = {10, 10, 99, 111};
+    glGetNamedBufferSubData(buffers[1], 0, sizeof(actual), actual);
+    int failed = glGetError() != GL_NO_ERROR || memcmp(actual, expected, sizeof(actual)) != 0;
+    fprintf(stderr, "[%s] subdata and write mapping follow queued uploads\n",
+            failed ? "FAIL" : "PASS");
+    glUnmapNamedBuffer(buffers[0]);
+    glDeleteBuffers(2, buffers);
+    return failed;
+}
+
 static int test_compute_upload_replacement(void)
 {
     GLuint writer = link_compute(
@@ -353,5 +390,7 @@ int main(void)
     int uploadFailed = test_upload_replacement();
     int computeUploadFailed = test_compute_upload_replacement();
     int partialUploadFailed = test_partial_upload();
-    return failed || clearFailed || uploadFailed || computeUploadFailed || partialUploadFailed;
+    int cpuWriteFailed = test_upload_followed_by_cpu_writes();
+    return failed || clearFailed || uploadFailed || computeUploadFailed ||
+           partialUploadFailed || cpuWriteFailed;
 }

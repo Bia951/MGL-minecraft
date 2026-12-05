@@ -10694,6 +10694,12 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
               srcHead);
     }
 
+    bool finishedQueuedUpload = buf->queued_upload_copy;
+    if (finishedQueuedUpload) {
+        [self flushCommandBufferLocked:true];
+        buf->queued_upload_copy = GL_FALSE;
+    }
+
     if (buf->data.mtl_data == NULL)
     {
         [self bindMTLBufferLocked:buf];
@@ -10743,7 +10749,9 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     uint8_t *cpuData = (uint8_t *)(uintptr_t)buf->data.buffer_data;
     if (cpuData && cpuData != mtl_buffer.contents) {
         memmove(cpuData + offset, ptr, size);
-        if (!mglSnapshotSharedDirtyBuffer(_device, buf, &mtl_buffer)) {
+        /* The wait above already protects earlier uses of this backing. An
+         * in-place write preserves GPU-produced bytes outside this range. */
+        if (!finishedQueuedUpload && !mglSnapshotSharedDirtyBuffer(_device, buf, &mtl_buffer)) {
             return;
         }
     }
@@ -10864,22 +10872,53 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     return true;
 }
 
--(bool)mtlCopyBufferToSharedReadMap:(GLMContext)glm_ctx source:(Buffer *)src destination:(Buffer *)dst
-                       sourceOffset:(size_t)srcOffset destinationOffset:(size_t)dstOffset size:(size_t)size
+- (bool)mtlCopyBufferRange:(GLMContext)glm_ctx source:(Buffer *)src destination:(Buffer *)dst
+             sourceOffset:(size_t)srcOffset destinationOffset:(size_t)dstOffset size:(size_t)size
+            snapshotUpload:(bool)snapshotUpload
 {
-    if (glm_ctx != ctx || ![self processBuffer:src]) return false;
+    if (glm_ctx != ctx) return false;
+    if (snapshotUpload) {
+        if (!mglEnvFlagEnabled("MGL_COPY_UPLOAD_BLIT") || !_device.hasUnifiedMemory ||
+            [self parallelEncodeEnabled] || glm_ctx->state.buffers[_PIXEL_PACK_BUFFER] == dst ||
+            !src->data.mtl_data || (src->data.dirty_bits & DIRTY_BUFFER_DATA) ||
+            !dst->data.buffer_data || dstOffset > dst->data.buffer_size ||
+            size > dst->data.buffer_size - dstOffset) return false;
+
+        /* Replay before checking for writable aliases in the translated
+         * shader bindings, and before touching either Metal backing. */
+        mglFlushCommandBuffer(glm_ctx);
+        if (src->upload_source_exposed || ![self processBuffer:dst] || dst->data.dirty_bits) return false;
+    } else if (![self processBuffer:src]) {
+        return false;
+    }
     id<MTLBuffer> source = (__bridge id<MTLBuffer>)src->data.mtl_data;
     id<MTLBuffer> destination = (__bridge id<MTLBuffer>)dst->data.mtl_data;
     if (!source || !destination ||
         srcOffset > source.length || size > source.length - srcOffset ||
         dstOffset > destination.length || size > destination.length - dstOffset) return false;
+
+    if (snapshotUpload) {
+        if (source.storageMode != MTLStorageModeShared || !source.contents ||
+            source.contents == (void *)(uintptr_t)src->data.buffer_data) return false;
+        const uint8_t *published = (const uint8_t *)source.contents + srcOffset;
+        source = [_device newBufferWithBytes:published length:size options:MTLResourceStorageModeShared];
+        if (!source) return false;
+        srcOffset = 0;
+    }
+
     [self endRenderEncoding];
-    if (![self ensureWritableCommandBuffer:"copy_buffer_to_read_map"]) return false;
+    if (![self ensureWritableCommandBuffer:"copy_buffer_range"]) return false;
     id<MTLBlitCommandEncoder> encoder = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
     if (!encoder) return false;
     [encoder copyFromBuffer:source sourceOffset:srcOffset
                    toBuffer:destination destinationOffset:dstOffset size:size];
     [encoder endEncoding];
+    if (snapshotUpload) {
+        /* Vertex conversion and deferred draw snapshots use these CPU bytes.
+         * Only update the copied interval; Metal owns any GPU-written data. */
+        memcpy((uint8_t *)(uintptr_t)dst->data.buffer_data + dstOffset, source.contents, size);
+        dst->queued_upload_copy = GL_TRUE;
+    }
     return true;
 }
 
@@ -12383,7 +12422,7 @@ Buffer *getIndirectBuffer(GLMContext ctx)
     glm_ctx->mtl_funcs.mtlBlitFramebuffer = mtlBlitFramebuffer;
 
     glm_ctx->mtl_funcs.mtlBufferSubData = mtlBufferSubData;
-    glm_ctx->mtl_funcs.mtlCopyBufferToSharedReadMap = mtlCopyBufferToSharedReadMap;
+    glm_ctx->mtl_funcs.mtlCopyBufferRange = mtlCopyBufferRange;
     glm_ctx->mtl_funcs.mtlTryMaskIndexedIndirectCount =
         mglEnvFlagEnabledDefaultOn("MGL_MASK_INDEXED_INDIRECT_COUNT") ? mtlTryMaskIndexedIndirectCount : NULL;
     glm_ctx->mtl_funcs.mtlTryReadCompletedIndirectCount = mtlTryReadCompletedIndirectCount;

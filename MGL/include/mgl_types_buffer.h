@@ -116,6 +116,7 @@ typedef struct Buffer_t {
     uint64_t last_write_src_hash;
     void *mapped_ptr;
     GLboolean shared_persistent_read;
+    GLboolean queued_upload_copy;
     GLboolean transient_batch_buffer;
     /* Private CPU-only glUniform storage. Public name lookup/binding revokes
      * eligibility permanently, so GPU-written/aliased buffers are excluded. */

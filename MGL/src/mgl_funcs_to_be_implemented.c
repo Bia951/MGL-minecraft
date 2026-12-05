@@ -4676,7 +4676,7 @@ void mglGetProgramStageiv(GLMContext ctx, GLuint program, GLenum shadertype, GLe
 static void mglStoreNamedQueryResult(GLMContext ctx, Buffer *buf, GLintptr offset,
                                      const void *result, size_t size)
 {
-    bool publish = buf->indirect_count_candidate && !buf->mapped &&
+    bool publish = (buf->indirect_count_candidate || buf->queued_upload_copy) && !buf->mapped &&
         buf->data.mtl_data && ctx->mtl_funcs.mtlFlush && ctx->mtl_funcs.mtlMapUnmapBuffer;
     if (publish) {
         mglFlushCommandBuffer(ctx);
@@ -4684,6 +4684,7 @@ static void mglStoreNamedQueryResult(GLMContext ctx, Buffer *buf, GLintptr offse
     }
     memcpy((void *)(uintptr_t)(buf->data.buffer_data + (vm_address_t)offset), result, size);
     if (publish) {
+        buf->queued_upload_copy = GL_FALSE;
         ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, buf, (size_t)offset, size, GL_WRITE_ONLY, false);
     } else {
         buf->data.dirty_bits |= DIRTY_BUFFER_DATA;

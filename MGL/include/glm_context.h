@@ -121,7 +121,8 @@ struct GLMMetalFuncs {
 
 
     void (*mtlBufferSubData)(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, const void *ptr);
-    bool (*mtlCopyBufferToSharedReadMap)(GLMContext ctx, Buffer *src, Buffer *dst, size_t srcOffset, size_t dstOffset, size_t size);
+    bool (*mtlCopyBufferRange)(GLMContext ctx, Buffer *src, Buffer *dst,
+                               size_t srcOffset, size_t dstOffset, size_t size, bool snapshotUpload);
     bool (*mtlReplaceBufferFromUpload)(GLMContext ctx, Buffer *src, Buffer *dst, size_t srcOffset);
     bool (*mtlTryMaskIndexedIndirectCount)(GLMContext ctx, Buffer *parameter, size_t countOffset,
                                            GLenum type, size_t offset, GLsizei maximum, GLsizei stride);
