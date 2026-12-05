@@ -875,8 +875,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
             NSLog(@"MGL WARNING: Sampler creation failed, using default");
             tex->params.mtl_data = (void *)CFBridgingRetain([_device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]]);
         }
-        if ((tex->name == 21u || tex->name == 27u) &&
-            mglEnvFlagEnabled("MGL_TRACE_TEXTURE_NAMES")) {
+        if (mglEnvFlagEnabled("MGL_TRACE_TEXTURE_NAMES")) {
             mglTraceLogExternal("SAMPLER_CREATE tex=%u minFilter=0x%x magFilter=0x%x mipFilter=%d minLod=%.3f maxLod=%.3f base=%u max=%u mips=%u",
                                 (unsigned)tex->name,
                                 (unsigned)tex->params.min_filter,
@@ -3563,7 +3562,7 @@ create_new_command_buffer:
     if (mglEnvFlagEnabled("MGL_SAMPLE_FLIP_TRACE")) {
         static uint64_t traceCount = 0;
         uint64_t hit = ++traceCount;
-        if (hit <= 32u) {
+        if (hit <= 256u) {
             NSLog(@"MGL SAMPLE FLIP program=%u mask=0x%016llx resources=%u selected=%u",
                   (unsigned)program->name, (unsigned long long)mask, (unsigned)limit,
                   (unsigned)__builtin_popcountll(mask));

@@ -42,6 +42,9 @@ extern "C" {
 /* Shared mip-window/cache checks used by generation and draw preflight. */
 NSUInteger mglGLSampledCopyLevelCount(Texture *tex, id<MTLTexture> source);
 bool mglGLSampledCopyIsFresh(Texture *tex, id<MTLTexture> source);
+/* Opt-in, bounded copy/binding audit. A binding is not proof of a GPU read. */
+void mglAuditGLSampledCopy(Texture *tex, const char *event, uint32_t mask,
+                          const char *reason);
 #endif
 
 /* Returns true if `tex` is a 2D render target that needs a Y-flipped

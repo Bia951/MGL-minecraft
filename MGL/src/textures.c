@@ -3474,7 +3474,7 @@ void mglTexImage3DMultisample(GLMContext ctx, GLenum target, GLsizei samples, GL
 bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, void *pixels)
 {
     static uint64_t s_tex_sub_image_calls = 0u;
-    static int s_dumped_tex13_upload_source = 0;
+    static int s_dumped_upload_source = 0;
     uint64_t call_id = ++s_tex_sub_image_calls;
     double start_ms = mglTextureNowMs();
     const void *pixels_raw = pixels;
@@ -3685,7 +3685,7 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
         }
     }
 
-    if (tex->name == 13u && s_dumped_tex13_upload_source == 0 && resolved_src && resolved_unpack_buf) {
+    if (mglTraceEnvFlagEnabled("MGL_TRACE_UPLOAD_BYTES") && s_dumped_upload_source == 0 && resolved_src && resolved_unpack_buf) {
         size_t row_bytes = src_pitch > 0 ? src_pitch : (size_t)(width * pixel_size);
         size_t level_image_bytes = row_bytes * (size_t)MAX(height, 1);
         size_t dump_len = level_image_bytes;
@@ -3694,7 +3694,7 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
         }
 
         fprintf(stderr,
-                "MGL DUMP tex13.texSubImage.src.begin tex=%u face=%u level=%d target=0x%x fmt=0x%x type=0x%x "
+                "MGL DUMP texSubImage.src.begin tex=%u face=%u level=%d target=0x%x fmt=0x%x type=0x%x "
                 "dims=%dx%dx%d off=(%d,%d,%d) pixelSize=%zu srcPitch=%zu dumpLen=%zu ptr=%p\n",
                 tex->name,
                 face,
@@ -3713,9 +3713,9 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                 dump_len,
                 resolved_src);
 
-        mglDumpBytesToStderr("tex13.texSubImage.src", resolved_src, dump_len, 0u);
-        fprintf(stderr, "MGL DUMP tex13.texSubImage.src.end tex=%u\n", tex->name);
-        s_dumped_tex13_upload_source = 1;
+        mglDumpBytesToStderr("texSubImage.src", resolved_src, dump_len, 0u);
+        fprintf(stderr, "MGL DUMP texSubImage.src.end tex=%u\n", tex->name);
+        s_dumped_upload_source = 1;
     }
 
     void *texture_data;
@@ -3893,14 +3893,14 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
         }
     }
 
-    if (tex->name == 13u && s_dumped_tex13_upload_source == 0) {
+    if (mglTraceEnvFlagEnabled("MGL_TRACE_UPLOAD_BYTES") && s_dumped_upload_source == 0) {
         size_t dump_len = compact_upload_bytes;
         if (dump_len > 256u) {
             dump_len = 256u;
         }
 
         fprintf(stderr,
-                "MGL DUMP tex13.texSubImage.dst.begin tex=%u face=%u level=%d target=0x%x fmt=0x%x type=0x%x "
+                "MGL DUMP texSubImage.dst.begin tex=%u face=%u level=%d target=0x%x fmt=0x%x type=0x%x "
                 "dims=%dx%dx%d off=(%d,%d,%d) pixelSize=%zu srcPitch=%zu dumpLen=%zu src=%p dst=%p srcClass=%s\n",
                 tex->name,
                 face,
@@ -3921,9 +3921,9 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                 texture_data,
                 resolved_unpack_buf ? "PBO" : "CPU");
 
-        mglDumpBytesToStderr("tex13.texSubImage.dst", (const uint8_t *)texture_data, dump_len, 0u);
-        fprintf(stderr, "MGL DUMP tex13.texSubImage.dst.end tex=%u\n", tex->name);
-        s_dumped_tex13_upload_source = 1;
+        mglDumpBytesToStderr("texSubImage.dst", (const uint8_t *)texture_data, dump_len, 0u);
+        fprintf(stderr, "MGL DUMP texSubImage.dst.end tex=%u\n", tex->name);
+        s_dumped_upload_source = 1;
     }
 
     if (trace_upload) {
@@ -4254,7 +4254,7 @@ void mglTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset,
         if (tex_index < _MAX_TEXTURE_TYPES) {
             bound_tex = STATE(texture_units[active_unit].textures[tex_index]);
         }
-        if (mglTraceLogIsEnabled() && bound_tex && bound_tex->name == 13u) {
+        if (mglTraceLogIsEnabled() && bound_tex) {
             trace_call = true;
         }
 
@@ -4284,7 +4284,7 @@ void mglTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset,
     
     updated_ok = texSubImage2D(ctx, tex, face, level, xoffset, yoffset, width, height, format, type, pixels);
 
-    if (trace_call || (tex && tex->name == 13u) || !updated_ok) {
+    if (trace_call || !updated_ok) {
         fprintf(stderr,
                 "MGL TRACE mglTexSubImage2D.exit call=%" PRIu64 " tex=%u face=%u level=%d ok=%d elapsed=%.3fms\n",
                 call_id,

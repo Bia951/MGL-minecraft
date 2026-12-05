@@ -1550,6 +1550,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
     if ((tex->mtl_gl_sampled_dirty_mip_mask & mipMask) == 0u) {
         tex->mtl_gl_sampled_write_version = tex->mtl_render_target_write_version;
     }
+    mglAuditGLSampledCopy(tex, "copy", copiedMask, reason);
 
     if (mglTraceLogIsEnabled()) {
         mglTraceLog("RT_SAMPLE_COPY_UPDATED tex=%u label=\"%s\" lightmap=%d yFlip=%d src=%p dst=%p size=%lux%lu fmt=%lu srcLevels=%lu dstLevels=%lu glLevels=%u mips=%u base=%u max=%u writeVersion=%u reason=%s",
@@ -1841,6 +1842,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                 item->texture->mtl_gl_sampled_write_version =
                     item->texture->mtl_render_target_write_version;
             }
+            mglAuditGLSampledCopy(item->texture, "copy", item->copiedMask, "sampled_copy_mrt");
         }
     }
 
