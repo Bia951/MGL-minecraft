@@ -2721,10 +2721,11 @@ void *mglMapBuffer(GLMContext ctx, GLenum target, GLenum access)
 
     /* Read maps need completed GPU writes. Write maps also need any queued
      * upload into this backing to complete before they publish changes. */
-    if (access == GL_READ_ONLY || access == GL_READ_WRITE) {
+    if (access == GL_READ_ONLY || access == GL_READ_WRITE || ptr->queued_upload_copy) {
         mglFlushCommandBuffer(ctx);
         if (ctx->mtl_funcs.mtlFlush) {
             ctx->mtl_funcs.mtlFlush(ctx, true);
+            ptr->queued_upload_copy = GL_FALSE;
         }
     }
 
