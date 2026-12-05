@@ -154,7 +154,10 @@ typedef struct Texture_t {
     void    *mtl_sampled_mip_view_cache;
     void    *mtl_gl_sampled_data;
     void    *mtl_depth_read_data[2];
+    void    *mtl_depth_read_view[2];
+    void    *mtl_depth_read_source[2]; /* identity of the backing used for each copy */
     GLuint   mtl_depth_read_version[2];
+    uint32_t mtl_depth_read_dirty_mip_mask[2];
     GLubyte  mtl_depth_read_requested_mask; /* orientations used by float samplers */
     void    *mtl_depth_compare_data;
     GLuint   mtl_depth_compare_version;

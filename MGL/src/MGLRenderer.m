@@ -1149,6 +1149,7 @@ void mglMarkTextureLevelRenderTargetWrittenImpl(Texture *tex,
     texLevel->last_src_hash = 0ull;
 
     tex->mtl_render_target_write_version++;
+    mglInvalidateDepthReadMipLevels(tex, level < 32u ? UINT32_C(1) << level : UINT32_MAX);
     if (level < 32u) {
         tex->mtl_gl_sampled_dirty_mip_mask |= (uint32_t)1u << level;
     } else {
@@ -2349,6 +2350,30 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
 // Main class performing the rendering
 @implementation MGLRenderer
 
+static void mglResetDepthReadStorage(Texture *object, unsigned orientation)
+{
+    mglSafeReleaseMetalObj(&object->mtl_depth_read_view[orientation]);
+    mglSafeReleaseMetalObj(&object->mtl_depth_read_data[orientation]);
+    object->mtl_depth_read_source[orientation] = NULL;
+    object->mtl_depth_read_version[orientation] = 0u;
+    object->mtl_depth_read_dirty_mip_mask[orientation] = UINT32_MAX;
+}
+
+static BOOL mglPrepareDepthReadView(Texture *object, unsigned orientation,
+                                    id<MTLTexture> storage, NSUInteger levelCount)
+{
+    if (storage.mipmapLevelCount == levelCount) return YES;
+    id<MTLTexture> view = (__bridge id<MTLTexture>)object->mtl_depth_read_view[orientation];
+    if (view && view.mipmapLevelCount == levelCount) return YES;
+    view = [storage newTextureViewWithPixelFormat:storage.pixelFormat
+        textureType:storage.textureType levels:NSMakeRange(0, levelCount)
+        slices:NSMakeRange(0, storage.arrayLength)];
+    if (!view) return NO;
+    mglSafeReleaseMetalObj(&object->mtl_depth_read_view[orientation]);
+    object->mtl_depth_read_view[orientation] = (void *)CFBridgingRetain(view);
+    return YES;
+}
+
 - (id<MTLTexture>)depthReadTextureForObject:(Texture *)object program:(Program *)program
 {
     if (!object || !object->mtl_data) {
@@ -2373,10 +2398,49 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
         cached.height != source.height ||
         cached.textureType != source.textureType ||
         cached.arrayLength != source.arrayLength ||
-        cached.mipmapLevelCount != copyLevelCount) {
+        object->mtl_depth_read_source[orientation] != object->mtl_data) {
         return nil;
     }
-    return cached;
+    BOOL incremental = _depthReadDirtyMipsEnabled && cached.mipmapLevelCount <= 32u;
+    if (incremental && (object->mtl_depth_read_dirty_mip_mask[orientation] &
+        (copyLevelCount >= 32u ? UINT32_MAX : (UINT32_C(1) << copyLevelCount) - 1u))) return nil;
+    if (cached.mipmapLevelCount == copyLevelCount) return cached;
+    id<MTLTexture> view = (__bridge id<MTLTexture>)object->mtl_depth_read_view[orientation];
+    if (view.mipmapLevelCount != copyLevelCount) return nil;
+    return view;
+}
+
+- (id<MTLComputePipelineState>)depthReadDirectMipPipelineForArray:(BOOL)isArray
+{
+    if (!_depthReadDirectMipAttempted) {
+        _depthReadDirectMipAttempted = YES;
+        NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void direct_mip_2d(depth2d<float, access::read> src [[texture(0)]],"
+            " texture2d<float, access::write> dst [[texture(1)]], constant uint2 &config [[buffer(0)]],"
+            " uint2 p [[thread_position_in_grid]]) {"
+            " uint lod = config.y;"
+            " if (any(p >= uint2(dst.get_width(lod), dst.get_height(lod)))) return;"
+            " uint2 q = uint2(p.x, config.x ? src.get_height(lod) - 1u - p.y : p.y);"
+            " dst.write(float4(src.read(q, lod), 0, 0, 1), p, lod); }"
+            "kernel void direct_mip_array(depth2d_array<float, access::read> src [[texture(0)]],"
+            " texture2d_array<float, access::write> dst [[texture(1)]], constant uint2 &config [[buffer(0)]],"
+            " uint3 p [[thread_position_in_grid]]) {"
+            " uint lod = config.y;"
+            " if (p.x >= dst.get_width(lod) || p.y >= dst.get_height(lod) || p.z >= dst.get_array_size()) return;"
+            " uint2 q = uint2(p.x, config.x ? src.get_height(lod) - 1u - p.y : p.y);"
+            " dst.write(float4(src.read(q, p.z, lod), 0, 0, 1), p.xy, p.z, lod); }";
+        NSError *error = nil;
+        id<MTLLibrary> library = [_device newLibraryWithSource:source options:nil error:&error];
+        NSArray<NSString *> *names = @[@"direct_mip_2d", @"direct_mip_array"];
+        for (NSUInteger i = 0; i < names.count; ++i) {
+            id<MTLFunction> function = [library newFunctionWithName:names[i]];
+            if (function) _depthReadDirectMipPipeline[i] = [_device newComputePipelineStateWithFunction:function error:&error];
+        }
+        if (!_depthReadDirectMipPipeline[0] || !_depthReadDirectMipPipeline[1]) {
+            NSLog(@"MGL depth copy direct mip specialization unavailable: %@", error);
+        }
+    }
+    return _depthReadDirectMipPipeline[isArray ? 1u : 0u];
 }
 
 - (BOOL)updateDepthReadCopiesForTexture:(Texture *)object orientationMask:(unsigned)requestedMask
@@ -2401,6 +2465,11 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
         return NO;
     }
 
+    BOOL copyDirtyMips = _depthReadDirtyMipsEnabled && copyLevelCount <= 32u;
+    BOOL reuseMipStorage = copyDirtyMips && source.mipmapLevelCount <= 32u;
+    BOOL canReuse[2] = {reuseMipStorage, reuseMipStorage};
+    uint32_t pendingMips[2] = {0, 0};
+    uint32_t visibleMask = copyLevelCount >= 32u ? UINT32_MAX : (UINT32_C(1) << copyLevelCount) - 1u;
     BOOL allFresh = YES;
     for (unsigned orientation = 0; orientation < 2; orientation++) {
         if (!(requestedMask & (1u << orientation))) continue;
@@ -2410,13 +2479,29 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
             cached.height == source.height &&
             cached.textureType == source.textureType &&
             cached.arrayLength == source.arrayLength &&
-            cached.mipmapLevelCount == copyLevelCount;
+            object->mtl_depth_read_source[orientation] == object->mtl_data &&
+            (cached.mipmapLevelCount == copyLevelCount ||
+             (reuseMipStorage && cached.mipmapLevelCount == source.mipmapLevelCount));
+        if (shapeMatches && !mglPrepareDepthReadView(object, orientation, cached, copyLevelCount)) {
+            canReuse[orientation] = NO;
+            shapeMatches = NO;
+        }
         if (cached && !shapeMatches) {
-            mglSafeReleaseMetalObj(&object->mtl_depth_read_data[orientation]);
-            object->mtl_depth_read_version[orientation] = 0u;
+            mglResetDepthReadStorage(object, orientation);
             cached = nil;
         }
-        if (!cached || object->mtl_depth_read_version[orientation] != object->mtl_render_target_write_version) {
+        if (!cached || object->mtl_depth_read_version[orientation] != object->mtl_render_target_write_version ||
+            (copyDirtyMips && (object->mtl_depth_read_dirty_mip_mask[orientation] & visibleMask))) {
+            uint32_t dirty = object->mtl_depth_read_dirty_mip_mask[orientation];
+            if (!copyDirtyMips || !cached || !dirty || !object->mtl_render_target_write_version) {
+                pendingMips[orientation] = visibleMask;
+            } else {
+                pendingMips[orientation] = dirty & visibleMask;
+                if (!pendingMips[orientation]) {
+                    object->mtl_depth_read_version[orientation] = object->mtl_render_target_write_version;
+                    continue;
+                }
+            }
             allFresh = NO;
         }
     }
@@ -2424,7 +2509,13 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
         return YES;
     }
 
-    if (!_depthReadCopyPipeline || !_depthReadArrayCopyPipeline) {
+    BOOL isArray = source.textureType == MTLTextureType2DArray;
+    /* Direct mip loads/stores keep both backings bound for the whole
+     * orientation. The baseline uses level-zero views. */
+    id<MTLComputePipelineState> pipeline = _depthReadDirectMipEnabled && source.mipmapLevelCount > 1u
+        ? [self depthReadDirectMipPipelineForArray:isArray] : nil;
+    BOOL directMip = pipeline != nil;
+    if (!directMip && (!_depthReadCopyPipeline || !_depthReadArrayCopyPipeline)) {
         NSString *code = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "kernel void depth_read_copy(depth2d<float, access::read> src [[texture(0)]], "
             "texture2d<float, access::write> dst [[texture(1)]], "
@@ -2468,14 +2559,18 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
                                                                                           mipmapped:copyLevelCount > 1];
         descriptor.textureType = source.textureType;
         descriptor.arrayLength = source.arrayLength;
-        descriptor.mipmapLevelCount = copyLevelCount;
+        descriptor.mipmapLevelCount = canReuse[orientation] ? source.mipmapLevelCount : copyLevelCount;
         descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         descriptor.storageMode = MTLStorageModePrivate;
         id<MTLTexture> destination = [_device newTextureWithDescriptor:descriptor];
-        if (!destination) {
-            return NO;
+        if (!destination || !mglPrepareDepthReadView(object, orientation, destination, copyLevelCount)) {
+            descriptor.mipmapLevelCount = copyLevelCount;
+            destination = [_device newTextureWithDescriptor:descriptor];
+            if (!destination) return NO;
         }
         object->mtl_depth_read_data[orientation] = (void *)CFBridgingRetain(destination);
+        object->mtl_depth_read_source[orientation] = object->mtl_data;
+        object->mtl_depth_read_dirty_mip_mask[orientation] = UINT32_MAX;
     }
 
     if (![self ensureWritableCommandBuffer:"depth_read_sample_preflight"]) {
@@ -2485,22 +2580,33 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
     if (!encoder) {
         return NO;
     }
-    BOOL isArray = source.textureType == MTLTextureType2DArray;
-    [encoder setComputePipelineState:isArray ? _depthReadArrayCopyPipeline : _depthReadCopyPipeline];
+    if (!pipeline) pipeline = isArray ? _depthReadArrayCopyPipeline : _depthReadCopyPipeline;
+    [encoder setComputePipelineState:pipeline];
+    NSUInteger width = MIN((NSUInteger)8, pipeline.maxTotalThreadsPerThreadgroup);
+    NSUInteger height = MAX((NSUInteger)1, MIN((NSUInteger)8,
+        pipeline.maxTotalThreadsPerThreadgroup / width));
 
     for (unsigned orientation = 0; orientation < 2; orientation++) {
         if (!(requestedMask & (1u << orientation))) continue;
-        if (object->mtl_depth_read_version[orientation] == object->mtl_render_target_write_version &&
-            object->mtl_render_target_write_version != 0u) continue;
+        if (!pendingMips[orientation]) continue;
         id<MTLTexture> destination = (__bridge id<MTLTexture>)object->mtl_depth_read_data[orientation];
         uint32_t flip = orientation;
-        [encoder setBytes:&flip length:sizeof(flip) atIndex:0];
+        if (directMip) {
+            [encoder setTexture:source atIndex:0];
+            [encoder setTexture:destination atIndex:1];
+        } else {
+            [encoder setBytes:&flip length:sizeof(flip) atIndex:0];
+        }
         BOOL encodedAllLevels = YES;
         for (NSUInteger level = 0; level < copyLevelCount; level++) {
+            if (copyDirtyMips && !(pendingMips[orientation] & (UINT32_C(1) << level))) continue;
             @autoreleasepool {
                 id<MTLTexture> input = source;
                 id<MTLTexture> output = destination;
-                if (source.mipmapLevelCount > 1) {
+                if (directMip) {
+                    uint32_t config[2] = {flip, (uint32_t)level};
+                    [encoder setBytes:config length:sizeof(config) atIndex:0];
+                } else if (source.mipmapLevelCount > 1) {
                     MTLTextureType viewType = isArray ? MTLTextureType2DArray : MTLTextureType2D;
                     NSRange slices = NSMakeRange(0, isArray ? source.arrayLength : 1u);
                     input = [source newTextureViewWithPixelFormat:source.pixelFormat textureType:viewType
@@ -2509,18 +2615,23 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
                         levels:NSMakeRange(level, 1) slices:slices];
                 }
                 if (!input || !output) { encodedAllLevels = NO; break; }
-                [encoder setTexture:input atIndex:0];
-                [encoder setTexture:output atIndex:1];
-                id<MTLComputePipelineState> pipeline = isArray ? _depthReadArrayCopyPipeline : _depthReadCopyPipeline;
-                NSUInteger width = MIN((NSUInteger)8, pipeline.maxTotalThreadsPerThreadgroup);
-                NSUInteger height = MAX((NSUInteger)1, MIN((NSUInteger)8,
-                    pipeline.maxTotalThreadsPerThreadgroup / MAX(width, (NSUInteger)1)));
-                [encoder dispatchThreads:MTLSizeMake(output.width, output.height, isArray ? output.arrayLength : 1u)
+                if (!directMip) {
+                    [encoder setTexture:input atIndex:0];
+                    [encoder setTexture:output atIndex:1];
+                }
+                NSUInteger outputWidth = directMip ? MAX((NSUInteger)1, output.width >> level) : output.width;
+                NSUInteger outputHeight = directMip ? MAX((NSUInteger)1, output.height >> level) : output.height;
+                [encoder dispatchThreads:MTLSizeMake(outputWidth, outputHeight, isArray ? output.arrayLength : 1u)
                     threadsPerThreadgroup:MTLSizeMake(width, height, 1)];
             }
         }
         if (!encodedAllLevels) { [encoder endEncoding]; return NO; }
         object->mtl_depth_read_version[orientation] = object->mtl_render_target_write_version;
+        object->mtl_depth_read_dirty_mip_mask[orientation] &= ~pendingMips[orientation];
+        if (mglBufferSyncAuditFrame()) {
+            fprintf(stderr, "MGL DEPTH MIP COPY tex=%u orientation=%u levels=%lu mask=0x%x direct=%d\n",
+                    object->name, orientation, (unsigned long)copyLevelCount, pendingMips[orientation], directMip);
+        }
         if (mglTraceLogIsEnabled()) {
             mglTraceLog("DEPTH_READ_COPY tex=%u orientation=%u version=%u", object->name,
                 orientation, object->mtl_render_target_write_version);
@@ -12100,6 +12211,8 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     // Kill-switchable opts: unset = ON, =0/false/no/off = OFF.
     _mslCacheEnabled = mglEnvFlagEnabledDefaultOn("MGL_MSL_CACHE");
     /* Parallel workers do not own native resource transaction snapshots. */
+    _depthReadDirtyMipsEnabled = mglEnvFlagEnabledDefaultOn("MGL_DEPTH_READ_DIRTY_MIPS") &&
+        !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
     _nativeDepthSamplingEnabled = mglEnvFlagEnabled("MGL_NATIVE_DEPTH_SAMPLING") &&
         !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
     _resolvedTexturePlanEnabled = mglResourceBindingPlanEnabled() &&
@@ -12176,6 +12289,8 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
         return; // Exit early rather than continuing with nil device
     }
 
+    _depthReadDirectMipEnabled = mglEnvFlagEnabled("MGL_DEPTH_READ_DIRECT_MIPS") &&
+        [_device supportsFamily:MTLGPUFamilyApple7] && !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
     NSLog(@"MGL INFO: Metal device created: %@", _device);
     [self initializeMTL4CompilerIfAvailable];
 
