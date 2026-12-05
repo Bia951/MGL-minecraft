@@ -754,6 +754,30 @@ GLuint mglGLTypeFromSPVCType(spvc_type type)
                 return v[vec_size - 1];
             }
             break;
+        case SPVC_BASETYPE_INT16:
+            if (vec_size >= 1 && vec_size <= 4) {
+                static const GLuint v[] = {GL_INT16_NV, GL_INT16_VEC2_NV, GL_INT16_VEC3_NV, GL_INT16_VEC4_NV};
+                return v[vec_size - 1];
+            }
+            break;
+        case SPVC_BASETYPE_UINT16:
+            if (vec_size >= 1 && vec_size <= 4) {
+                static const GLuint v[] = {GL_UNSIGNED_INT16_NV, GL_UNSIGNED_INT16_VEC2_NV, GL_UNSIGNED_INT16_VEC3_NV, GL_UNSIGNED_INT16_VEC4_NV};
+                return v[vec_size - 1];
+            }
+            break;
+        case SPVC_BASETYPE_INT64:
+            if (vec_size >= 1 && vec_size <= 4) {
+                static const GLuint v[] = {GL_INT64_ARB, GL_INT64_VEC2_ARB, GL_INT64_VEC3_ARB, GL_INT64_VEC4_ARB};
+                return v[vec_size - 1];
+            }
+            break;
+        case SPVC_BASETYPE_UINT64:
+            if (vec_size >= 1 && vec_size <= 4) {
+                static const GLuint v[] = {GL_UNSIGNED_INT64_ARB, GL_UNSIGNED_INT64_VEC2_ARB, GL_UNSIGNED_INT64_VEC3_ARB, GL_UNSIGNED_INT64_VEC4_ARB};
+                return v[vec_size - 1];
+            }
+            break;
         case SPVC_BASETYPE_FP64:
             if (vec_size >= 1 && vec_size <= 4) {
                 static const GLuint v[] = {GL_DOUBLE, GL_DOUBLE_VEC2, GL_DOUBLE_VEC3, GL_DOUBLE_VEC4};
@@ -2069,7 +2093,9 @@ GLint mglProgramActiveAttribMaxNameLength(Program *program)
 
     for (GLint i = 0; i < count; i++) {
         SpirvResource *res = mglProgramActiveAttribAt(program, (GLuint)i);
-        GLint len = (GLint)(res && res->name ? strlen(res->name) + 1 : 1);
+        GLint len = (GLint)(res && res->name
+            ? strlen(res->name) + ((res->is_array && strchr(res->name, '[') == NULL) ? 4u : 1u)
+            : 1);
         if (len > max_len) {
             max_len = len;
         }
@@ -2080,47 +2106,7 @@ GLint mglProgramActiveAttribMaxNameLength(Program *program)
 
 GLenum mglProgramActiveAttribType(const SpirvResource *res)
 {
-    const char *name = res ? res->name : NULL;
-
-    if (!name || !name[0]) {
-        return GL_FLOAT;
-    }
-
-    if (!strcmp(name, "Position") ||
-        !strcmp(name, "Normal")) {
-        return GL_FLOAT_VEC3;
-    }
-    if (!strcmp(name, "Color")) {
-        return GL_FLOAT_VEC4;
-    }
-    if (!strcmp(name, "UV") ||
-        !strcmp(name, "UV0") ||
-        !strcmp(name, "TexCoord") ||
-        !strcmp(name, "texCoord")) {
-        return GL_FLOAT_VEC2;
-    }
-    if (!strcmp(name, "UV1") ||
-        !strcmp(name, "UV2")) {
-        return GL_INT_VEC2;
-    }
-    /* 1.21.11: LineWidth moved from uniform to per-vertex attribute (VertexFormatElement.LINE_WIDTH) */
-    if (!strcmp(name, "LineWidth")) {
-        return GL_FLOAT;
-    }
-
-    if (strstr(name, "Color")) {
-        return GL_FLOAT_VEC4;
-    }
-    if (strstr(name, "UV") ||
-        strstr(name, "TexCoord") ||
-        strstr(name, "texCoord")) {
-        return GL_FLOAT_VEC2;
-    }
-    if (strstr(name, "Normal")) {
-        return GL_FLOAT_VEC3;
-    }
-
-    return GL_FLOAT_VEC4;
+    return res ? (GLenum)res->gl_type : 0;
 }
 
 /* ---- Group A.6: Sampler Uniform Location Unification ---- */

@@ -11,6 +11,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 HARNESS = r'''
 #include "glm_context.h"
 #include "mgl_spirv_compile.h"
+#include "mgl_vertex_attrib_query.h"
+#include "resource_limits_c.h"
 #include <stdlib.h>
 #include <string.h>
 static void *read_file(const char *path, size_t *n) {
@@ -19,7 +21,56 @@ static void *read_file(const char *path, size_t *n) {
     void *p = calloc(1, *n + 1); if (p) fread(p, 1, *n, f);
     fclose(f); return p;
 }
+static int vertex_main(int argc, char **argv) {
+    if (argc != 6) return 20;
+    size_t source_size, bytes;
+    char *source = read_file(argv[2], &source_size);
+    glslang_input_t input = {0};
+    input.language = GLSLANG_SOURCE_GLSL;
+    input.stage = GLSLANG_STAGE_VERTEX;
+    input.client = GLSLANG_CLIENT_OPENGL;
+    input.client_version = GLSLANG_TARGET_OPENGL_450;
+    input.target_language = GLSLANG_TARGET_SPV;
+    input.target_language_version = GLSLANG_TARGET_SPV_1_0;
+    input.code = source;
+    input.default_version = 450;
+    input.default_profile = GLSLANG_CORE_PROFILE;
+    input.messages = GLSLANG_MSG_DEFAULT_BIT;
+    input.resource = glslang_default_resource();
+    glslang_initialize_process();
+    glslang_shader_t *compiled = glslang_shader_create(&input);
+    if (!compiled || !glslang_shader_preprocess(compiled, &input)) return 21;
+    GLMContext ctx = calloc(1, sizeof(*ctx));
+    Program *p = calloc(1, sizeof(*p));
+    Shader *s = calloc(1, sizeof(*s));
+    if (!ctx || !p || !s) return 22;
+    ctx->state.program = p;
+    p->name = 1; s->name = 1; s->glm_type = _VERTEX_SHADER;
+    s->src = source; s->src_len = source_size; s->compiled_glsl_shader = compiled;
+    p->shader_slots[_VERTEX_SHADER] = s;
+    p->attached_shader_mask = 1u << _VERTEX_SHADER;
+    p->spirv[_VERTEX_SHADER].ir = read_file(argv[3], &bytes);
+    p->spirv[_VERTEX_SHADER].size = bytes / 4;
+    char *bindings = strdup(argv[5]);
+    for (char *entry = strtok(bindings, ","); entry; entry = strtok(NULL, ",")) {
+        char *eq = strchr(entry, '='); if (!eq) return 23; *eq++ = 0;
+        long loc = strtol(eq, NULL, 10);
+        if (loc < 0 || loc >= MAX_ATTRIBS) return 24;
+        p->attrib_location_names[loc] = strdup(entry);
+    }
+    char *msl = parseSPIRVShaderToMetal(ctx, p, _VERTEX_SHADER);
+    SpirvResourceList *list = &p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
+    FILE *out = fopen(argv[4], "w"); if (!out) return 25;
+    for (GLuint i = 0; i < list->count; i++) {
+        SpirvResource *r = &list->list[i];
+        fprintf(out, "%s %u %u %d %u\n", r->name, r->location, r->gl_type,
+                r->gl_array_size, mglVertexAttribLocationSpan(r));
+    }
+    fclose(out);
+    return msl ? 0 : 7;
+}
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "vertex")) return vertex_main(argc, argv);
     if (argc != 6) return 1;
     GLMContext ctx = calloc(1, sizeof(*ctx));
     Program *p = calloc(1, sizeof(*p));
@@ -144,6 +195,7 @@ with tempfile.TemporaryDirectory(prefix="mgl-depth-msl-") as tmp:
     run("clang", "-DMGL_GL_CORE", c, "-o", exe, "-I" + str(ROOT / "MGL/include"),
         "-I" + str(ROOT / "MGL/include/GL"),
         "-I" + str(ROOT / "external/glslang/glslang/Include"),
+        "-I" + str(ROOT / "external/glslang/glslang/Public"),
         "-I" + str(ROOT / "external/SPIRV-Cross"),
         "-I" + str(ROOT / "external/SPIRV-Tools/include"),
         "-L" + str(ROOT / "build"), "-lmgl", "-Wl,-rpath," + str(ROOT / "build"))
@@ -189,4 +241,53 @@ with tempfile.TemporaryDirectory(prefix="mgl-depth-msl-") as tmp:
         run("python3", ROOT / "tools/check_argument_buffer_msl.py", metal)
         run("xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-c", metal, "-o", metal.with_suffix(".air"))
         print("PASS", name, "ABI and native-depth rejection")
+    vertex_cases = {
+        "vertex_api_binding": (
+            "in vec2 position; in vec3 normal; void main(){gl_Position=vec4(position+normal.xy,0,1);}",
+            "position=4", {"position": (4, 0x8B50), "normal": (1, 0x8B51)}),
+        "vertex_explicit_macro": (
+            "#define ATTR_LOC 2\nlayout(location=ATTR_LOC) in vec3 color; void main(){gl_Position=vec4(color,1);}",
+            "color=5", {"color": (2, 0x8B51)}),
+        "vertex_matrix_array_relocate": (
+            "in mat3 basis; in vec2 uv[2]; in float loose; void main(){gl_Position=vec4(basis*vec3(uv[0],loose),1);}",
+            "loose=1", None),
+        "vertex_matrix_array_reflection": (
+            "in mat3 Color[2]; in float UV2; void main(){gl_Position=vec4(Color[0]*vec3(UV2),1);}",
+            "Color=4", None),
+    }
+    for name, (body, bindings, expected) in vertex_cases.items():
+        source = tmp / (name + ".vert")
+        spirv = source.with_suffix(".spv")
+        output = source.with_suffix(".locations")
+        source.write_text("#version 450\n" + body)
+        run(ROOT / "external/glslang/build/StandAlone/glslang", "-G", "--auto-map-locations", "-o", spirv, source)
+        if name == "vertex_matrix_array_reflection":
+            proc = subprocess.run([str(exe), "vertex", str(source), str(spirv), str(output), bindings],
+                                  capture_output=True, text=True)
+            assert proc.returncode == 7, (proc.returncode, proc.stdout, proc.stderr)
+        else:
+            run(exe, "vertex", source, spirv, output, bindings)
+        reflected = {}
+        for line in output.read_text().splitlines():
+            name_part, location, gl_type, array_size, span = line.split()
+            reflected[name_part] = (int(location), int(gl_type), int(array_size), int(span))
+        if expected:
+            for attr, result in expected.items():
+                assert reflected.get(attr, ())[:2] == result, (name, attr, reflected)
+        elif name == "vertex_matrix_array_relocate":
+            assert reflected.get("loose", ())[:3] == (1, 0x1406, 1), reflected
+            assert reflected.get("basis", (0,))[0] >= 5, reflected
+            assert reflected.get("uv", ())[:3] == (3, 0x8B50, 2), reflected
+        else:
+            assert reflected.get("Color") == (4, 0x8B5B, 2, 6), reflected
+            assert reflected.get("UV2", ())[:2] and reflected["UV2"][1] == 0x1406, reflected
+        print("PASS", name, reflected)
+    overlap = tmp / "vertex_pinned_overlap.vert"
+    overlap_spv = overlap.with_suffix(".spv")
+    overlap.write_text("#version 450\nin mat3 basis; in vec2 uv; void main(){gl_Position=vec4(basis*vec3(uv,1),1);}")
+    run(ROOT / "external/glslang/build/StandAlone/glslang", "-G", "--auto-map-locations", "-o", overlap_spv, overlap)
+    proc = subprocess.run([str(exe), "vertex", str(overlap), str(overlap_spv),
+                           str(tmp / "overlap.locations"), "basis=0,uv=2"], capture_output=True, text=True)
+    assert proc.returncode == 7, (proc.returncode, proc.stdout, proc.stderr)
+    print("PASS vertex_pinned_overlap rejected")
 print("PASS private MSL ABI checks, reflection immutability, and Metal compilation")

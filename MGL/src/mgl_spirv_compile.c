@@ -70,6 +70,9 @@ int mglNativeTexelBufferEnabled(void)
     return enabled;
 }
 
+static GLboolean mglAllocateVertexInputLocations(Program *program, spvc_compiler compiler);
+static GLboolean mglApplyLinkedVertexInputLocations(Program *program, spvc_compiler compiler);
+
 bool mglMSLIdentifierChar(char c)
 {
     return (c == '_') ||
@@ -4387,6 +4390,14 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL);
     }
 
+    if (stage == _VERTEX_SHADER && !mglAllocateVertexInputLocations(ptr, compiler_msl)) {
+        fprintf(stderr,
+                "MGL ERROR: vertex attribute location allocation failed program=%u\n",
+                ptr->name);
+        spvc_context_destroy(context);
+        ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL);
+    }
+
     // ERROR_CHECK_RETURN(spvc_compiler_msl_add_discrete_descriptor_set(compiler_msl, 3) == SPVC_SUCCESS, GL_INVALID_OPERATION);
     if (spvc_compiler_msl_add_discrete_descriptor_set(compiler_msl, 2) != SPVC_SUCCESS ||
         spvc_compiler_msl_add_discrete_descriptor_set(compiler_msl, 3) != SPVC_SUCCESS) {
@@ -5719,6 +5730,13 @@ char *mglCompileMSLCaptureVariant(GLMContext ctx, Program *ptr, int stage)
         spvc_context_destroy(context);
         return NULL;
     }
+    if (!mglApplyLinkedVertexInputLocations(ptr, compiler_msl)) {
+        fprintf(stderr,
+                "MGL ERROR: mglCompileMSLCaptureVariant: linked vertex input locations unavailable program=%u\n",
+                ptr->name);
+        spvc_context_destroy(context);
+        return NULL;
+    }
 
     if (spvc_compiler_create_compiler_options(compiler_msl, &options) != SPVC_SUCCESS) {
         fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: options create failed\n");
@@ -5976,160 +5994,289 @@ GLboolean mglLinkedProgramPerVertexCompatible(Program *program)
 
     return mglProgramPipelinePerVertexCompatible(stage_programs);
 }
-GLint mglDefaultAttribLocationForName(const char *name)
+typedef struct MGLVertexInputAllocation {
+    spvc_reflected_resource resource;
+    GLuint current_location;
+    GLuint desired_location;
+    GLuint location_span;
+    GLboolean managed;
+    GLboolean pinned;
+    GLboolean explicit_location;
+    GLboolean relocate;
+} MGLVertexInputAllocation;
+
+static const char *mglSkipGLSLSpaceAndComments(const char *p, const char *end)
 {
-    if (!name) {
-        return -1;
+    for (;;) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p + 1 < end && p[0] == '/' && p[1] == '/') {
+            p += 2;
+            while (p < end && *p != '\n') p++;
+        } else if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+            const char *close = p + 2;
+            while (close + 1 < end && !(close[0] == '*' && close[1] == '/')) close++;
+            p = close + 1 < end ? close + 2 : end;
+        } else {
+            return p;
+        }
     }
-
-    if (strcmp(name, "Position") == 0) return 0;
-    if (strcmp(name, "Color") == 0) return 1;
-    if (strcmp(name, "UV0") == 0) return 2;
-    if (strcmp(name, "UV1") == 0) return 3;
-    if (strcmp(name, "UV2") == 0) return 4;
-    if (strcmp(name, "Normal") == 0) return 5;
-
-    return -1;
 }
 
-GLint mglProgramVertexInputOrdinal(Program *pptr, const char *name)
+static GLboolean mglReadGLSLIdentifier(const char **cursor, const char *end,
+                                       const char **word, size_t *length)
 {
-    if (!pptr || !name) {
-        return -1;
-    }
-
-    SpirvResourceList *vertex_inputs =
-        &pptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
-    if (!vertex_inputs->list) {
-        return -1;
-    }
-
-    for (GLuint i = 0; i < vertex_inputs->count; i++) {
-        const char *input_name = vertex_inputs->list[i].name;
-        if (input_name && strcmp(input_name, name) == 0) {
-            return (GLint)i;
-        }
-    }
-
-    return -1;
+    const char *p = mglSkipGLSLSpaceAndComments(*cursor, end);
+    if (p == end || !(isalpha((unsigned char)*p) || *p == '_')) return GL_FALSE;
+    *word = p++;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
+    *length = (size_t)(p - *word);
+    *cursor = p;
+    return GL_TRUE;
 }
 
-GLboolean mglProgramHasVertexInputNamed(Program *pptr, const char *name)
+static GLboolean mglGLSLInputQualifier(const char *word, size_t length)
 {
-    return mglProgramVertexInputOrdinal(pptr, name) >= 0 ? GL_TRUE : GL_FALSE;
+    static const char *const qualifiers[] = {
+        "highp", "mediump", "lowp", "precise", "invariant", "centroid",
+        "sample", "patch", "flat", "smooth", "noperspective", "coherent",
+        "volatile", "restrict", "readonly", "writeonly"
+    };
+    for (size_t i = 0; i < sizeof(qualifiers) / sizeof(qualifiers[0]); i++) {
+        if (strlen(qualifiers[i]) == length && strncmp(word, qualifiers[i], length) == 0)
+            return GL_TRUE;
+    }
+    return GL_FALSE;
 }
 
-GLint mglContextualDefaultAttribLocationForName(Program *pptr, const char *name)
+/* Query the preprocessed source so macro-expanded declarations are checked.
+ * Only the existence of a location qualifier matters; SPIR-V supplies its
+ * evaluated numeric value. */
+static GLboolean mglSourceHasExplicitVertexLocation(Program *program, const char *name)
 {
-    if (!pptr || !name) {
-        return -1;
-    }
-
-    /*
-     * Mojang's shader names are stable, but the set of inputs is not. Newer
-     * GUI/item shaders often omit UV0 or UV1, so the vanilla fallback table
-     * must collapse around the attributes that are actually present.
-     */
-    GLboolean has_color = mglProgramHasVertexInputNamed(pptr, "Color");
-    GLboolean has_uv0 = mglProgramHasVertexInputNamed(pptr, "UV0");
-    GLboolean has_uv1 = mglProgramHasVertexInputNamed(pptr, "UV1");
-    GLboolean has_uv2 = mglProgramHasVertexInputNamed(pptr, "UV2");
-
-    if (strcmp(name, "UV2") == 0) {
-        if (!has_uv0 && !has_uv1) {
-            return 2;
-        }
-        if (has_uv0 && !has_uv1) {
-            return 3;
-        }
-        return 4;
-    }
-
-    if (strcmp(name, "Normal") == 0) {
-        if (has_uv2 && !has_uv1) {
-            return has_uv0 ? 4 : 3;
-        }
-        return 5;
-    }
-
-    if (has_color && has_uv0 && !has_uv1 && !has_uv2) {
-        GLint color_ordinal = mglProgramVertexInputOrdinal(pptr, "Color");
-        GLint uv0_ordinal = mglProgramVertexInputOrdinal(pptr, "UV0");
-        if (uv0_ordinal >= 0 && color_ordinal >= 0 &&
-            uv0_ordinal < color_ordinal) {
-            if (strcmp(name, "UV0") == 0) {
-                return 1;
+    if (!program || !name) return GL_FALSE;
+    GLuint attached_count = mglProgramAttachedShaderCount(program, _VERTEX_SHADER);
+    for (GLuint attached = 0; attached < attached_count; attached++) {
+        Shader *shader = program->attached_shader_counts[_VERTEX_SHADER] > 0u
+            ? program->attached_shader_slots[_VERTEX_SHADER][attached]
+            : program->shader_slots[_VERTEX_SHADER];
+        const char *source = shader && shader->compiled_glsl_shader
+            ? glslang_shader_get_preprocessed_code(shader->compiled_glsl_shader) : NULL;
+        if (!source) continue;
+        const char *end = source + strlen(source);
+        for (const char *p = source; p < end;) {
+            p = mglSkipGLSLSpaceAndComments(p, end);
+            if (p == end) break;
+            const char *token;
+            size_t token_len;
+            if (!mglReadGLSLIdentifier(&p, end, &token, &token_len)) {
+                p++;
+                continue;
             }
-            if (strcmp(name, "Color") == 0) {
-                return 2;
+            if (token_len != 6 || strncmp(token, "layout", 6) != 0) continue;
+            const char *q = mglSkipGLSLSpaceAndComments(p, end);
+            if (q == end || *q++ != '(') continue;
+            const char *close = q;
+            unsigned depth = 1;
+            for (; close < end && depth; close++) {
+                if (*close == '(') depth++;
+                else if (*close == ')') depth--;
+            }
+            if (depth) continue;
+            const char *qual_end = close - 1;
+            GLboolean has_location = GL_FALSE;
+            for (const char *a = q; a < qual_end;) {
+                const char *word;
+                size_t word_len;
+                if (mglReadGLSLIdentifier(&a, qual_end, &word, &word_len)) {
+                    if (word_len == 8 && strncmp(word, "location", 8) == 0) has_location = GL_TRUE;
+                } else {
+                    a++;
+                }
+            }
+            if (!has_location) continue;
+
+            const char *decl = close;
+            const char *word = NULL;
+            size_t word_len = 0;
+            GLboolean input = GL_FALSE;
+            while (decl < end) {
+                decl = mglSkipGLSLSpaceAndComments(decl, end);
+                if (decl == end || *decl == ';' || *decl == '{') break;
+                if (!mglReadGLSLIdentifier(&decl, end, &word, &word_len)) {
+                    decl++;
+                    continue;
+                }
+                if (word_len == 2 && strncmp(word, "in", 2) == 0) { input = GL_TRUE; break; }
+            }
+            if (!input) continue;
+            /* Skip qualifiers and then the type. Declarator names follow it. */
+            do {
+                if (!mglReadGLSLIdentifier(&decl, end, &word, &word_len)) break;
+            } while (mglGLSLInputQualifier(word, word_len));
+            if (!word || mglGLSLInputQualifier(word, word_len)) continue;
+            while (decl < end) {
+                if (!mglReadGLSLIdentifier(&decl, end, &word, &word_len)) break;
+                if (word_len == strlen(name) && strncmp(word, name, word_len) == 0) return GL_TRUE;
+                /* Skip this declarator's array syntax to the next name. */
+                while (decl < end && *decl != ',' && *decl != ';') decl++;
+                decl = mglSkipGLSLSpaceAndComments(decl, end);
+                if (decl == end || *decl != ',') break;
+                decl++;
             }
         }
     }
-
-    return mglDefaultAttribLocationForName(name);
+    return GL_FALSE;
 }
 
-GLint mglDesiredAttribLocationForName(Program *pptr, const char *name)
+static GLuint mglVertexInputLocationSpan(spvc_compiler compiler,
+                                         const spvc_reflected_resource *resource)
 {
-    if (!pptr || !name) {
-        return -1;
+    spvc_type type = spvc_compiler_get_type_handle(compiler, resource->type_id);
+    if (!type) type = spvc_compiler_get_type_handle(compiler, resource->base_type_id);
+    if (!type) return 0;
+    uint64_t columns = spvc_type_get_columns(type);
+    if (!columns) columns = 1;
+    unsigned vector_size = spvc_type_get_vector_size(type);
+    unsigned bit_width = spvc_type_get_bit_width(type);
+    uint64_t vector_bits = (uint64_t)vector_size * bit_width;
+    uint64_t vector_locations = (vector_bits + 127u) / 128u;
+    if (!vector_locations) vector_locations = 1;
+    uint64_t span = columns * vector_locations;
+    unsigned dimensions = spvc_type_get_num_array_dimensions(type);
+    for (unsigned i = 0; i < dimensions; i++) {
+        if (!spvc_type_array_dimension_is_literal(type, i)) return 0;
+        unsigned dim = spvc_type_get_array_dimension(type, i);
+        if (!dim || span > UINT32_MAX / dim) return 0;
+        span *= dim;
     }
+    return span <= UINT32_MAX ? (GLuint)span : 0;
+}
 
-    for (int i = 0; i < MAX_ATTRIBS; i++) {
-        if (pptr->attrib_location_names[i] &&
-            strcmp(pptr->attrib_location_names[i], name) == 0) {
-            return i;
+static GLboolean mglAllocateVertexInputLocations(Program *program, spvc_compiler compiler)
+{
+    if (!program || !compiler) return GL_FALSE;
+    spvc_resources resources;
+    if (spvc_compiler_create_shader_resources(compiler, &resources) != SPVC_SUCCESS) return GL_FALSE;
+    const spvc_reflected_resource *inputs = NULL;
+    size_t input_count = 0;
+    if (spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_INPUT,
+                                                  &inputs, &input_count) != SPVC_SUCCESS) return GL_FALSE;
+    MGLVertexInputAllocation *allocations = input_count
+        ? calloc(input_count, sizeof(*allocations)) : NULL;
+    if (input_count && !allocations) return GL_FALSE;
+    GLboolean occupied[MAX_ATTRIBS] = {0};
+    GLboolean ok = GL_TRUE;
+
+    for (size_t i = 0; i < input_count; i++) {
+        MGLVertexInputAllocation *item = &allocations[i];
+        item->resource = inputs[i];
+        if (spvc_compiler_has_decoration(compiler, inputs[i].id, SpvDecorationBuiltIn)) continue;
+        item->managed = GL_TRUE;
+        item->current_location = spvc_compiler_get_decoration(compiler, inputs[i].id, SpvDecorationLocation);
+        item->desired_location = item->current_location;
+        item->location_span = mglVertexInputLocationSpan(compiler, &inputs[i]);
+        item->explicit_location = mglSourceHasExplicitVertexLocation(program, inputs[i].name);
+        GLint api_location = -1;
+        for (GLuint loc = 0; loc < MAX_ATTRIBS; loc++) {
+            if (program->attrib_location_names[loc] && inputs[i].name &&
+                strcmp(program->attrib_location_names[loc], inputs[i].name) == 0) {
+                api_location = (GLint)loc;
+                break;
+            }
+        }
+        item->pinned = item->explicit_location || api_location >= 0;
+        if (!item->explicit_location && api_location >= 0) item->desired_location = (GLuint)api_location;
+        if (!item->location_span || item->location_span > MAX_ATTRIBS ||
+            (item->pinned && (item->desired_location >= MAX_ATTRIBS ||
+             item->location_span > MAX_ATTRIBS - item->desired_location))) {
+            ok = GL_FALSE;
+            break;
+        }
+        if (item->pinned) {
+            for (GLuint slot = item->desired_location; slot < item->desired_location + item->location_span; slot++) {
+                if (occupied[slot]) { ok = GL_FALSE; break; }
+                occupied[slot] = GL_TRUE;
+            }
+            if (!ok) break;
         }
     }
 
-    return mglContextualDefaultAttribLocationForName(pptr, name);
-}
-
-void applyVertexInputLocations(Program *pptr)
-{
-    if (!pptr || !pptr->spirv[_VERTEX_SHADER].msl_str) {
-        return;
-    }
-
-    SpirvResourceList *vertex_inputs =
-        &pptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
-    if (!vertex_inputs->list) {
-        return;
-    }
-
-    for (GLuint i = 0; i < vertex_inputs->count; i++) {
-        SpirvResource *vs_in = &vertex_inputs->list[i];
-        GLint desiredLocation = mglDesiredAttribLocationForName(pptr, vs_in->name);
-        if (desiredLocation < 0 || desiredLocation >= MAX_ATTRIBS ||
-            vs_in->location == (GLuint)desiredLocation) {
+    /* Preserve linker locations where possible, moving unpinned inputs only
+     * when a pinned explicit/API assignment occupies their span. */
+    for (size_t i = 0; ok && i < input_count; i++) {
+        MGLVertexInputAllocation *item = &allocations[i];
+        if (!item->managed || item->pinned) continue;
+        GLuint candidate = item->desired_location;
+        GLboolean fits = candidate < MAX_ATTRIBS && item->location_span <= MAX_ATTRIBS - candidate;
+        for (GLuint slot = 0; fits && slot < item->location_span; slot++) {
+            if (occupied[candidate + slot]) fits = GL_FALSE;
+        }
+        if (!fits) {
+            item->relocate = GL_TRUE;
             continue;
         }
+        for (GLuint slot = item->desired_location; slot < item->desired_location + item->location_span; slot++)
+            occupied[slot] = GL_TRUE;
+    }
 
-        char from[256];
-        char to[256];
-        snprintf(from, sizeof(from), "%s [[attribute(%u)]]",
-                 vs_in->name, (unsigned)vs_in->location);
-        snprintf(to, sizeof(to), "%s [[attribute(%u)]]",
-                 vs_in->name, (unsigned)desiredLocation);
+    for (size_t i = 0; ok && i < input_count; i++) {
+        MGLVertexInputAllocation *item = &allocations[i];
+        if (!item->managed || !item->relocate) continue;
+        GLboolean fits = GL_FALSE;
+        GLuint candidate = 0;
+        for (; candidate + item->location_span <= MAX_ATTRIBS; candidate++) {
+            fits = GL_TRUE;
+            for (GLuint slot = 0; slot < item->location_span; slot++) {
+                if (occupied[candidate + slot]) fits = GL_FALSE;
+            }
+            if (fits) break;
+        }
+        if (!fits) { ok = GL_FALSE; break; }
+        item->desired_location = candidate;
+        for (GLuint slot = candidate; slot < candidate + item->location_span; slot++)
+            occupied[slot] = GL_TRUE;
+    }
 
-        if (strstr(pptr->spirv[_VERTEX_SHADER].msl_str, from)) {
-            mglTraceLogExternal(
-                    "MGL ATTRIB FIX: program=%u vertex input %s loc %u -> %d\n",
-                    pptr->name,
-                    vs_in->name,
-                    (unsigned)vs_in->location,
-                    desiredLocation);
-            replace_all_substr(&pptr->spirv[_VERTEX_SHADER].msl_str, from, to);
-            vs_in->location = (GLuint)desiredLocation;
-        } else {
-            mglTraceLogExternal(
-                    "MGL ATTRIB WARNING: program=%u wanted %s loc %u -> %d but MSL pattern was not found\n",
-                    pptr->name,
-                    vs_in->name,
-                    (unsigned)vs_in->location,
-                    desiredLocation);
+    if (ok) {
+        for (size_t i = 0; i < input_count; i++) {
+            if (!allocations[i].managed) continue;
+            if (allocations[i].desired_location != allocations[i].current_location ||
+                !spvc_compiler_has_decoration(compiler, allocations[i].resource.id, SpvDecorationLocation)) {
+                spvc_compiler_set_decoration(compiler, allocations[i].resource.id,
+                                             SpvDecorationLocation, allocations[i].desired_location);
+            }
         }
     }
+    free(allocations);
+    return ok;
+}
+
+static GLboolean mglApplyLinkedVertexInputLocations(Program *program, spvc_compiler compiler)
+{
+    spvc_resources resources;
+    if (!program || !compiler ||
+        spvc_compiler_create_shader_resources(compiler, &resources) != SPVC_SUCCESS) return GL_FALSE;
+    const spvc_reflected_resource *inputs = NULL;
+    size_t input_count = 0;
+    if (spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_INPUT,
+                                                  &inputs, &input_count) != SPVC_SUCCESS) return GL_FALSE;
+    SpirvResourceList *linked_inputs =
+        &program->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
+    for (size_t i = 0; i < input_count; i++) {
+        if (spvc_compiler_has_decoration(compiler, inputs[i].id, SpvDecorationBuiltIn)) continue;
+        GLboolean matched = GL_FALSE;
+        for (GLuint j = 0; linked_inputs->list && j < linked_inputs->count; j++) {
+            SpirvResource *linked = &linked_inputs->list[j];
+            if (linked->name && strcmp(linked->name, inputs[i].name) == 0) {
+                spvc_compiler_set_decoration(compiler, inputs[i].id,
+                                             SpvDecorationLocation, linked->location);
+                matched = GL_TRUE;
+                break;
+            }
+        }
+        if (!matched) return GL_FALSE;
+    }
+    return GL_TRUE;
 }
 
 /* Post-process uniform names for multi-dimensional arrays.
