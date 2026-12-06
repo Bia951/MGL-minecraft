@@ -3530,10 +3530,6 @@ create_new_command_buffer:
     if (limit > 64u) limit = 64u;
     for (uint32_t flipIndex = 0; flipIndex < limit; flipIndex++) {
         MGLSpirvSampleFlipResource *flipResource = &spirv->sample_flip_resources[flipIndex];
-        /* 1-v does not preserve NEAREST's texel choice at exact boundaries
-         * (notably with REPEAT). Mixed sample/fetch users share a binding,
-         * so keep the mirror unless every access is an integer fetch. */
-        if (flipResource->sample_ops != 0u) continue;
         SpirvResource *resource = NULL;
         GLuint resourceIndex = 0u;
         for (GLuint i = 0; i < resources->count; i++) {
@@ -3563,6 +3559,24 @@ create_new_command_buffer:
          * swizzled textures on the existing copy path until that ABI is covered. */
         if (!object || object->target != GL_TEXTURE_2D || !object->mtl_data ||
             object->params.swizzled) continue;
+        /* Linear filtering with clamp-to-edge is symmetric under 1-v.
+         * Nearest filtering can select the opposite texel at a boundary. */
+        if (flipResource->sample_ops != 0u) {
+            if (kind != MGLTextureDataKindFloat ||
+                !mglEnvFlagEnabled("MGL_RT_SAMPLE_LINEAR_FLIP")) continue;
+            GLuint unit = [self textureUnitForSampledResource:resource metalBinding:binding
+                stage:_FRAGMENT_SHADER];
+            if (unit >= TEXTURE_UNITS) continue;
+            Sampler *sampler = ctx->state.texture_samplers[unit];
+            const TextureParameter *parameters = sampler ? &sampler->params : &object->params;
+            GLenum minFilter = parameters->min_filter;
+            if (parameters->mag_filter != GL_LINEAR ||
+                (minFilter != GL_LINEAR && minFilter != GL_LINEAR_MIPMAP_NEAREST &&
+                 minFilter != GL_LINEAR_MIPMAP_LINEAR) ||
+                parameters->compare_mode != GL_NONE ||
+                parameters->max_anisotropy > 1.0f ||
+                parameters->wrap_t != GL_CLAMP_TO_EDGE) continue;
+        }
         id<MTLTexture> source = (__bridge id<MTLTexture>)object->mtl_data;
         BOOL supportedFormat = kind == MGLTextureDataKindFloat
             ? [self textureCanUseGLSampledRenderTargetCopy:object source:source]

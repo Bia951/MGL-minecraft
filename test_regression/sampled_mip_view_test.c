@@ -38,6 +38,71 @@ static int check(GLint base, GLint max, GLubyte expected)
     return error != GL_NO_ERROR || pixel[0] != expected;
 }
 
+static int check_render_target_sampling(GLuint destinationFramebuffer, GLuint vertexShader)
+{
+    GLuint texture, framebuffer, sampler, program;
+    glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+    glTextureStorage2D(texture, 1, GL_RGBA8, 4, 4);
+    glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(texture, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glCreateFramebuffers(1, &framebuffer);
+    glNamedFramebufferTexture(framebuffer, GL_COLOR_ATTACHMENT0, texture, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glViewport(0, 0, 4, 4);
+    glEnable(GL_SCISSOR_TEST);
+    const GLfloat rows[] = {20.0f, 100.0f, 180.0f, 220.0f};
+    for (GLint row = 0; row < 4; ++row) {
+        glScissor(0, row, 4, 1);
+        glClearColor(rows[row] / 255.0f, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, destinationFramebuffer);
+    glViewport(0, 0, 1, 1);
+    glBindTextureUnit(0, texture);
+
+    const GLuint fragmentShader = compile(GL_FRAGMENT_SHADER,
+        "#version 450 core\nlayout(binding=0) uniform sampler2D t;"
+        "layout(location=0) out vec4 colour;"
+        "void main(){colour=textureLod(t,vec2(0.5,0.3125),0);}");
+    program = glCreateProgram();
+    glAttachShader(program, vertexShader);
+    glAttachShader(program, fragmentShader);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) return 1;
+    glUseProgram(program);
+    glGenSamplers(1, &sampler);
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindSampler(0, sampler);
+
+    GLubyte pixel[4] = {0};
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    int failed = glGetError() != GL_NO_ERROR || pixel[0] != 80u;
+    fprintf(stderr, "linear render-target sample actual=%u expected=80\n", pixel[0]);
+
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    failed |= glGetError() != GL_NO_ERROR || pixel[0] != 100u;
+    fprintf(stderr, "nearest sampler override actual=%u expected=100\n", pixel[0]);
+
+    glBindSampler(0, 0);
+    glDeleteSamplers(1, &sampler);
+    glUseProgram(0);
+    glDeleteProgram(program);
+    glDeleteShader(fragmentShader);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteTextures(1, &texture);
+    return failed;
+}
+
 int main(void)
 {
     GLMContext ctx = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
@@ -69,7 +134,6 @@ int main(void)
     glAttachShader(program, vs);
     glAttachShader(program, fs);
     glLinkProgram(program);
-    glDeleteShader(vs);
     glDeleteShader(fs);
     GLint linked;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
@@ -87,6 +151,8 @@ int main(void)
     failed |= check(1, 1, 213);
     failed |= check(1, 1, 213);
     failed |= check(0, 0, 79);
+    failed |= check_render_target_sampling(fbo, vs);
+    glDeleteShader(vs);
     glUseProgram(0);
     glDeleteProgram(program);
     glDeleteVertexArrays(1, &vao);
