@@ -44,9 +44,28 @@
     id<MTLFunction> function = nil;
     if (source) {
         library = [self compileShader:source];
-        if (library) function = [self newFunctionFromLibrary:library
-                  entryName:[NSString stringWithUTF8String:stage->entry_point]
-                     source:source label:@"MGL native depth fragment"];
+        if (library) {
+            NSString *entryName = [NSString stringWithUTF8String:stage->entry_point];
+            function = [self newFunctionFromLibrary:library entryName:entryName
+                                             source:source label:@"MGL native depth fragment"];
+            NSDictionary<NSString *, MTLFunctionConstant *> *constants = function.functionConstantsDictionary;
+            if (stage->sample_flip_resource_count && constants.count) {
+                // The private IR already applies the requested flips. Disable
+                // the original optional flips to avoid applying them twice.
+                MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+                for (MTLFunctionConstant *constant in constants.objectEnumerator) {
+                    for (GLuint i = 0; i < stage->sample_flip_resource_count; i++) {
+                        if (constant.index == stage->sample_flip_resources[i].spec_id &&
+                            constant.type == MTLDataTypeBool) {
+                            const bool enabled = false;
+                            [values setConstantValue:&enabled type:constant.type atIndex:constant.index];
+                            break;
+                        }
+                    }
+                }
+                function = [library newFunctionWithName:entryName constantValues:values error:NULL];
+            }
+        }
         free(source);
     }
     cache[key] = function ? @[library, function] : (id)[NSNull null];
