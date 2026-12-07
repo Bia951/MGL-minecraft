@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "mgl_metalfx",
+  "version": "${modVersion}",
+  "name": "MGL MetalFX",
+  "description": "Opt-in MetalFX spatial upscaling through MGL.",
+  "environment": "client",
+  "license": "Apache-2.0",
+  "mixins": ["mgl-metalfx.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "26.1.2",
+    "java": ">=25"
+  }
+}
