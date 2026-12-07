@@ -40,6 +40,9 @@ LIBS += -arch $(shell uname -m)
 
 LIBS += -F$(SDK_ROOT)/System/Library/Frameworks
 LIBS += -framework Metal -framework OpenGL -framework Foundation
+ifneq ($(wildcard $(SDK_ROOT)/System/Library/Frameworks/MetalFX.framework),)
+LIBS += -weak_framework MetalFX
+endif
 
 CFLAGS += -I$(spirv_cross_include_path)
 CFLAGS += -I$(spirv_cross_config_include_path)
@@ -485,3 +488,14 @@ $(upstream_api_exes): $(build_dir)/%: test_regression/%.c $(mgl_lib)
 		$< -L$(build_dir) -lmgl -framework Foundation -framework Metal -framework Cocoa -o $@
 
 .PHONY: test-upstream-api
+
+# Headless pixel and ordering checks for the optional MetalFX bridge.
+$(build_dir)/metalfx_spatial_test: test_regression/metalfx_spatial_test.c MGL/include/mgl_fx.h $(mgl_lib)
+	$(APPLE_CLANG) -Wall -O2 -arch $(shell uname -m) -DMGL_GL_CORE \
+		-isysroot $(SDK_ROOT) -IMGL/include -IMGL/include/GL \
+		$< -L$(build_dir) -lmgl -Wl,-rpath,$(abspath $(build_dir)) -o $@
+
+test-metalfx: $(build_dir)/metalfx_spatial_test
+	@$< || test $$? -eq 77
+
+.PHONY: test-metalfx

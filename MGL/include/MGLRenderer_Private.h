@@ -172,6 +172,7 @@ static inline void mglMetalUnlock(os_unfair_lock *lock) {
 #define MGL_STATE(context)  (_activeState ? _activeState : &(context)->state)
 
 @class MGLResolvedTextureBindings;
+@protocol MTLFXSpatialScaler;
 @interface MGLPackedUniformArenaLease : NSObject {
 @public
     atomic_bool available;
@@ -359,6 +360,9 @@ typedef struct MGLPlainUniformArenaCacheEntry_t {
     id<MTLComputePipelineState> _sampledCopyComputePipeline;
     BOOL _sampledCopyComputePipelineFailed;
     id<MTLTexture> _computeImageStagingTexture;
+    id<MTLFXSpatialScaler> _fxSpatialScaler;
+    id<MTLTexture> _fxSpatialInput;
+    id<MTLTexture> _fxSpatialOutput;
     id<MTLBuffer> _copyImageRowFlipSourceBuffer;
     id<MTLBuffer> _copyImageRowFlipDestinationBuffer;
     MGLPlainUniformVersion *_replayUniformVersions[_MAX_SHADER_TYPES];
