@@ -510,17 +510,22 @@ GLboolean mglPackedUniformReuseEnabled(void)
 
 void mglBuildResourceBindingPlan(Program *program)
 {
-    if (!program || !mglResourceBindingPlanEnabled()) return;
+    if (!program) return;
+    const bool extendedPlan = mglResourceBindingPlanEnabled();
     for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++) {
         for (int type = 0; type < _MAX_SPIRV_RES; type++) {
             SpirvResourceList *list = &program->spirv_resources_list[stage][type];
             for (GLuint i = 0; list->list && i < list->count; i++) {
                 SpirvResource *res = &list->list[i];
                 res->binding_plan_valid = GL_FALSE;
+                // The buffer check only depends on linked MSL and reflection.
+                // A draw can revisit more resources than the name cache holds.
                 res->binding_plan_skip_buffer = mglShouldSkipStageBufferResource(program, stage, type, res);
-                res->binding_plan_skip_sampler = mglShouldSkipStageSamplerResource(program, stage, type, res);
-                res->binding_plan_texture_type = (GLuint)mglExpectedTextureTypeFromMSL(program->spirv[stage].msl_str, res->binding);
-                res->binding_plan_texture_kind = (GLuint)mglExpectedTextureDataKindFromMSL(program->spirv[stage].msl_str, res->binding);
+                if (extendedPlan) {
+                    res->binding_plan_skip_sampler = mglShouldSkipStageSamplerResource(program, stage, type, res);
+                    res->binding_plan_texture_type = (GLuint)mglExpectedTextureTypeFromMSL(program->spirv[stage].msl_str, res->binding);
+                    res->binding_plan_texture_kind = (GLuint)mglExpectedTextureDataKindFromMSL(program->spirv[stage].msl_str, res->binding);
+                }
                 res->binding_plan_valid = GL_TRUE;
             }
         }
@@ -538,7 +543,7 @@ bool mglShouldSkipStageBufferResource(Program *program,
         return false;
     }
 
-    if (mglResourceBindingPlanEnabled() && resource->binding_plan_valid) {
+    if (resource->binding_plan_valid) {
         return resource->binding_plan_skip_buffer;
     }
 
