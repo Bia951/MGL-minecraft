@@ -49,6 +49,62 @@ static int check_rows(GLuint source, GLuint destination)
            top[0] > 15 || top[1] < 240 || bottom[3] < 240 || top[3] < 240;
 }
 
+static GLuint create_input(GLenum format, GLenum channels, const float *data)
+{
+    GLuint texture;
+    glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+    glTextureStorage2D(texture, 1, format, 32, 32);
+    glTextureSubImage2D(texture, 0, 0, 0, 32, 32, channels, GL_FLOAT, data);
+    return texture;
+}
+
+static int check_temporal(GLuint source, GLuint upscaled, uint32_t capabilities)
+{
+    if (!(capabilities & MGL_FX_CAP_TEMPORAL)) return 0;
+    uint32_t stream = mglFXCreateTemporal(MGL_FX_ABI_VERSION_1);
+    if (!stream) return 1;
+
+    float vectors[32 * 32 * 2] = {0};
+    float depth[32 * 32];
+    for (size_t i = 0; i < 32u * 32u; ++i) depth[i] = 0.5f;
+    GLuint native = create_texture(32, 32, 1);
+    GLuint inputs[] = {create_input(GL_R32F, GL_RED, depth),
+                       create_input(GL_RG16F, GL_RG, vectors),
+                       (capabilities & MGL_FX_CAP_REACTIVE_MASK) ? create_input(GL_R8, GL_RED, vectors) : 0};
+    MGLFXTemporalFrame frame = {
+        .structSize = sizeof(frame),
+        .colorTexture = source,
+        .depthTexture = inputs[0],
+        .motionTexture = inputs[1],
+        .reactiveMaskTexture = inputs[2],
+        .motionScaleX = 1, .motionScaleY = 1
+    };
+    int failed = 0;
+    GLuint outputs[] = {native, upscaled};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        frame.outputTexture = outputs[pass];
+        frame.flags = MGL_FX_TEMPORAL_RESET;
+        int status = mglFXUpscaleTemporal(stream, &frame);
+        frame.flags = 0;
+        if (status == MGL_FX_OK) status = mglFXUpscaleTemporal(stream, &frame);
+        unsigned char pixels[64 * 64 * 4] = {0};
+        unsigned width = pass ? 64 : 32;
+        glGetTextureImage(outputs[pass], 0, GL_RGBA, GL_UNSIGNED_BYTE, width * width * 4, pixels);
+        unsigned char *bottom = pixels + ((width / 8) * width + width / 2) * 4;
+        unsigned char *top = pixels + ((width * 7 / 8) * width + width / 2) * 4;
+        GLenum error = glGetError();
+        fprintf(stderr, "temporal %u status=%d bottom=(%u,%u) top=(%u,%u) error=%x\n",
+                width, status, bottom[0], bottom[1], top[0], top[1], error);
+        failed |= status != MGL_FX_OK || bottom[0] < 220 || bottom[1] > 35 ||
+                  top[0] > 35 || top[1] < 220 || error != GL_NO_ERROR;
+    }
+    failed |= mglFXDestroyTemporal(stream) != MGL_FX_OK;
+    failed |= mglFXUpscaleTemporal(stream, &frame) != MGL_FX_INVALID_CONFIGURATION;
+    glDeleteTextures(3, inputs);
+    glDeleteTextures(1, &native);
+    return failed;
+}
+
 int main(void)
 {
     if (mglFXGetCapabilities(MGL_FX_ABI_VERSION_1)) return 1;
@@ -57,7 +113,8 @@ int main(void)
     if (!context || !CppCreateMGLRendererHeadless(context)) return 1;
     MGLsetCurrentContext(context);
     if (mglFXGetCapabilities(0)) return 1;
-    if (!(mglFXGetCapabilities(MGL_FX_ABI_VERSION_1) & MGL_FX_CAP_SPATIAL)) {
+    uint32_t capabilities = mglFXGetCapabilities(MGL_FX_ABI_VERSION_1);
+    if (!(capabilities & MGL_FX_CAP_SPATIAL)) {
         fprintf(stderr, "SKIP: MetalFX spatial is unavailable\n");
         return 77;
     }
@@ -83,6 +140,7 @@ int main(void)
     // Exercise both a top-origin FBO output and a bottom-origin plain texture.
     failed |= check_rows(source, render_output);
     failed |= check_rows(source, output);
+    failed |= check_temporal(source, output, capabilities);
 
     GLint framebuffer;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
