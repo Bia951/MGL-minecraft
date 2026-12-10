@@ -903,6 +903,7 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
             SpirvResourceList *resources = &pptr->spirv_resources_list[stage][type];
             for (GLuint i = 0; i < resources->count; i++) {
                 resources->list[i].msl_texture_argument_state = 0u;
+                resources->list[i].binding_plan_valid = GL_FALSE;
             }
         }
     }
