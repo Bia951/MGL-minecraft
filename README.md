@@ -76,6 +76,10 @@ make
 ```
 指向MGL-minecraft的产物，让它们接管渲染
 
+### MetalFX 空间超分
+
+MGL 提供可选的实验性 C 接口。应用可在当前上下文中查询 ABI 版本和设备能力，再用两个已分配的 `GL_RGBA8` 二维纹理执行空间超分。接口约束见 [mgl_fx.h](MGL/include/mgl_fx.h)。运行 `make test-metalfx` 验证原生接口。
+
 ## 现状
 
 - 当前优先目标是 GL46CTS 规范兼容性；Minecraft/Mod 运行仍可能随 CTS 修复出现回归。

@@ -94,6 +94,10 @@ After building, add the following JVM arguments in your launcher:
 ```
 Point them to the built libraries so they can take over rendering.
 
+### MetalFX spatial upscaling
+
+MGL exposes an optional experimental C API. Applications query the ABI and device capabilities on the current context and pass two allocated `GL_RGBA8` 2D textures to the upscaler. See the interface contract in [mgl_fx.h](MGL/include/mgl_fx.h). Run `make test-metalfx` to check the native interface.
+
 ## Current Status
 
 - The current priority is GL46CTS conformance. Minecraft/mod runtime behavior may still regress while CTS fixes are landing.
