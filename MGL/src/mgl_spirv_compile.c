@@ -51,6 +51,7 @@
 #include "mgl_uniform_reflection.h"
 #include "mgl_spirv_compile.h"
 #include "mgl_spirv_generate.h"
+#include "mgl_spirv_pack_uniforms.h"
 #include "mgl_texel_buffer.h"
 
 int mglNativeTexelBufferEnabled(void)
@@ -3694,17 +3695,8 @@ void mglApplyPlainUniformInitializers(GLMContext ctx, Program *program, int stag
         &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
     for (GLuint i = 0; resources->list && i < resources->count; i++) {
         SpirvResource *res = &resources->list[i];
-        if (!res->name || res->name[0] == '\0') {
+        if (res->is_packed_uniform || !res->name || res->name[0] == '\0') {
             continue;
-        }
-
-        spvc_type reflected_type = NULL;
-        spvc_basetype basetype = SPVC_BASETYPE_UNKNOWN;
-        if (res->type_id) {
-            /* Type handles are only valid during SPIRV-Cross compilation, so
-             * infer scalar initializer compatibility from generated MSL names
-             * and resource type metadata here.
-             */
         }
 
         const char *src = program->shader_slots[stage]->src;
@@ -3714,8 +3706,6 @@ void mglApplyPlainUniformInitializers(GLMContext ctx, Program *program, int stag
         if (!mglParseScalarUniformInitializer(src, res->name, SPVC_BASETYPE_INT32, value, &size) &&
             !mglParseScalarUniformInitializer(src, res->name, SPVC_BASETYPE_UINT32, value, &size) &&
             !mglParseScalarUniformInitializer(src, res->name, SPVC_BASETYPE_FP32, value, &size)) {
-            (void)reflected_type;
-            (void)basetype;
             continue;
         }
 
@@ -4685,6 +4675,8 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
                 mglUniformConstantBaseTypeIsSamplerLike(reflected_basetype);
 
             ptr->spirv_resources_list[stage][res_type].list[i]._id = list[i].id;
+            ptr->spirv_resources_list[stage][res_type].list[i].is_packed_uniform =
+                list[i].id == ptr->spirv[stage].packed_uniform_variable_id;
             ptr->spirv_resources_list[stage][res_type].list[i].base_type_id = list[i].base_type_id;
             ptr->spirv_resources_list[stage][res_type].list[i].type_id = list[i].type_id;
             if (res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER) {
@@ -5239,7 +5231,7 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             active_path_set.count = 0;
             const unsigned int *spirv_ir = ptr->spirv[stage].ir;
             size_t spirv_wc = ptr->spirv[stage].size;
-            if (spirv_ir && spirv_wc >= 5 && res->_id) {
+            if (!res->is_packed_uniform && spirv_ir && spirv_wc >= 5 && res->_id) {
                 mglCollectActivePaths(spirv_ir, spirv_wc,
                                       (GLuint)res->_id,
                                       &active_path_set);
@@ -5264,7 +5256,8 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             GLuint current_path[MGL_ACTIVE_MAX_DEPTH];
 
             for (GLint elem = 0; elem < array_size && reflect_ok; elem++) {
-                size_t name_len = strlen(res->name);
+                const char *uniform_prefix = res->is_packed_uniform ? "" : res->name;
+                size_t name_len = strlen(uniform_prefix);
                 size_t prefix_len = name_len;
                 char *prefix = NULL;
                 if (array_size > 1) {
@@ -5278,7 +5271,7 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
                 if (array_size > 1) {
                     snprintf(prefix, prefix_len + 1u, "%s[%d]", res->name, elem);
                 } else {
-                    memcpy(prefix, res->name, name_len);
+                    memcpy(prefix, uniform_prefix, name_len);
                     prefix[name_len] = '\0';
                 }
 
@@ -5786,6 +5779,7 @@ char *mglCompileMSLCaptureVariant(GLMContext ctx, Program *ptr, int stage)
 }
 void clearStageCompileState(Program *pptr, int stage)
 {
+    pptr->spirv[stage].packed_uniform_variable_id = 0;
     pptr->spirv[stage].sample_flip_attempted = GL_FALSE;
     pptr->spirv[stage].sample_flip_resource_count = 0u;
     memset(pptr->spirv[stage].sample_flip_resources, 0,
@@ -6448,6 +6442,25 @@ void alignFragmentInputLocationsToVertexOutputs(Program *pptr)
         }
     }
 }
+static bool mglKeepDefaultUniformSeparate(const char *name, void *userdata)
+{
+    Program *program = userdata;
+    /* The draw path supplies this lowered GL built-in separately. */
+    if (strcmp(name, "mgl_DepthRange") == 0) return true;
+
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; ++stage) {
+        GLuint count = mglProgramAttachedShaderCount(program, (GLuint)stage);
+        for (GLuint index = 0; index < count; ++index) {
+            const Shader *shader = program->attached_shader_counts[stage]
+                ? program->attached_shader_slots[stage][index] : program->shader_slots[stage];
+            const char *source = shader && shader->compiled_glsl_shader
+                ? glslang_shader_get_preprocessed_code(shader->compiled_glsl_shader) : NULL;
+            if (mglFindExplicitUniformLocation(source, name) >= 0) return true;
+        }
+    }
+    return false;
+}
+
 bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_program, int stage)
 {
     const char *spirv_messages;
@@ -6508,6 +6521,8 @@ bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_progra
         ERROR_RETURN(GL_INVALID_OPERATION);
         return false;
     }
+    pptr->spirv[stage].packed_uniform_variable_id = mglPackDefaultUniformsSPIRV(
+        &pptr->spirv[stage].ir, &pptr->spirv[stage].size, mglKeepDefaultUniformSeparate, pptr);
     if (MGL_VERBOSE_PROGRAM_LOGS) {
         fprintf(stderr, "MGL DEBUG: SPIRV IR obtained\n");
     }
@@ -6556,8 +6571,6 @@ bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_progra
         /* Failure is non-fatal: link still succeeds; the CPU passthrough
          * path and the existing TES path remain available. */
     }
-
-    mglApplyPlainUniformInitializers(ctx, pptr, stage);
 
     return true;
 }
