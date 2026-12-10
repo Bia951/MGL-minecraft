@@ -3855,14 +3855,6 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                 mglDumpNativeBacktraceToStderr("texSubImage.zeroCPU", 32u);
             }
 
-            mglRequestJavaThreadDumpForZeroCpuUpload(tex,
-                                                     face,
-                                                     level,
-                                                     width,
-                                                     height,
-                                                     depth,
-                                                     zero_warning_id);
-
             /*
              * At this point unpackTexture has already consumed the CPU pointer
              * row-by-row without faulting.  Dump only three small windows from

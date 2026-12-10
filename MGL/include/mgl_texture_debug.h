@@ -88,14 +88,6 @@ const char *mglBufferInitSourceName(MGLBufferInitSource source);
 
 void mglDumpNativeBacktraceToStderr(const char *tag, size_t max_frames);
 
-void mglRequestJavaThreadDumpForZeroCpuUpload(Texture *tex,
-                                              GLuint face,
-                                              GLint level,
-                                              GLsizei width,
-                                              GLsizei height,
-                                              GLsizei depth,
-                                              uint64_t warning_id);
-
 void mglDumpTexSubImageZeroCpuResourceTag(GLMContext ctx,
                                           Texture *tex,
                                           TextureLevel *lvl,
