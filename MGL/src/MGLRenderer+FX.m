@@ -6,6 +6,12 @@
 #import <MetalFX/MTLFXSpatialScaler.h>
 #import <MetalFX/MTLFXTemporalScaler.h>
 
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140400
+#define MGL_FX_HAS_REACTIVE_MASK 1
+#else
+#define MGL_FX_HAS_REACTIVE_MASK 0
+#endif
+
 static BOOL mglFXValidLevelZero(Texture *texture)
 {
     return texture && texture->target == GL_TEXTURE_2D &&
@@ -106,7 +112,9 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     if (@available(macOS 13.0, *)) {
         if (_device && [MTLFXTemporalScalerDescriptor supportsDevice:_device]) {
             capabilities |= MGL_FX_CAP_TEMPORAL;
+#if MGL_FX_HAS_REACTIVE_MASK
             if (@available(macOS 14.4, *)) capabilities |= MGL_FX_CAP_REACTIVE_MASK;
+#endif
         }
     }
     return capabilities;
@@ -279,12 +287,14 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     descriptor.depthTextureFormat = textures[MGLFXDepth].pixelFormat;
     descriptor.motionTextureFormat = textures[MGLFXMotion].pixelFormat;
     if (mask) {
+#if MGL_FX_HAS_REACTIVE_MASK
         if (@available(macOS 14.4, *)) {
             descriptor.reactiveMaskTextureEnabled = YES;
             descriptor.reactiveMaskTextureFormat = mask.pixelFormat;
-        } else {
-            return NO;
-        }
+        } else return NO;
+#else
+        return NO;
+#endif
     }
     stream->scaler = [descriptor newTemporalScalerWithDevice:_device];
     for (NSUInteger role = 0; role < MGLFXTextureCount; ++role) stream->scratch[role] = nil;
@@ -318,8 +328,12 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
 
     // Normalize row order so jitter and vector signs always follow the public ABI.
     id<MTLFXTemporalScaler> scaler = stream->scaler;
+    MTLTextureUsage maskUsage = 0;
+#if MGL_FX_HAS_REACTIVE_MASK
+    if (objects[MGLFXMask]) maskUsage = scaler.reactiveTextureUsage;
+#endif
     MTLTextureUsage usages[] = {scaler.colorTextureUsage, scaler.depthTextureUsage, scaler.motionTextureUsage,
-        objects[MGLFXMask] ? scaler.reactiveTextureUsage : 0, scaler.outputTextureUsage};
+        maskUsage, scaler.outputTextureUsage};
     id<MTLTexture> inputs[MGLFXTextureCount] = {nil};
     for (NSUInteger role = 0; role < MGLFXTextureCount; ++role) {
         id<MTLTexture> texture = textures[role];
@@ -359,14 +373,18 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
         scaler.depthTexture = inputs[MGLFXDepth];
         scaler.motionTexture = inputs[MGLFXMotion];
         scaler.outputTexture = inputs[MGLFXOutput];
+#if MGL_FX_HAS_REACTIVE_MASK
         if (objects[MGLFXMask]) scaler.reactiveMaskTexture = inputs[MGLFXMask];
+#endif
         [scaler encodeToCommandBuffer:_currentCommandBuffer];
     } @finally {
         scaler.colorTexture = nil;
         scaler.depthTexture = nil;
         scaler.motionTexture = nil;
         scaler.outputTexture = nil;
+#if MGL_FX_HAS_REACTIVE_MASK
         if (objects[MGLFXMask]) scaler.reactiveMaskTexture = nil;
+#endif
     }
 
     id<MTLTexture> destination = textures[MGLFXOutput];
