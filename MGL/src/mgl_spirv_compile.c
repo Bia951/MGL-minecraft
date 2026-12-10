@@ -1054,10 +1054,8 @@ GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot)
     }
 
     /* Scan the entry-function parameter list for already-used [[buffer(N)]]
-     * slots.  Metal aborts (SIGABRT, no NSError) when two parameters share
-     * the same [[buffer(N)]] — which happened when an Iris shader bound a
-     * UBO to slot 15 (kMGLPointSizeBufferIndex) and the IR remap could not
-     * find a free slot in [0,15] because 0..14 were all occupied.
+     * slots. Metal requires distinct indices for the entry-point buffer
+     * parameters.
      *
      * Pick the point-size param slot dynamically: prefer 15, but if 15 is
      * already taken, search [0, 30] for the first slot not used in the
@@ -1084,6 +1082,10 @@ GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot)
         used_slots[24] = GL_TRUE;
         used_slots[25] = GL_TRUE;
         for (GLuint s = 26; s <= 30; s++) used_slots[s] = GL_TRUE;
+        /* The VAO can supply a distinct buffer for each vertex attribute. */
+        if (strstr(*msl_ptr, "[[attribute(")) {
+            for (GLuint s = kMGLVertexAttribBufferBase; s < 31; s++) used_slots[s] = GL_TRUE;
+        }
 
         if (used_slots[point_size_slot]) {
             for (GLuint s = 0; s < 31; s++) {
@@ -1093,17 +1095,9 @@ GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot)
                 }
             }
             if (used_slots[point_size_slot]) {
-                /* All 31 slots occupied.  This happens with heavy Iris
-                 * shaderpacks that bind 24+ UBOs (slots 0-23) plus MGL's
-                 * reserved 24-30.  Injecting _mgl_point_size_params would
-                 * duplicate a [[buffer(N)]] and SIGABRT the Metal compiler.
-                 *
-                 * Fixed-function point size only matters for GL_POINTS
-                 * draws without GL_PROGRAM_POINT_SIZE.  Iris shaders don't
-                 * rely on it, so skip injection entirely and signal the
-                 * draw path not to bind the param buffer.  The shader's
-                 * own [[point_size]] output (if any) still rasterizes. */
-                if (out_slot) *out_slot = 0xFFFFFFFFu; /* sentinel: no slot */
+                /* Every eligible slot is occupied. The caller specializes
+                 * the point size through a Metal function constant. */
+                if (out_slot) *out_slot = UINT32_MAX;
                 return GL_TRUE;
             }
         }
@@ -1119,6 +1113,24 @@ GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot)
     return ok;
 }
 
+static GLboolean mglInjectMSLPointSizeConstant(char **msl_ptr)
+{
+    /* Avoid colliding with any function constant already in the shader. */
+    unsigned index = UINT16_MAX;
+    char declaration[128];
+    while (true) {
+        char attribute[48];
+        snprintf(attribute, sizeof(attribute), "function_constant(%u)", index);
+        if (!strstr(*msl_ptr, attribute)) break;
+        if (index == 0) return GL_FALSE;
+        --index;
+    }
+    snprintf(declaration, sizeof(declaration),
+             "constant float " MGL_POINT_SIZE_CONSTANT_NAME " [[function_constant(%u)]];\n",
+             index);
+    return mglInsertStringAt(msl_ptr, *msl_ptr, declaration) ? GL_TRUE : GL_FALSE;
+}
+
 /* Inject or override [[point_size]] output for vertex-producing shaders.
  *
  * Metal requires a [[point_size]] output for point primitives
@@ -1130,9 +1142,8 @@ GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot)
  *      vertex output struct (right after the [[position]] field).
  *   2. An assignment before every `return out;` in the entry function.
  *
- * Vertex shaders read the current GL point-size state from a tiny internal
- * buffer.  If the shader already declares gl_PointSize, fixed-function point
- * size still overrides it when GL_PROGRAM_POINT_SIZE is disabled. */
+ * Point-size state uses an internal buffer when a slot is available. A
+ * function constant supplies the fixed-function value for saturated stages. */
 void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
 {
     if (spirv) spirv->point_size_buffer_slot = kMGLPointSizeBufferIndex;
@@ -1148,9 +1159,6 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
     }
 
     GLboolean has_point_size = strstr(*msl_ptr, "[[point_size]]") != NULL;
-    GLboolean dynamic_vertex_point_size = (stage == _VERTEX_SHADER ||
-                                           stage == _TESS_EVALUATION_SHADER ||
-                                           stage == _GEOMETRY_SHADER);
     char point_size_name[128] = "mgl_injected_point_size";
 
     /* Find the [[position]] qualifier in the output struct. */
@@ -1167,9 +1175,6 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
                                         sizeof(point_size_name))) {
             return;
         }
-        if (!dynamic_vertex_point_size) {
-            return;
-        }
     } else {
         /* Find the end of the line containing [[position]] (the terminating ';'). */
         const char *stmt_end = strchr(pos_qualifier, ';');
@@ -1184,44 +1189,41 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
         }
     }
 
-    if (dynamic_vertex_point_size &&
-        !mglInjectMSLPointSizeParams(msl_ptr,
-                                     spirv ? &spirv->point_size_buffer_slot : NULL)) {
+    GLuint slot;
+    if (!mglInjectMSLPointSizeParams(msl_ptr, &slot)) {
         return;
     }
+    bool use_function_constant = slot == UINT32_MAX;
+    if (use_function_constant && !mglInjectMSLPointSizeConstant(msl_ptr)) {
+        return;
+    }
+    if (spirv) spirv->point_size_buffer_slot = slot;
 
-    /* If mglInjectMSLPointSizeParams could not find a free buffer slot
-     * (all 31 occupied by Iris UBOs + MGL reserved), it sets
-     * point_size_buffer_slot to 0xFFFFFFFF and does NOT inject the
-     * _mgl_point_size_params parameter.  Fall back to a constant 1.0
-     * assignment so the [[point_size]] output is still initialized. */
-    GLboolean point_size_no_slot = (spirv &&
-                                     spirv->point_size_buffer_slot == 0xFFFFFFFFu);
-
-    /* SPIRV-Cross consistently names the output variable `out` and uses
-     * `return out;` as the return statement. */
+    /* The entry point returns SPIRV-Cross's output variable `out`. */
     const char return_pattern[] = "return out;";
     size_t return_len = strlen(return_pattern);
     size_t cursor_offset = 0;
-    const char *cursor = *msl_ptr;
+    const char *cursor = mglFindMSLEntryParameterClose(*msl_ptr);
+    if (!cursor) return;
     while ((cursor = strstr(cursor, return_pattern)) != NULL) {
         cursor_offset = (size_t)(cursor - *msl_ptr);
         char point_size_assign[256];
-        if (point_size_no_slot) {
+        if (use_function_constant && has_point_size) {
             snprintf(point_size_assign, sizeof(point_size_assign),
-                     "out.%s = 1.0; ",
+                     "if (" MGL_POINT_SIZE_CONSTANT_NAME " > 0.0) { out.%s = "
+                     MGL_POINT_SIZE_CONSTANT_NAME "; } ",
                      point_size_name);
-        } else if (dynamic_vertex_point_size && has_point_size) {
+        } else if (use_function_constant) {
+            snprintf(point_size_assign, sizeof(point_size_assign),
+                     "out.%s = " MGL_POINT_SIZE_CONSTANT_NAME " > 0.0 ? "
+                     MGL_POINT_SIZE_CONSTANT_NAME " : 1.0; ", point_size_name);
+        } else if (has_point_size) {
             snprintf(point_size_assign, sizeof(point_size_assign),
                      "if (_mgl_point_size_params.y == 0.0) { out.%s = _mgl_point_size_params.x; } ",
                      point_size_name);
-        } else if (dynamic_vertex_point_size) {
-            snprintf(point_size_assign, sizeof(point_size_assign),
-                     "out.%s = _mgl_point_size_params.x; ",
-                     point_size_name);
         } else {
             snprintf(point_size_assign, sizeof(point_size_assign),
-                     "out.%s = 1.0; ",
+                     "out.%s = _mgl_point_size_params.x; ",
                      point_size_name);
         }
         if (!mglInsertStringAt(msl_ptr, cursor, point_size_assign)) {
@@ -5780,6 +5782,7 @@ char *mglCompileMSLCaptureVariant(GLMContext ctx, Program *ptr, int stage)
 void clearStageCompileState(Program *pptr, int stage)
 {
     pptr->spirv[stage].packed_uniform_variable_id = 0;
+    pptr->spirv[stage].point_size_buffer_slot = kMGLPointSizeBufferIndex;
     pptr->spirv[stage].sample_flip_attempted = GL_FALSE;
     pptr->spirv[stage].sample_flip_resource_count = 0u;
     memset(pptr->spirv[stage].sample_flip_resources, 0,

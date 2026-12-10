@@ -132,14 +132,8 @@ typedef struct Spirv_t {
                             * MGL_XFB_GPU_CAPTURE is set and the stage is the
                             * program's feedback stage. The renderer dispatch
                             * that consumes this variant is not yet wired. */
-    GLuint point_size_buffer_slot; /* Metal [[buffer(N)]] slot used by the
-                                    * injected _mgl_point_size_params parameter.
-                                    * Defaults to kMGLPointSizeBufferIndex (15)
-                                    * but may be reassigned by
-                                    * mglInjectMSLPointSizeParams when slot 15
-                                    * is already occupied by a user UBO.  The
-                                    * draw path reads this to bind the point-size
-                                    * constant buffer at the correct slot. */
+    GLuint point_size_buffer_slot; /* Slot of _mgl_point_size_params.
+                                    * UINT32_MAX selects a function constant. */
 } Spirv;
 
 typedef struct SpirvUBOMember_t {

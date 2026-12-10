@@ -57,6 +57,8 @@ typedef struct {
     MTLPixelFormat pipelineDepthFormat;
     MTLPixelFormat pipelineStencilFormat;
     GLuint pipelineProgramName;
+    BOOL pipelineSpecializesPointSize;
+    GLfloat pipelinePointSizeOverride;
 
     NSUInteger mdiArgsScratchOffset;
 
@@ -123,7 +125,6 @@ static const BOOL kMGLEnableSampledTextureFallback = YES;
 static const BOOL kMGLValidateDrawArraysVboRange = YES;
 static const BOOL kMGLValidateDrawElementsVboRange = YES;
 
-#define kMGLPointSizeParamBufferIndex     kMGLPointSizeBufferIndex
 #define kMGLTCSStageInReplBufferIndex     kMGLBufferSlot_TCSStageInRepl
 
 /* === Inline helpers === */
