@@ -432,13 +432,40 @@ static GLboolean mglActiveUniformBlockMemberNamesMatch(const char *block_name,
     }
 }
 
+/* Deduplication revisits the same reflected names many times in one
+ * enumeration. Keep the readable-string check, but reuse it in this call. */
+typedef struct MGLUniformNameLength {
+    const char *name;
+    size_t length;
+} MGLUniformNameLength;
+
+enum { MGL_UNIFORM_NAME_LENGTH_SLOTS = 512 };
+
+static GLboolean mglCachedUniformNameLength(MGLUniformNameLength *cache, const char *name,
+                                           size_t *length)
+{
+    if (!name) return GL_FALSE;
+    uintptr_t bits = (uintptr_t)name;
+    size_t slot = ((bits >> 4) ^ (bits >> 13)) & (MGL_UNIFORM_NAME_LENGTH_SLOTS - 1);
+    MGLUniformNameLength *entry = &cache[slot];
+    if (entry->name != name) {
+        size_t checkedLength;
+        if (!mglSafeCStringLength(name, &checkedLength)) return GL_FALSE;
+        *entry = (MGLUniformNameLength){ name, checkedLength };
+    }
+    *length = entry->length;
+    return GL_TRUE;
+}
+
 static GLboolean mglActiveUniformNameSeenBefore(Program *program,
                                                 GLint target_type_ordinal,
                                                 int target_stage,
                                                 GLuint target_index,
-                                                const char *name)
+                                                const char *name,
+                                                MGLUniformNameLength *lengths)
 {
-    if (!program || target_type_ordinal < 0 || !mglSafeCStringLength(name, NULL)) {
+    size_t length;
+    if (!mglCachedUniformNameLength(lengths, name, &length)) {
         return GL_FALSE;
     }
 
@@ -461,11 +488,17 @@ static GLboolean mglActiveUniformNameSeenBefore(Program *program,
                 SpirvResource *previous = &resources->list[i];
                 if (previous->is_packed_uniform) {
                     for (GLuint m = 0; m < previous->ubo_member_count; ++m) {
-                        if (mglActiveUniformNamesMatch(previous->ubo_members[m].query_name, name))
+                        const char *memberName = previous->ubo_members[m].query_name;
+                        size_t memberLength;
+                        if (mglCachedUniformNameLength(lengths, memberName, &memberLength) &&
+                            mglActiveUniformNamesMatchWithLengths(memberName, memberLength, name, length))
                             return GL_TRUE;
                     }
-                } else if (mglActiveUniformNamesMatch(previous->name, name)) {
-                    return GL_TRUE;
+                } else {
+                    size_t previousLength;
+                    if (mglCachedUniformNameLength(lengths, previous->name, &previousLength) &&
+                        mglActiveUniformNamesMatchWithLengths(previous->name, previousLength, name, length))
+                        return GL_TRUE;
                 }
             }
         }
@@ -491,6 +524,7 @@ SpirvResource *mglProgramActiveUniformAt(Program *program, GLuint index, int *st
     }
 
     GLuint ordinal = 0u;
+    MGLUniformNameLength nameLengths[MGL_UNIFORM_NAME_LENGTH_SLOTS] = {0};
 
     /* Pass 1: Enumerate visible uniforms from non-UBO resource lists. */
     const size_t type_count = sizeof(mglActiveUniformResourceTypes) / sizeof(mglActiveUniformResourceTypes[0]);
@@ -507,7 +541,7 @@ SpirvResource *mglProgramActiveUniformAt(Program *program, GLuint index, int *st
                 res->ubo_member = NULL;
                 if (!mglActiveUniformResourceHasName(res) ||
                     (!res->is_packed_uniform &&
-                     mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, res->name))) {
+                     mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, res->name, nameLengths))) {
                     continue;
                 }
                 /* Plain (non-UBO) struct uniforms expose their leaf members
@@ -518,7 +552,7 @@ SpirvResource *mglProgramActiveUniformAt(Program *program, GLuint index, int *st
                     for (GLuint mem_i = 0; mem_i < res->ubo_member_count; mem_i++) {
                         const char *name = res->ubo_members[mem_i].query_name;
                         if (!name || (res->is_packed_uniform &&
-                            mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, name))) {
+                            mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, name, nameLengths))) {
                             continue;
                         }
                         if (ordinal == index) {
