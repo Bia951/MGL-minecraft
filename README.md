@@ -76,9 +76,9 @@ make
 ```
 指向MGL-minecraft的产物，让它们接管渲染
 
-### MetalFX 空间超分
+### MetalFX 超分
 
-MGL 提供可选的实验性 C 接口。应用可在当前上下文中查询 ABI 版本和设备能力，再用两个已分配的 `GL_RGBA8` 二维纹理执行空间超分。接口约束见 [mgl_fx.h](MGL/include/mgl_fx.h)。运行 `make test-metalfx` 验证原生接口。
+MGL 提供空间超分、时序超分和原尺寸时序抗锯齿的可选 C 接口。应用在当前上下文查询 ABI 和设备能力，提交 OpenGL 纹理名称，并为每个时序视图创建独立的历史流。纹理格式、运动向量约定和历史流生命周期见 [mgl_fx.h](MGL/include/mgl_fx.h)。运行 `make test-metalfx` 验证原生接口。
 
 ## 现状
 

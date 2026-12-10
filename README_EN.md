@@ -94,9 +94,9 @@ After building, add the following JVM arguments in your launcher:
 ```
 Point them to the built libraries so they can take over rendering.
 
-### MetalFX spatial upscaling
+### MetalFX upscaling
 
-MGL exposes an optional experimental C API. Applications query the ABI and device capabilities on the current context and pass two allocated `GL_RGBA8` 2D textures to the upscaler. See the interface contract in [mgl_fx.h](MGL/include/mgl_fx.h). Run `make test-metalfx` to check the native interface.
+MGL exposes an optional experimental C API for spatial upscaling, temporal upscaling, and same-size temporal antialiasing. Applications query the ABI and device capabilities on the current context, submit OpenGL texture names, and create a history stream for each temporal view. See the texture formats, motion conventions, and stream lifetime in [mgl_fx.h](MGL/include/mgl_fx.h). Run `make test-metalfx` to verify the native interface.
 
 ## Current Status
 
