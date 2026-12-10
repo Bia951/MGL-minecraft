@@ -6319,37 +6319,55 @@ void mglGetCompressedTextureImage(GLMContext ctx, GLuint texture, GLint level, G
         ERROR_RETURN(GL_INVALID_OPERATION);
         return;
     }
+    uintptr_t offset = 0;
     if (pack_buffer) {
-        uintptr_t offset = (uintptr_t)pixels;
+        offset = (uintptr_t)pixels;
         GLboolean persistent_map =
             (pack_buffer->storage_flags & GL_MAP_PERSISTENT_BIT) &&
             (pack_buffer->access_flags & GL_MAP_PERSISTENT_BIT);
         if ((pack_buffer->mapped && !persistent_map) || pack_buffer->size < 0 ||
             offset > (uint64_t)pack_buffer->size ||
             lvl->data_size > (uint64_t)pack_buffer->size - offset ||
-            (lvl->data_size && !pack_buffer->data.buffer_data)) {
+            (lvl->data_size && (!pack_buffer->data.buffer_data ||
+             offset > pack_buffer->data.buffer_size ||
+             lvl->data_size > pack_buffer->data.buffer_size - offset))) {
             ERROR_RETURN(GL_INVALID_OPERATION);
             return;
         }
-        if (lvl->data_size)
-            pixels = (void *)((uint8_t *)(uintptr_t)pack_buffer->data.buffer_data + offset);
     }
     if (lvl->data && lvl->data_size > 0u) {
+        bool publish_to_metal = false;
+        if (pack_buffer) {
+            mglFlushPendingDrawsForBufferRange(ctx, pack_buffer, (GLintptr)offset,
+                                                (GLsizeiptr)lvl->data_size);
+            publish_to_metal = pack_buffer->data.mtl_data && ctx->mtl_funcs.mtlMapUnmapBuffer;
+            if (publish_to_metal && ctx->mtl_funcs.mtlFlush) {
+                ctx->mtl_funcs.mtlFlush(ctx, true);
+                pack_buffer->queued_upload_copy = GL_FALSE;
+            }
+            pixels = (uint8_t *)(uintptr_t)pack_buffer->data.buffer_data + offset;
+        }
         memcpy(pixels, (const void *)(uintptr_t)lvl->data, lvl->data_size);
         if (pack_buffer) {
-            GLintptr offset = (GLintptr)((uint8_t *)pixels -
-                (uint8_t *)(uintptr_t)pack_buffer->data.buffer_data);
-            GLintptr end = offset + (GLsizeiptr)lvl->data_size;
-            pack_buffer->data.dirty_bits |= DIRTY_BUFFER_DATA;
+            /* Publish the written span without replacing GPU data elsewhere
+             * in the buffer with an older CPU shadow. */
+            if (publish_to_metal) {
+                ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, pack_buffer, offset, lvl->data_size,
+                                                 GL_WRITE_ONLY, false);
+            } else {
+                pack_buffer->data.dirty_bits |= DIRTY_BUFFER_DATA;
+            }
+            GLintptr write_offset = (GLintptr)offset;
+            GLintptr end = write_offset + (GLsizeiptr)lvl->data_size;
             STATE(dirty_bits) |= DIRTY_BUFFER;
             pack_buffer->ever_written = GL_TRUE;
             pack_buffer->has_initialized_data = GL_TRUE;
-            if (pack_buffer->written_min < 0 || offset < pack_buffer->written_min)
-                pack_buffer->written_min = offset;
+            if (pack_buffer->written_min < 0 || write_offset < pack_buffer->written_min)
+                pack_buffer->written_min = write_offset;
             if (pack_buffer->written_max < 0 || end > pack_buffer->written_max)
                 pack_buffer->written_max = end;
             pack_buffer->last_init_source = kInitReadPixels;
-            pack_buffer->last_write_offset = offset;
+            pack_buffer->last_write_offset = write_offset;
             pack_buffer->last_write_size = (GLsizeiptr)lvl->data_size;
             pack_buffer->last_write_src_ptr = (const void *)(uintptr_t)lvl->data;
             pack_buffer->last_write_src_hash = 0;
