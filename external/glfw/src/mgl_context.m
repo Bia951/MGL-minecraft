@@ -146,8 +146,7 @@ GLFWbool _glfwInitMGL(void)
     // Fast path: rely on platform loader search rules first.
     _glfw.mgl.handle = _glfwPlatformLoadModule("libmgl.dylib");
 
-    // Robust fallback for Java/LWJGL launchers: load libmgl from the same
-    // directory as the currently loaded libglfw.dylib.
+    // Support relocatable deployments that ship libmgl beside libglfw.
     if (_glfw.mgl.handle == NULL &&
         dladdr((const void*) _glfwInitMGL, &info) != 0 &&
         info.dli_fname != NULL)
