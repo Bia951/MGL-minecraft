@@ -5964,15 +5964,10 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return nil;
     }
 
-    // SPIRV-Cross currently emits Minecraft's CloudFaces texel buffer as a
-    // texture2d<int>. Keep GL lookup semantics as GL_TEXTURE_BUFFER, but
-    // create a Metal 2D backing so the generated MSL argument type matches.
-    // A texel buffer can be much wider than Metal's max 2D texture width,
-    // so pack it into rows instead of creating texelCount x 1.
     /*
      * SPIRV-Cross lowers GL texture buffers to 2D Metal textures and emits
-     * spvTexelBufferCoord(tc) using its MSL texel_buffer_texture_width
-     * option. Keep this packing width in lockstep with program.c.
+     * spvTexelBufferCoord(tc) with the configured texel_buffer_texture_width.
+     * Pack texels into rows using that same width.
      */
     static const NSUInteger kMGLTexelBufferTextureWidth = 4096u;
     NSUInteger max2DSize = (NSUInteger)MIN((GLuint)kMGLTexelBufferTextureWidth,
@@ -5996,9 +5991,8 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
 
     NSUInteger bytesPerRow = texWidth * bytesPerTexel;
     NSUInteger packedBytes = bytesPerRow * texHeight;
-    // Iris rebinds identical large texel buffers many times per frame. Reuse
-    // the immutable Metal upload when the format, shape, and all source bytes
-    // match. NSData equality checks the full contents, including hash matches.
+    // Reuse immutable Metal uploads for identical content, format, and shape
+    // on the same device. NSData equality checks the full key on a hash match.
     static NSCache<NSData *, id<MTLTexture>> *texelBufferCache;
     static dispatch_once_t texelBufferCacheOnce;
     dispatch_once(&texelBufferCacheOnce, ^{
