@@ -241,6 +241,9 @@ typedef struct MGLPlainUniformArenaCacheEntry_t {
     MTLPixelFormat _pipelineDepthFormat;
     MTLPixelFormat _pipelineStencilFormat;
     GLuint _pipelineProgramName;
+    BOOL _pipelineSpecializesPointSize;
+    GLfloat _pipelinePointSizeOverride;
+    NSCache<NSArray *, id<MTLFunction>> *_pointSizeFunctionCache;
     NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *_pipelineStateCache;
     NSCache *_earlyPipelineStateCache;
     BOOL _earlyPipelineCacheEnabled;

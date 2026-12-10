@@ -42,6 +42,7 @@
 #include <dispatch/dispatch.h>
 
 #import "MGLRenderer_Private.h"
+#include "mgl_spirv_compile.h"
 #include "mgl_texel_buffer.h"
 #import "MGLRenderer+ArgumentBuffer_Private.h"
 #import "mgl.h"
@@ -7866,6 +7867,39 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
     return mglNewFunctionFromLibrary(library, entryName, source, label);
 }
 
+- (id<MTLFunction>)pointSizeFunction:(id<MTLFunction>)function
+                            library:(id<MTLLibrary>)library
+                            program:(Program *)program
+                           override:(GLfloat)pointSize
+{
+    if (!function || !library) return nil;
+    NSString *constantName = @MGL_POINT_SIZE_CONSTANT_NAME;
+    if (pointSize == 0.0f && !function.functionConstantsDictionary[constantName])
+        return function;
+
+    NSArray *key = @[@(program->msl_texture_cache_instance_id),
+                     @(program->msl_texture_cache_generation),
+                     @((uintptr_t)(__bridge void *)library), function.name, @(pointSize)];
+    if (!_pointSizeFunctionCache) {
+        _pointSizeFunctionCache = [NSCache new];
+        _pointSizeFunctionCache.countLimit = 128;
+    }
+    id<MTLFunction> specialized = [_pointSizeFunctionCache objectForKey:key];
+    if (specialized) return specialized;
+
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    [values setConstantValue:&pointSize type:MTLDataTypeFloat withName:constantName];
+    NSError *error = nil;
+    specialized = [library newFunctionWithName:function.name constantValues:values error:&error];
+    if (!specialized) {
+        NSLog(@"MGL point size specialization failed program=%u size=%g: %@",
+              program->name, pointSize, error);
+        return nil;
+    }
+    [_pointSizeFunctionCache setObject:specialized forKey:key];
+    return specialized;
+}
+
 /* invalidateCurrentPipelineStateForReason: moved to MGLRenderer+RenderPass.m */
 
 /* bindMTLProgram: moved to MGLRenderer+RenderPass.m */
@@ -11450,10 +11484,9 @@ Buffer *getIndirectBuffer(GLMContext ctx)
         return;
     }
     GLuint psSlot = program->spirv[stage].point_size_buffer_slot;
-    if (psSlot == 0xFFFFFFFFu) {
-        return; /* no slot available — shader uses constant 1.0 */
+    if (psSlot >= kMGLMaxMetalVertexBufferCount) {
+        return;
     }
-    if (psSlot == 0) psSlot = kMGLPointSizeParamBufferIndex;
     float pointSizeParams[2] = {
         ctx && ctx->state.var.point_size > 0.0f ? ctx->state.var.point_size : 1.0f,
         ctx && ctx->state.caps.program_point_size ? 1.0f : 0.0f
@@ -11998,6 +12031,13 @@ Buffer *getIndirectBuffer(GLMContext ctx)
 
     id<MTLFunction> tesFunc =
         (__bridge id<MTLFunction>)(tesProgram->spirv[_TESS_EVALUATION_SHADER].mtl_function);
+    Spirv *tesStage = &tesProgram->spirv[_TESS_EVALUATION_SHADER];
+    if (tesStage->point_size_buffer_slot == UINT32_MAX) {
+        tesFunc = [self pointSizeFunction:tesFunc
+                                 library:(__bridge id<MTLLibrary>)tesStage->mtl_library
+                                 program:tesProgram override:mglPointSizeOverride(&glm_ctx->state)];
+        if (!tesFunc) return false;
+    }
 
     /* Create compute pipeline state for TES kernel. */
     NSError *err = nil;

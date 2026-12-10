@@ -1039,6 +1039,8 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
     _pipelineDepthFormat = MTLPixelFormatInvalid;
     _pipelineStencilFormat = MTLPixelFormatInvalid;
     _pipelineProgramName = 0u;
+    _pipelineSpecializesPointSize = NO;
+    _pipelinePointSizeOverride = 0.0f;
 }
 
 -(bool)bindMTLProgram:(Program *)ptr
@@ -1239,6 +1241,9 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                                               entryName:entryName
                                                  source:ptr->spirv[i].msl_str
                                                   label:entryName];
+                if (ptr->spirv[i].point_size_buffer_slot == UINT32_MAX) {
+                    function = [self pointSizeFunction:function library:library program:ptr override:0.0f];
+                }
                 if (!function) {
                     NSLog(@"MGL ERROR: Failed to find function '%s' in compiled shader", shader->entry_point);
                     ptr->spirv[i].mtl_library = NULL;
@@ -1281,6 +1286,9 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
 	                                                      entryName:variantEntry
 	                                                         source:variantSource.UTF8String
 	                                                          label:@"ZERO_TO_ONE vertex shader"];
+	        if (ptr->spirv[_VERTEX_SHADER].point_size_buffer_slot == UINT32_MAX) {
+	            function = [self pointSizeFunction:function library:library program:ptr override:0.0f];
+	        }
 	        if (!function) {
 	            NSLog(@"MGL ERROR: Failed to find ZERO_TO_ONE vertex function '%@' for program=%u",
 	                  variantEntry,
@@ -1329,6 +1337,9 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
 	                                                          entryName:variantEntry
 	                                                             source:variantSource.UTF8String
 	                                                              label:@"UPPER_LEFT vertex shader"];
+	            if (ptr->spirv[_VERTEX_SHADER].point_size_buffer_slot == UINT32_MAX) {
+	                function = [self pointSizeFunction:function library:library program:ptr override:0.0f];
+	            }
 	            if (!function) {
 	                NSLog(@"MGL ERROR: Failed to find UPPER_LEFT vertex function '%@' for program=%u",
 	                      variantEntry,
@@ -3709,21 +3720,31 @@ create_new_command_buffer:
         return nil;
     }
 
-	    void *vertexFunctionPtr = vertexProgram->spirv[_VERTEX_SHADER].mtl_function;
+	    Spirv *vertexStage = &vertexProgram->spirv[_VERTEX_SHADER];
+	    void *vertexFunctionPtr = vertexStage->mtl_function;
+	    void *vertexLibraryPtr = vertexStage->mtl_library;
 	    if (ctx->state.var.clip_origin == GL_UPPER_LEFT) {
 	        if (ctx->state.var.clip_depth_mode == GL_ZERO_TO_ONE &&
 	            vertexProgram->spirv[_VERTEX_SHADER].mtl_upper_left_zero_to_one_function) {
 	            vertexFunctionPtr = vertexProgram->spirv[_VERTEX_SHADER].mtl_upper_left_zero_to_one_function;
+	            vertexLibraryPtr = vertexStage->mtl_upper_left_zero_to_one_library;
 	        } else if (ctx->state.var.clip_depth_mode != GL_ZERO_TO_ONE &&
 	                   vertexProgram->spirv[_VERTEX_SHADER].mtl_upper_left_function) {
 	            vertexFunctionPtr = vertexProgram->spirv[_VERTEX_SHADER].mtl_upper_left_function;
+	            vertexLibraryPtr = vertexStage->mtl_upper_left_library;
 	        }
 	    } else if (ctx->state.var.clip_depth_mode == GL_ZERO_TO_ONE &&
 	               vertexProgram->spirv[_VERTEX_SHADER].mtl_zero_to_one_function) {
 	        vertexFunctionPtr = vertexProgram->spirv[_VERTEX_SHADER].mtl_zero_to_one_function;
+	        vertexLibraryPtr = vertexStage->mtl_zero_to_one_library;
 	    }
 
 	    id<MTLFunction> vertexFunction = (__bridge id<MTLFunction>)vertexFunctionPtr;
+	    if (vertexStage->point_size_buffer_slot == UINT32_MAX) {
+	        vertexFunction = [self pointSizeFunction:vertexFunction
+	                                         library:(__bridge id<MTLLibrary>)vertexLibraryPtr
+	                                         program:vertexProgram override:mglPointSizeOverride(&ctx->state)];
+	    }
 	    id<MTLFunction> fragmentFunction = fragmentProgram ? (__bridge id<MTLFunction>)(fragmentProgram->spirv[_FRAGMENT_SHADER].mtl_function) : nil;
     if (fragmentProgram) {
         uint64_t sampleFlipMask = [self fragmentSampleFlipMaskForProgram:fragmentProgram];
@@ -4934,6 +4955,10 @@ create_new_command_buffer:
     /* Keep the normal pipeline builder and its fallback chain unaware of
      * private depth shaders. Re-select the actual binding combination below. */
     if (_nativeDepthSamplingEnabled) [self resetNativeDepthDraw];
+    if (_pipelineSpecializesPointSize &&
+        _pipelinePointSizeOverride != mglPointSizeOverride(&ctx->state)) {
+        ctx->state.dirty_bits |= DIRTY_PROGRAM;
+    }
     id<MTLCommandBuffer> mappedCommandBufferForThisStateSync = nil;
     RETURN_FALSE_ON_FAILURE([self processDirtyStateDomainsLocked:draw_command
                                                mappedCommandBuffer:&mappedCommandBufferForThisStateSync]);
@@ -5504,6 +5529,9 @@ stencil_format_ok:;
             Program *currentProgram = mglResolveProgramFromState(ctx);
             Program *currentVertexProgram = mglResolveProgramForStageFromState(ctx, _VERTEX_SHADER);
             Program *currentFragmentProgram = mglResolveProgramForStageFromState(ctx, _FRAGMENT_SHADER);
+            BOOL specializesPointSize = currentVertexProgram &&
+                currentVertexProgram->spirv[_VERTEX_SHADER].point_size_buffer_slot == UINT32_MAX;
+            GLfloat pointSizeOverride = specializesPointSize ? mglPointSizeOverride(state) : 0.0f;
             GLuint currentProgramName = mglCurrentRenderProgramKey(ctx);
             VertexArray *currentVAO = state->vao;
             Framebuffer *currentFBO = mglRendererGetValidatedFramebuffer(ctx, "processGLState.currentFBO");
@@ -5537,6 +5565,10 @@ stencil_format_ok:;
 
 	                if (retryAppliesToCurrentProgram) {
 	                    if (_pipelineState) {
+	                        if (specializesPointSize &&
+	                            (!_pipelineSpecializesPointSize || _pipelinePointSizeOverride != pointSizeOverride)) {
+	                            return false;
+	                        }
 		                    state->dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO);
 	                    // Keep existing pipeline, but do not early-return before setRenderPipelineState.
 		                    skipPipelineBuild = true;
@@ -5571,6 +5603,8 @@ stencil_format_ok:;
                 _pipelineDepthFormat = earlyEntry.depthFormat;
                 _pipelineStencilFormat = earlyEntry.stencilFormat;
                 _pipelineProgramName = currentProgramName;
+                _pipelineSpecializesPointSize = specializesPointSize;
+                _pipelinePointSizeOverride = pointSizeOverride;
                 currentVAO->dirty_bits = 0u;
                 s_interfaceMismatchStreak = 0u;
                 s_interfaceMismatchProgramName = 0u;
@@ -5670,7 +5704,9 @@ stencil_format_ok:;
                     ? mglVertexDescriptorSignatureForMasks(vertexDescriptor,
                         _vertexDescriptorAttributeMask, _vertexDescriptorLayoutMask)
                     : mglVertexDescriptorSignature(vertexDescriptor);
-	                const uint64_t pipelineCacheKeyWords[12] = {
+	                uint32_t pointSizeBits;
+	                memcpy(&pointSizeBits, &pointSizeOverride, sizeof(pointSizeBits));
+	                const uint64_t pipelineCacheKeyWords[13] = {
 	                    (uint64_t)currentProgramName,
 	                    (uint64_t)(unsigned)state->var.clip_origin,
 	                    (uint64_t)(unsigned)state->var.clip_depth_mode,
@@ -5683,7 +5719,8 @@ stencil_format_ok:;
                     (uint64_t)(uintptr_t)(__bridge void *)pipelineStateDescriptor.vertexFunction,
                     (uint64_t)(uintptr_t)(__bridge void *)pipelineStateDescriptor.fragmentFunction,
                     /* Keep the two hash algorithms in separate cache domains. */
-                    (uint64_t)sparseVertexSignature
+                    (uint64_t)sparseVertexSignature,
+                    pointSizeBits
 	                };
 	                pipelineCacheKey = [NSData dataWithBytes:pipelineCacheKeyWords
 	                                                  length:sizeof(pipelineCacheKeyWords)];
@@ -5771,6 +5808,13 @@ stencil_format_ok:;
 
                 _pipelineState = [_device newRenderPipelineStateWithDescriptor:pipelineStateDescriptor error:&error];
                 exactPipelineCompiled = (_pipelineState != nil);
+
+                if (!_pipelineState && specializesPointSize) {
+                    NSLog(@"MGL point size pipeline creation failed program=%u size=%g: %@",
+                          currentProgramName, pointSizeOverride, error);
+                    [self invalidateCurrentPipelineStateForReason:@"point size pipeline failure"];
+                    return false;
+                }
 
                 if (!_pipelineState) {
                     NSLog(@"MGL PIPELINE CREATE fail program=%u error=%@", (unsigned)currentProgramName, error);
@@ -5941,6 +5985,10 @@ stencil_format_ok:;
                 NSLog(@"MGL CRITICAL: VIRTUALIZED AGX - Metal pipeline creation crashed: %@", exception);
                 NSLog(@"MGL CRITICAL: Exception name: %@", [exception name]);
                 NSLog(@"MGL CRITICAL: Exception reason: %@", [exception reason]);
+                if (specializesPointSize) {
+                    [self invalidateCurrentPipelineStateForReason:@"point size pipeline exception"];
+                    return false;
+                }
 
                 // VIRTUALIZED AGX ULTIMATE FALLBACK: Create minimal safe pipeline
                 NSLog(@"MGL INFO: VIRTUALIZED AGX - Creating ultimate fallback pipeline for virtualization safety");
@@ -6069,6 +6117,8 @@ stencil_format_ok:;
                     deferredBufferMapForPipelineBuild = false;
                 }
 
+	            _pipelineSpecializesPointSize = specializesPointSize;
+	            _pipelinePointSizeOverride = pointSizeOverride;
 	            state->dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO);
 	            }
 

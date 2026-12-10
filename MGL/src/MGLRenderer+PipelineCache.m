@@ -85,6 +85,12 @@ typedef struct {
     KEY_SET(key.state, 18, ctx->default_framebuffer_srgb_mtl_pixel_format);
     KEY_SET(key.state, 19, _mslCacheEnabled);
     KEY_SET(key.state, 20, vao->enabled_attribs);
+    if (vs->spirv[_VERTEX_SHADER].point_size_buffer_slot == UINT32_MAX) {
+        GLfloat pointSize = mglPointSizeOverride(&ctx->state);
+        uint32_t pointSizeBits;
+        memcpy(&pointSizeBits, &pointSize, sizeof(pointSizeBits));
+        KEY_SET(key.state, 34, pointSizeBits);
+    }
 
     const NSUInteger colorLimit = MIN((NSUInteger)ctx->state.max_color_attachments,
                                       (NSUInteger)MAX_COLOR_ATTACHMENTS);

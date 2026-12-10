@@ -181,9 +181,12 @@
     descriptor.vertexDescriptor = vertexDescriptor;
     [self bindBlendStateToPipelineStateDescriptor:descriptor];
     descriptor.fragmentFunction = function;
+    GLfloat pointSize = vertex->spirv[_VERTEX_SHADER].point_size_buffer_slot == UINT32_MAX
+        ? mglPointSizeOverride(&ctx->state) : 0.0f;
     NSArray *key = @[@(vertex->msl_texture_cache_instance_id), @(vertex->msl_texture_cache_generation),
                      @(program->msl_texture_cache_instance_id), @(program->msl_texture_cache_generation),
                      @(depth), @(flip), @(ctx->state.var.clip_origin), @(ctx->state.var.clip_depth_mode),
+                     @(pointSize),
                      @(mglPipelineDescriptorSignature(descriptor)), @(mglVertexDescriptorSignature(vertexDescriptor))];
     if (!_nativeDepthPipelineCache) _nativeDepthPipelineCache = [NSMutableDictionary new];
     id cached = _nativeDepthPipelineCache[key];

@@ -1211,16 +1211,11 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
                 pointMsl && strstr(pointMsl, "_mgl_point_size_params");
         }
         if (usesPointSizeParams) {
-            /* Read the actual slot chosen by mglInjectMSLPointSizeParams.
-             * It defaults to kMGLPointSizeBufferIndex (15) but may have been
-             * reassigned when slot 15 was occupied by a user UBO.
-             * 0xFFFFFFFF means no slot was available (all 31 occupied) —
-             * the shader uses a constant 1.0, so skip binding. */
+            /* Use the exact slot selected when the MSL was generated. */
             GLuint psSlot = pointProgram->spirv[psStage].point_size_buffer_slot;
-            if (psSlot == 0xFFFFFFFFu) {
+            if (psSlot >= kMGLMaxMetalVertexBufferCount) {
                 continue;
             }
-            if (psSlot == 0) psSlot = kMGLPointSizeParamBufferIndex;
             float pointSizeParams[2] = {
                 ctx && ctx->state.var.point_size > 0.0f ? ctx->state.var.point_size : 1.0f,
                 ctx && ctx->state.caps.program_point_size ? 1.0f : 0.0f
@@ -3870,6 +3865,8 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     worker->pipelineDepthFormat = _pipelineDepthFormat;
     worker->pipelineStencilFormat = _pipelineStencilFormat;
     worker->pipelineProgramName = _pipelineProgramName;
+    worker->pipelineSpecializesPointSize = _pipelineSpecializesPointSize;
+    worker->pipelinePointSizeOverride = _pipelinePointSizeOverride;
 
     worker->mdiArgsScratchOffset = _mdiArgsScratchOffset;
 
@@ -3910,6 +3907,8 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     _pipelineDepthFormat = worker->pipelineDepthFormat;
     _pipelineStencilFormat = worker->pipelineStencilFormat;
     _pipelineProgramName = worker->pipelineProgramName;
+    _pipelineSpecializesPointSize = worker->pipelineSpecializesPointSize;
+    _pipelinePointSizeOverride = worker->pipelinePointSizeOverride;
 
     _mdiArgsScratchOffset = worker->mdiArgsScratchOffset;
 

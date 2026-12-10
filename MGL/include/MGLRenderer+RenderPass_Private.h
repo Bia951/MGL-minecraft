@@ -35,6 +35,12 @@ static const BOOL kMGLVerbosePipelineLogs = NO;
 /* MSL identifier constant. */
 static const char *kMGLFragCoordParamsMSLName = "_mglFragCoordParams";
 
+static inline GLfloat mglPointSizeOverride(const GLMState *state)
+{
+    if (state->caps.program_point_size) return 0.0f;
+    return state->var.point_size > 0.0f ? state->var.point_size : 1.0f;
+}
+
 /* === C functions defined in MGLRenderer.m, used by MGLRenderer+RenderPass.m === */
 
 /* Render-pass lifecycle / pipeline helpers. */
@@ -100,6 +106,10 @@ void mglEnableIndirectCommandBuffersForPipeline(MTLRenderPipelineDescriptor *pip
 - (bool)validateRenderPassAttachmentsAndPipelineFormatsLocked:(BOOL)traceProcess;
 - (MTLRenderPipelineDescriptor *)generatePipelineDescriptor;
 - (MTLVertexDescriptor *)generateVertexDescriptor;
+- (id<MTLFunction>)pointSizeFunction:(id<MTLFunction>)function
+                            library:(id<MTLLibrary>)library
+                            program:(Program *)program
+                           override:(GLfloat)pointSize;
 - (void)bindBlendStateToPipelineStateDescriptor:(MTLRenderPipelineDescriptor *)descriptor;
 @end
 
