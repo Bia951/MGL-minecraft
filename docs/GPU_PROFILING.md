@@ -12,9 +12,9 @@ positive integer; the default is `30`, and invalid or non-positive values use
 `30`. It is read only when GPU profiling is enabled. For a short hidden
 benchmark diagnostic, set `MGL_GPU_PROFILE_INTERVAL=1` so every first-encoder
 swap bucket is sampled. This interval value `1` is distinct from
-`MGL_GPU_PROFILE=1`, which selects stage-boundary counter sampling. For Java,
-both settings are available as `-DMGL_GPU_PROFILE=2 -DMGL_GPU_PROFILE_INTERVAL=1`
-(or use profile mode `1` when stage timings are needed). The 2048
+`MGL_GPU_PROFILE=1`, which selects stage-boundary counter sampling. Set these
+in the process environment or put one `MGL_NAME=VALUE` per line in `mgl.env`
+beside the loaded MGL library. Process environment values take precedence. The 2048
 counter-sample limit per command buffer still applies.
 
 `MGL GPU PASS` identifies the encoder creation site, target dimensions, and current GL context program/FBO. Utility copy/clear pipelines are identified by the site; their context program is not their Metal pipeline identity. Each command buffer has up to 2048 counter samples; additional encoders beyond that limit remain unmeasured.
@@ -192,8 +192,8 @@ unfrozen/off results must also be kept distinct. In particular, the reported
 
 ## Completed GLFW swap statistics
 
-Enable `MGL_GLFW_FRAME_STATS=1`, or `-DMGL_GLFW_FRAME_STATS=1` in Java,
-with the modified GLFW library. `[GLFW frame stats]` lines report completed
+Set `MGL_GLFW_FRAME_STATS=1` with the modified GLFW library.
+`[GLFW frame stats]` lines report completed
 public GLFW swaps about every five seconds. For a measurement window, divide
 **sum of frames by sum of elapsed seconds** after excluding menus, loading and
 warmup. This is neither actual screen presentation nor Minecraft F3 FPS.

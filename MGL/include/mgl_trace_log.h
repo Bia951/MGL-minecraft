@@ -73,7 +73,7 @@ BOOL mglTraceEnvFlagEnabled(const char *name);
  * MGLRenderer.m. */
 void mglInitTraceLogIfNeeded(void);
 
-/* Load KEY=VALUE lines from an optional "mgl.env" file next to the loaded
+/* Load MGL_NAME=VALUE lines from an optional "mgl.env" file next to the loaded
  * dylib into the process environment (without overriding existing vars).
  * Idempotent (dispatch_once).  Called lazily from every env-flag helper
  * (mglTraceEnvFlag, mglEnvFlagEnabled, mglEnvFlagEnabledDefaultOn) so debug
