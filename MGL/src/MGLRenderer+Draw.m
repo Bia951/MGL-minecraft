@@ -433,19 +433,8 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
             }
         }
         NSUInteger availableBytes = metalLen - bindOffset;
-        // When the Metal buffer is larger than the GL binding range, use the
-        // full Metal buffer size for validation.  Minecraft 1.21.11 commonly
-        // writes a full UBO struct (e.g. 64-byte Globals) but binds a slightly
-        // smaller range (56 bytes) due to padding differences.  Clamping here
-        // would force a zero-padded copy that truncates real shader data.
-        //
-        // Only clamp when the GL range is *larger* than the Metal buffer
-        // (emulated via setVertexBytes), not the other way around.
-        if (isBaseBinding &&
-            map->size > 0 &&
-            (NSUInteger)map->size > availableBytes) {
-            availableBytes = (NSUInteger)map->size;
-        }
+        // A GL range can outlive a buffer reallocation. Validate the Metal
+        // binding against the current backing size.
 
         if (isBaseBinding &&
             glBindingIndex < MAX_BINDABLE_BUFFERS &&
@@ -454,10 +443,11 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
             uint8_t stackScratch[kMGLStageBindingStackScratchSize];
             bzero(stackScratch, sizeof(stackScratch));
 
-            if (ptr->data.buffer_data && ptr->size > 0) {
+            if (requiredBindingBytes <= kMGLInlineUniformSnapshotLimit &&
+                ptr->data.buffer_data && ptr->size > 0) {
                 uintptr_t cpuData = (uintptr_t)ptr->data.buffer_data;
                 if (cpuData >= 0x100000000ULL) {
-                    size_t cpuSize = (size_t)ptr->size;
+                    size_t cpuSize = MIN((size_t)ptr->size, ptr->data.buffer_size);
                     size_t cpuOffset = bindOffset;
                     if (cpuOffset < cpuSize) {
                         size_t remaining = cpuSize - cpuOffset;
@@ -542,10 +532,8 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
             }
         }
 
-        /* Snapshot small UBO ranges at draw-encode time. Dynamic uniform
-         * rings (notably Minecraft's Chunk Sections UBO) are commonly reused
-         * before the GPU consumes earlier draws; directly binding the shared
-         * MTLBuffer would make those draws observe later range contents. */
+        /* Snapshot small UBO ranges at draw-encode time so that reuse of a
+         * dynamic uniform ring cannot change the data for an earlier draw. */
         NSUInteger uniformSnapshotLength =
             mglRendererInlineUniformSnapshotLength(map,
                                                    requiredBindingBytes,
@@ -1522,14 +1510,6 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
                 }
             }
             NSUInteger availableBytes = metalLen - bindOffset;
-            // Match the vertex path: use full Metal buffer size when the GL
-            // range is smaller, so UBO padding (e.g. Globals 56→64) does not
-            // create zero-filled copies that truncate shader data.
-            if (isBaseBinding &&
-                map->size > 0 &&
-                (NSUInteger)map->size > availableBytes) {
-                availableBytes = (NSUInteger)map->size;
-            }
 
             if (isBaseBinding &&
                 glBindingIndex < MAX_BINDABLE_BUFFERS &&
@@ -1538,10 +1518,11 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
                 uint8_t stackScratch[kMGLStageBindingStackScratchSize];
                 bzero(stackScratch, sizeof(stackScratch));
 
-                if (ptr->data.buffer_data && ptr->size > 0) {
+                if (requiredBindingBytes <= kMGLInlineUniformSnapshotLimit &&
+                    ptr->data.buffer_data && ptr->size > 0) {
                     uintptr_t cpuData = (uintptr_t)ptr->data.buffer_data;
                     if (cpuData >= 0x100000000ULL) {
-                        size_t cpuSize = (size_t)ptr->size;
+                        size_t cpuSize = MIN((size_t)ptr->size, ptr->data.buffer_size);
                         size_t cpuOffset = (size_t)offset;
                         if (cpuOffset < cpuSize) {
                             size_t remaining = cpuSize - cpuOffset;
