@@ -59,21 +59,8 @@ static BOOL mglTraceEnvFlag(const char *name)
 
 /* === Core implementation === */
 
-/* Debug env-file injection.
- *
- * Launcher env-var delivery to the JVM process proved unreliable (HMCL
- * instance-game-settings environmentVariables is silently dropped in some
- * schema versions).  To keep debug flags (MGL_TRACE_LOG, MGL_FORCE_SYNC_STRICT,
- * ...) controllable without the launcher, this helper reads an optional
- * "mgl.env" file located next to the loaded dylib and injects each KEY=VALUE
- * line via setenv() *without* overriding variables already present in the
- * process environment.  Absent file = zero behavior change.
- *
- * INVOKED LAZILY (not via __attribute__((constructor))): other dylib
- * initializers (ObjC +load et al.) can consume one-shot init before any
- * constructor runs, which silently disabled the whole mechanism.  Every
- * env-flag helper calls this first, so ordering no longer matters.
- */
+/* Load optional MGL settings beside the runtime library. Read them lazily
+ * before any caller caches an environment-based setting. */
 void mglLoadEnvFileNextToDylibOnce(void)
 {
     static dispatch_once_t onceToken;
@@ -93,27 +80,35 @@ void mglLoadEnvFileNextToDylibOnce(void)
         }
 
         char envPath[PATH_MAX] = {0};
-        snprintf(envPath, sizeof(envPath), "%s/mgl.env", dirName);
+        int pathLength = snprintf(envPath, sizeof(envPath), "%s/mgl.env", dirName);
+        if (pathLength < 0 || (size_t)pathLength >= sizeof(envPath)) {
+            return;
+        }
 
         FILE *f = fopen(envPath, "r");
         if (!f) {
             return;
         }
 
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            char *nl = strpbrk(line, "\r\n");
-            if (nl) {
-                *nl = '\0';
+        char *line = NULL;
+        size_t capacity = 0;
+        ssize_t length;
+        while ((length = getline(&line, &capacity, f)) >= 0) {
+            if (memchr(line, '\0', (size_t)length)) {
+                continue;
             }
+            line[strcspn(line, "\r\n")] = '\0';
             char *eq = strchr(line, '=');
-            if (!eq || eq == line) {
+            if (!eq || eq - line <= 4 || strncmp(line, "MGL_", 4) != 0) {
                 continue;
             }
             *eq = '\0';
-            /* overwrite=0: the real process environment always wins */
-            setenv(line, eq + 1, 0);
+            if (strspn(line + 4, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ==
+                (size_t)(eq - (line + 4))) {
+                setenv(line, eq + 1, 0);
+            }
         }
+        free(line);
         fclose(f);
     });
 }
