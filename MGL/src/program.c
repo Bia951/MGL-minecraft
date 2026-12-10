@@ -1160,6 +1160,12 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
         }
     }
 
+    /* Initial values belong to the final program-wide uniform locations. */
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; ++stage) {
+        if (pptr->spirv[stage].msl_str)
+            mglApplyPlainUniformInitializers(ctx, pptr, stage);
+    }
+
     /* The glslang_program_t was only needed during linking for SPIR-V
      * generation and reflection.  Release it now; pptr->linked_glsl_program
      * is reused as a non-NULL linked-state marker (see callers that test

@@ -1593,7 +1593,7 @@ GLboolean mglReflectUBOStructMember(Program *program,
         ? program->shader_slots[stage]->src : NULL;
 
     if (member_name_raw && member_name_raw[0] &&
-        !mglGLSLNameLooksLikeType(member_name_raw)) {
+        (ubo->is_packed_uniform || !mglGLSLNameLooksLikeType(member_name_raw))) {
         member_name = strdup(member_name_raw);
     } else if (!prefix || !prefix[0]) {
         member_name = mglRecoverUBOMemberNameFromGLSL(glsl_src, ubo->name, member_index);
@@ -1813,10 +1813,12 @@ GLboolean mglReflectUBOStructMember(Program *program,
     GLboolean ok = mglAppendReflectedUBOMember(ubo,
                                                count,
                                                query_path,
-                                               mglGLTypeFromSPVCTypeAndGLSL(member_type,
-                                                                            glsl_src,
-                                                                            ubo->name,
-                                                                            query_path),
+                                               ubo->is_packed_uniform
+                                                   ? mglGLTypeFromSPVCType(member_type)
+                                                   : mglGLTypeFromSPVCTypeAndGLSL(member_type,
+                                                                                glsl_src,
+                                                                                ubo->name,
+                                                                                query_path),
                                                absolute_offset,
                                                array_stride,
                                                matrix_stride,
@@ -2171,8 +2173,8 @@ GLint mglFindExplicitUniformLocation(const char *glsl_src, const char *resource_
         bool found_uniform = false;
         while (scan > glsl_src) {
             scan--;
-            if (*scan == ';') {
-                /* Hit a previous declaration's terminator; give up. */
+            if (*scan == ';' || *scan == '{' || *scan == '}') {
+                /* The declaration must be in this statement and scope. */
                 break;
             }
             if (!found_uniform && scan + 7 <= pos) {
@@ -2185,20 +2187,21 @@ GLint mglFindExplicitUniformLocation(const char *glsl_src, const char *resource_
                     }
                 }
             }
-            if (*scan == 'l' && scan + 6 <= pos && strncmp(scan, "layout", 6) == 0) {
+            if (!layout_start && *scan == 'l' && scan + 6 <= pos &&
+                strncmp(scan, "layout", 6) == 0) {
                 const char *after = scan + 6;
                 if (scan == glsl_src || !isalnum((unsigned char)scan[-1]) && scan[-1] != '_') {
                     if (*after == 0 || isspace((unsigned char)*after) || *after == '(') {
                         layout_start = scan;
-                        break;
                     }
                 }
             }
         }
 
-        if (!layout_start) {
-            /* No layout qualifier preceding this declaration. */
-            return -1;
+        if (!layout_start || !found_uniform) {
+            /* The name can also occur as a member or a local declaration. */
+            pos = after_name;
+            continue;
         }
 
         /* Parse the layout(...) parenthesised group. */
@@ -2500,24 +2503,6 @@ static GLint mglCanonicalPlainUniformLocation(Program *program,
     return reflected_location;
 }
 
-static bool mglIsSynthesizedLooseUniformStruct(const SpirvResource *res)
-{
-    return res && res->name &&
-           strncmp(res->name, "_mgl_loose_", strlen("_mgl_loose_")) == 0 &&
-           res->ubo_members && res->ubo_member_count > 0 &&
-           res->gl_array_size <= 1;
-}
-
-static const char *mglLooseUniformLeafName(const SpirvUBOMember *member)
-{
-    const char *name = member->query_name ? member->query_name : member->name;
-    if (name && strncmp(name, "_mgl_loose_", 11) == 0) {
-        const char *dot = strchr(name, '.');
-        return dot ? dot + 1 : name;
-    }
-    return name;
-}
-
 static void mglUnifySynthesizedLooseUniformLocations(Program *program)
 {
     const char *names[MAX_BINDABLE_BUFFERS];
@@ -2534,7 +2519,7 @@ static void mglUnifySynthesizedLooseUniformLocations(Program *program)
             SpirvResource *res = &resources->list[i];
             if (mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT))
                 continue;
-            if (!mglIsSynthesizedLooseUniformStruct(res)) {
+            if (!res->is_packed_uniform) {
                 if (res->uniform_location >= 0 && res->uniform_location < MAX_BINDABLE_BUFFERS) {
                     GLint span = res->gl_array_size > 0 ? res->gl_array_size : 1;
                     for (GLint loc = res->uniform_location;
@@ -2546,7 +2531,7 @@ static void mglUnifySynthesizedLooseUniformLocations(Program *program)
             found = true;
             for (GLuint m = 0; m < res->ubo_member_count; m++) {
                 const SpirvUBOMember *member = &res->ubo_members[m];
-                const char *name = mglLooseUniformLeafName(member);
+                const char *name = member->query_name;
                 if (!name) continue;
                 size_t index = 0;
                 while (index < count && strcmp(names[index], name) != 0) index++;
@@ -2574,7 +2559,7 @@ static void mglUnifySynthesizedLooseUniformLocations(Program *program)
                 &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
             for (GLuint i = 0; resources->list && i < resources->count; i++) {
                 SpirvResource *res = &resources->list[i];
-                if (mglIsSynthesizedLooseUniformStruct(res) || !res->name ||
+                if (res->is_packed_uniform || !res->name ||
                     mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT))
                     continue;
                 if (strcmp(res->name, names[index]) == 0) offsets[index] = res->uniform_location;
@@ -2599,11 +2584,11 @@ static void mglUnifySynthesizedLooseUniformLocations(Program *program)
             &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
         for (GLuint i = 0; resources->list && i < resources->count; i++) {
             SpirvResource *res = &resources->list[i];
-            if (!mglIsSynthesizedLooseUniformStruct(res)) continue;
+            if (!res->is_packed_uniform) continue;
             res->uniform_location = 0;
             for (GLuint m = 0; m < res->ubo_member_count; m++) {
                 SpirvUBOMember *member = &res->ubo_members[m];
-                const char *name = mglLooseUniformLeafName(member);
+                const char *name = member->query_name;
                 if (!name) continue;
                 for (size_t index = 0; index < count; index++) {
                     if (strcmp(names[index], name) == 0) {
@@ -2647,7 +2632,8 @@ void mglAssignPlainUniformLocations(Program *program)
             &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
         for (GLuint i = 0; resources->list && i < resources->count; i++) {
             SpirvResource *res = &resources->list[i];
-            if (mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT) ||
+            if (res->is_packed_uniform ||
+                mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT) ||
                 !res->name) {
                 continue;
             }
@@ -2683,7 +2669,8 @@ void mglAssignPlainUniformLocations(Program *program)
             &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
         for (GLuint i = 0; resources->list && i < resources->count; i++) {
             SpirvResource *res = &resources->list[i];
-            if (mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
+            if (res->is_packed_uniform ||
+                mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
                 continue;
             }
 
@@ -2734,7 +2721,8 @@ void mglAssignPlainUniformLocations(Program *program)
             &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
         for (GLuint i = 0; resources->list && i < resources->count; i++) {
             SpirvResource *res = &resources->list[i];
-            if (mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
+            if (res->is_packed_uniform ||
+                mglProgramResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
                 continue;
             }
             if (res->uniform_location >= 0) {

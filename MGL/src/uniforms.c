@@ -458,7 +458,13 @@ static GLboolean mglActiveUniformNameSeenBefore(Program *program,
                     i >= target_index) {
                     return GL_FALSE;
                 }
-                if (mglActiveUniformNamesMatch(resources->list[i].name, name)) {
+                SpirvResource *previous = &resources->list[i];
+                if (previous->is_packed_uniform) {
+                    for (GLuint m = 0; m < previous->ubo_member_count; ++m) {
+                        if (mglActiveUniformNamesMatch(previous->ubo_members[m].query_name, name))
+                            return GL_TRUE;
+                    }
+                } else if (mglActiveUniformNamesMatch(previous->name, name)) {
                     return GL_TRUE;
                 }
             }
@@ -500,7 +506,8 @@ SpirvResource *mglProgramActiveUniformAt(Program *program, GLuint index, int *st
                 /* Clear any stale ubo_member from a previous lookup. */
                 res->ubo_member = NULL;
                 if (!mglActiveUniformResourceHasName(res) ||
-                    mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, res->name)) {
+                    (!res->is_packed_uniform &&
+                     mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, res->name))) {
                     continue;
                 }
                 /* Plain (non-UBO) struct uniforms expose their leaf members
@@ -509,7 +516,9 @@ SpirvResource *mglProgramActiveUniformAt(Program *program, GLuint index, int *st
                  * member (e.g. "u0[0].m0"). */
                 if (res->ubo_members && res_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT) {
                     for (GLuint mem_i = 0; mem_i < res->ubo_member_count; mem_i++) {
-                        if (!res->ubo_members[mem_i].query_name) {
+                        const char *name = res->ubo_members[mem_i].query_name;
+                        if (!name || (res->is_packed_uniform &&
+                            mglActiveUniformNameSeenBefore(program, (GLint)type_ordinal, stage, i, name))) {
                             continue;
                         }
                         if (ordinal == index) {
@@ -1344,6 +1353,8 @@ static bool mglFindUniformLocation(Program *ptr, const GLchar *name, size_t quer
                     }
                 }
 
+                if (list[i].is_packed_uniform) continue;
+
                 GLint array_element = 0;
                 GLboolean name_matches = resource_name_len == query_name_len &&
                     memcmp(str, name, query_name_len) == 0;
@@ -1413,27 +1424,6 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
 
     GLint location;
     if (mglFindUniformLocation(ptr, name, query_name_len, &location)) return location;
-
-    /* Fallback: try "_mgl_loose." prefix for aggregated loose uniforms.
-     * mglAggregateLooseUniforms packs loose uniforms into a struct
-     * _MGLLooseUniforms _mgl_loose, so "sunAngle" becomes queryable as
-     * "_mgl_loose.sunAngle".  Iris queries the original name, so we
-     * retry with the prefixed name here. */
-    if (strncmp(name, "_mgl_loose", 10) != 0) {
-        char alias[256];
-        static const char *prefixes[] = {
-            "_mgl_loose_v.", "_mgl_loose_f.", "_mgl_loose_c.",
-            "_mgl_loose_g.", "_mgl_loose_tc.", "_mgl_loose_te."
-        };
-        for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-            size_t prefix_len = strlen(prefixes[i]);
-            if (query_name_len + prefix_len >= sizeof(alias)) continue;
-            memcpy(alias, prefixes[i], prefix_len);
-            memcpy(alias + prefix_len, name, query_name_len + 1);
-            if (mglFindUniformLocation(ptr, alias, prefix_len + query_name_len, &location) &&
-                location >= 0) return location;
-        }
-    }
 
     return -1;
 }
@@ -2063,7 +2053,8 @@ static SpirvResource *mglFindPlainUniformResource(Program *program, GLint locati
 
         for (GLuint i = 0; i < resources->count; i++) {
             SpirvResource *res = &resources->list[i];
-            if (mglUniformResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
+            if (res->is_packed_uniform ||
+                mglUniformResourceLooksSamplerLike(res, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)) {
                 continue;
             }
             if (mglUniformLocationMatchesResource(res,
