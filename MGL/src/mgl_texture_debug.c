@@ -11,9 +11,6 @@
 
 #include <execinfo.h>
 #include <mach/mach_time.h>
-#include <signal.h>
-#include <unistd.h>
-#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -361,55 +358,6 @@ void mglDumpNativeBacktraceToStderr(const char *tag, size_t max_frames)
     if (symbols) {
         free(symbols);
     }
-}
-
-void mglRequestJavaThreadDumpForZeroCpuUpload(Texture *tex,
-                                                     GLuint face,
-                                                     GLint level,
-                                                     GLsizei width,
-                                                     GLsizei height,
-                                                     GLsizei depth,
-                                                     uint64_t warning_id)
-{
-    static int s_requested_512_zero_cpu_thread_dump = 0;
-
-    /*
-     * HotSpot treats SIGQUIT as "print all Java thread stacks" instead of a
-     * fatal signal.  This gives us symbolic Minecraft/LWJGL frames for the JIT
-     * addresses shown by native backtrace_symbols().
-     */
-    if (s_requested_512_zero_cpu_thread_dump ||
-        width != 512 ||
-        height != 512 ||
-        depth != 1) {
-        return;
-    }
-
-    if (getenv("MGL_DISABLE_ZERO_UPLOAD_JAVA_STACK")) {
-        fprintf(stderr,
-                "MGL TRACE texSubImage.zeroCPU javaThreadDump skipped by MGL_DISABLE_ZERO_UPLOAD_JAVA_STACK tex=%u warn=%" PRIu64 "\n",
-                tex ? tex->name : 0u,
-                warning_id);
-        s_requested_512_zero_cpu_thread_dump = 1;
-        return;
-    }
-
-    s_requested_512_zero_cpu_thread_dump = 1;
-    errno = 0;
-    int rc = kill(getpid(), SIGQUIT);
-
-    fprintf(stderr,
-            "MGL TRACE texSubImage.zeroCPU javaThreadDump request rc=%d errno=%d (%s) tex=%u face=%u level=%d dims=%dx%dx%d warn=%" PRIu64 "\n",
-            rc,
-            errno,
-            strerror(errno),
-            tex ? tex->name : 0u,
-            face,
-            level,
-            width,
-            height,
-            depth,
-            warning_id);
 }
 
 void mglDumpTexSubImageZeroCpuResourceTag(GLMContext ctx,

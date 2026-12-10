@@ -1,7 +1,9 @@
 /* Focused sampler/texture validation and compressed PBO readback regression.
  * Build with the same headers/frameworks as test-mapped-vertex, linking libmgl.
  */
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 #define GL_GLEXT_PROTOTYPES 1
@@ -10,6 +12,14 @@
 #include "MGLRenderer.h"
 
 static int failures;
+static volatile sig_atomic_t received_sigquit;
+
+static void record_sigquit(int signum)
+{
+    (void)signum;
+    received_sigquit = 1;
+}
+
 static void error_is(const char *label, GLenum expected)
 {
     GLenum actual = glGetError();
@@ -23,12 +33,40 @@ static void check(const char *label, int ok)
     if (!ok) { fprintf(stderr, "%s failed\n", label); failures++; }
 }
 
+static void check_zero_texture_upload(void)
+{
+    const GLsizei side = 512;
+    unsigned char *pixels = calloc((size_t)side * side, 4);
+    check("allocate zero upload", pixels != NULL);
+    if (!pixels) return;
+
+    struct sigaction action = { .sa_handler = record_sigquit };
+    struct sigaction previous;
+    sigemptyset(&action.sa_mask);
+    int installed = sigaction(SIGQUIT, &action, &previous);
+    check("observe unexpected SIGQUIT", installed == 0);
+    if (installed == 0) {
+        GLuint texture;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, side, side);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, side, side,
+                        GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        error_is("zero CPU upload", GL_NO_ERROR);
+        check("zero CPU upload leaves signal handling to the host", !received_sigquit);
+        sigaction(SIGQUIT, &previous, NULL);
+        glDeleteTextures(1, &texture);
+    }
+    free(pixels);
+}
+
 int main(void)
 {
     GLMContext ctx = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
                                      GL_DEPTH_COMPONENT, GL_FLOAT, 0, 0);
     if (!ctx || !CppCreateMGLRendererHeadless(ctx)) return 1;
     MGLsetCurrentContext(ctx);
+    check_zero_texture_upload();
     GLuint sampler, texture, ms, buffer;
     glGenSamplers(1, &sampler);
     glSamplerParameteri(0x7fffffffu, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
