@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+/* Optional, experimental MGL extension for any application using an MGL
+ * context. These entry points supplement the OpenGL API. A caller must
+ * check for symbol availability, then query the ABI and capabilities. */
 #define MGL_FX_ABI_VERSION_1 1u
 #define MGL_FX_CAP_SPATIAL    (1u << 0)
 
