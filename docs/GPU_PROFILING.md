@@ -17,7 +17,7 @@ Disabled by default. Two modes are available:
 
 - **Cadence:** Command buffers are sampled when their first encoder falls in a swap bucket selected by `MGL_GPU_PROFILE_INTERVAL` (default `30`). Results are read asynchronously after completion with no extra GPU waits.
 - **Hidden benchmarks:** Set `MGL_GPU_PROFILE_INTERVAL=1` for short hidden-window runs so every swap bucket is captured. Because this perturbs scheduling, use it only for pass-order/count verification and never for formal timing.
-- **2048-sample limit:** Metal allows at most 2048 counter samples per command buffer; encoders beyond that limit are left unmeasured.
+- **2048-sample limit:** MGL allocates 2048 counter samples per command buffer; encoders beyond that limit are left unmeasured.
 - **Do not sum stage envelopes:** Render `ms` is the envelope of `vs_begin`, `vs_end`, `fs_begin`, and `fs_end`. Vertex/fragment stages and separate command buffers can overlap on the GPU. Use raw timestamps to compute interval unions if needed. Intervals also include scheduling and dependency waits and do not measure ALU utilization.
 - **Clock conversion:** Metal CPU timestamps are already in nanoseconds and are converted using two CPU/GPU clock pairs without applying Mach timebase scaling (see [Apple's timestamp conversion documentation](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time)).
 - **Pass identity:** `MGL GPU PASS` reports the encoder creation site, target dimensions, and current GL context program/FBO. For utility copy/clear passes, the site identifies the actual Metal pipeline rather than the GL context's bound program.
