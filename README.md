@@ -1,216 +1,180 @@
-Language: 中文 | [English](README_EN.md)
-
-
-# MGL - Metal-GL
+# MGL (Metal-GL)
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)]()
 [![OpenGL](https://img.shields.io/badge/OpenGL-4.6-green.svg)]()
 [![Metal](https://img.shields.io/badge/Metal-3.0-orange.svg)]()
 
-**MGL (Metal-GL)** 是一个将 OpenGL 4.6 和 OpenGL ES 3.x 转译到 Apple Metal 的图形驱动层。它允许现有的 OpenGL 应用无需修改即可在 macOS 上使用 Metal 后端运行。
+**MGL** is a general-purpose OpenGL 4.6 and OpenGL ES 3.x driver backed by Apple Metal, allowing OpenGL applications to run on macOS without modifying their rendering code.
 
-## 前言
+> **Project note:** This repository is a fork of [openglonmetal/MGL](https://github.com/openglonmetal/MGL) developed primarily through AI-assisted coding. If you prefer not to use AI-generated code, this project is not for you.
 
-### 项目说明
+## Overview
 
-- 这是一个纯粹的AI coding项目，如果你反感/厌恶AI代码，你可以离开此仓库
-- 本项目分支于MGL：https://github.com/openglonmetal/MGL
-- Minecraft(以下简称MC)是在mac上为数不多的运行较好的游戏之一，可是，MC可以长盛不衰的原因来自于它庞大的Mod社区，但是Apple 于2018年6 月在 WWDC 2018 上正式宣布弃用OpenGL与OpenCL，macOS的OpenGL支持永远停在了4.1版本，顶点着色器上限（GL_MAX_VERTEX_ATTRIBS）是16，这与现今的Mod社区严重脱节，部分mod与绝大多数的光影无法在macOS上运行。此项目将OpenGL提升至4.6，并将GL_MAX_VERTEX_ATTRIBS=30
+Apple deprecated OpenGL on macOS at WWDC 2018, leaving the system driver frozen at OpenGL 4.1 with a `GL_MAX_VERTEX_ATTRIBS` limit of 16. MGL translates modern OpenGL 4.6 features — including compute shaders, SSBOs, DSA, indirect parameters, and `GL_MAX_VERTEX_ATTRIBS = 30` — onto Apple Metal.
 
-## 要求
+**Current priority:** GL46CTS specification conformance. Complex real-world workloads (such as Minecraft with modern shader/rendering mods) are used as integration tests and may regress intermittently while conformance fixes land.
 
-**前置**: 
+---
 
-- macOS 14 或更新版本
+## Requirements
+
+- macOS 14 or newer (Apple Silicon / ARM64)
 - Xcode Command Line Tools
 - Homebrew
-- Cmake
+- CMake
 
-## 快速开始
+## Quick Start
 
-### 1. 克隆仓库
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/53453450/MGL-minecraft.git
 cd MGL-minecraft
 ```
 
-### 2. 构建
+### 2. Install and build external dependencies
 
 ```bash
-#安装构建依赖
 make install-pkgdeps
 cd external
-#克隆依赖
 ./clone_external.sh
-# 依赖编译
 ./build_external.sh
+cd ..
 ```
 
-### 3. 编译 MGL
+### 3. Build MGL
 
 ```bash
-#返回主目录
-cd .. 
 make
 ```
 
-## 构建产物
+### Build Outputs
 
-编译完成后，将在 `build/` 目录生成：
+Artifacts are written to `build/`:
 
-| 文件 | 说明 |
-|------|------|
-| `libmgl.dylib` | OpenGL Core 动态库 |
-| `libmgl_es.dylib` | OpenGL ES 动态库 |
-| `libglfw.dylib` | 修改版 GLFW 库 |
+| Artifact | Description |
+| --- | --- |
+| `build/libmgl.dylib` | OpenGL 4.6 Core dynamic library |
+| `build/libmgl_es.dylib` | OpenGL ES 3.x dynamic library |
+| `build/libglfw.dylib` | Modified GLFW library bound to MGL |
 
-## 使用方法
+---
 
-编译完成后在启动器的java参数中添加：
-```JVM
--Dorg.lwjgl.opengl.libname="/yourpath/to/libmgl.dylib"
--Dorg.lwjgl.glfw.libname="/yourpath/to/libglfw.dylib"
--Dorg.lwjgl.opengles.libname="/yourpath/to/libmgl_es.dylib"
+## Usage
+
+Link against `libmgl.dylib` (and `libglfw.dylib` for GLFW-based applications), or override dynamic library loading at runtime.
+
+### Example: LWJGL / JVM Applications
+
+Pass the following JVM arguments to route LWJGL through MGL:
+
+```text
+-Dorg.lwjgl.opengl.libname="/path/to/build/libmgl.dylib"
+-Dorg.lwjgl.glfw.libname="/path/to/build/libglfw.dylib"
+-Dorg.lwjgl.opengles.libname="/path/to/build/libmgl_es.dylib"
 ```
-指向MGL-minecraft的产物，让它们接管渲染
 
-### MetalFX 超分
+---
 
-MGL 提供空间超分、时序超分和原尺寸时序抗锯齿的可选 C 接口。应用在当前上下文查询 ABI 和设备能力，提交 OpenGL 纹理名称，并为每个时序视图创建独立的历史流。纹理格式、运动向量约定和历史流生命周期见 [mgl_fx.h](MGL/include/mgl_fx.h)。运行 `make test-metalfx` 验证原生接口。
+## Architecture Overview
 
-## 现状
-
-- 当前优先目标是 GL46CTS 规范兼容性；Minecraft/Mod 运行仍可能随 CTS 修复出现回归。
-
-## 项目结构
-
-```
+```text
 MGL-minecraft/
-├── MGL/                         # 核心库源码
-│   ├── include/                 # OpenGL/MGL 头文件
-│   └── src/                     # C/Objective-C 实现
-│       ├── MGLRenderer.m        # Metal 渲染器与绘制路径
-│       ├── MGLTextures.m        # Metal 纹理桥接
-│       ├── buffers.c            # Buffer/UBO/SSBO 状态
-│       ├── framebuffers.c       # FBO/RBO 与 completeness
-│       ├── get.c                # glGet/internalformat 查询
-│       ├── pixel_utils.c        # 像素格式与布局工具
-│       ├── rendering.c          # 渲染状态与 draw 调度
-│       ├── shaders.c            # GLSL/SPIR-V/MSL 转译入口
-│       ├── tex_param.c          # 纹理参数与 internalformat 查询
-│       └── textures.c           # 纹理上传、清理、压缩格式路径
-├── external/                    # SPIRV-Cross、SPIRV-Tools、glslang、GLFW 等依赖
-├── benchmark/                   # 性能测试工具
-├── test_mgl/                    # 本地 smoke/功能测试
-├── MGL_Golden_Images/           # 图像回归基准
-├── TestImages/                  # 测试纹理素材
-├── enum_parser/                 # OpenGL enum 生成辅助
-├── spec_parser/                 # 规范解析辅助
-├── build/                       # 本地构建输出
-├── Makefile                     # 唯一构建入口
-├── README.md                    # 中文说明
-├── README_EN.md                 # English README
-└── LICENSE                      # Apache 2.0 许可证
+├── MGL/
+│   ├── include/          # OpenGL, MGL, and optional MetalFX C headers
+│   └── src/              # C / C++ / Objective-C Metal backend & GL state
+├── external/             # glslang, SPIRV-Cross, SPIRV-Tools, modified GLFW
+├── benchmark/            # Generic GL workload benchmark harness
+├── test_regression/      # Headless draw, API, VBO, compute, and MetalFX tests
+├── test_mgl/             # Local smoke and functional tests
+├── MGL_Golden_Images/    # Image regression baselines
+├── scripts/              # Regression, stress, ABI, and GL 4.6 indirect test runners
+├── tools/                # Offline SPIR-V/MSL/binding inspection and audit utilities
+├── docs/                 # Profiling and environment variable documentation
+├── config.mk.example     # Optional local build overlay (ASan / UBSan)
+└── Makefile              # Primary build and test entry point
 ```
 
-## 核心模块说明
+### Shader Pipeline
 
-### 着色器转译 (shaders.c)
+GLSL shaders are translated to Metal Shading Language (MSL) at compile/link time:
 
-着色器转译是 MGL 的核心功能，负责将 GLSL 着色器转换为 Metal Shading Language (MSL)：
-
-```c
-GLSL 源码 (330/420/450)
-    │
-    ▼
-glslang 预处理与编译
-    │
-    ▼
-SPIR-V 中间表示
-    │
-    ▼
-SPIRV-Cross 转译
-    │
-    ▼
-Metal Shading Language
+```text
+GLSL (140 / 330 / 420 / 450 / 460)
+  -> glslang (preprocess & compile)
+  -> SPIR-V (reflection & optional private transforms)
+  -> SPIRV-Cross (MSL code generation)
+  -> Metal shader library
 ```
 
-**关键特性：**
-- 自动升级旧版 GLSL (140/330) 到 420+
-- 自动为 UBO 分配 binding 索引
-- 添加必要的扩展声明 (`GL_ARB_shading_language_420pack`)
+Legacy shaders (140/330) are upgraded where needed, with automatic UBO/SSBO binding assignment and extension compatibility handling.
 
-### 状态管理
+### State Management & Rendering
 
-OpenGL 状态通过脏标记系统同步到 Metal：
+- **Dirty-bit synchronization:** GL state mutations mark dirty bits (`STATE(dirty_bits)`) and flush to Metal lazily before draw/dispatch via `processGLState()`.
+- **Metal backend (`MGLRenderer.m`):** Manages command buffers, render/compute/blit encoders, pipeline state caching, and render-target/depth sampling mirrors.
+- **MetalFX upscaling (optional):** MGL exposes an experimental C API for spatial upscaling, temporal upscaling, and native-resolution temporal antialiasing. See [MGL/include/mgl_fx.h](MGL/include/mgl_fx.h) for ABI, texture format, and motion-vector contracts.
 
-```c
-// 状态变更标记
-STATE(dirty_bits) |= DIRTY_RENDER_STATE;
+---
 
-// 在绘制时处理脏状态
-processGLState(ctx, true);
-```
+## Testing & Verification
 
-### Metal 渲染器 (MGLRenderer.m)
-
-Objective-C 实现的 Metal 渲染器，处理：
-- RenderCommandEncoder 创建与管理
-- 状态映射 (OpenGL → Metal)
-- 绘制命令执行
-
-## 调试
-
-### MGL_TRACE_LOG
-
-设置 `MGL_TRACE_LOG=1` 可以启用 MGL 内部 trace 日志。日志默认写到 `libmgl.dylib` 所在目录，文件名格式为 `mgl-trace-<pid>.log`。
-
-默认情况下，trace 不会再直接输出到终端或系统 Console，避免 Minecraft/启动器日志被大量诊断信息刷屏。需要同时镜像到 `stderr` 时，额外设置 `MGL_TRACE_LOG_STDERR=1`。
-
-常用开关：
+Common `Makefile` targets:
 
 ```bash
-MGL_TRACE_LOG=1
-MGL_TRACE_LOG_STDERR=1
-MGL_TRACE_LOG_DRAW=1
-MGL_TRACE_LOG_RESOURCES=1
-MGL_TRACE_LOG_GUI=1
-MGL_TRACE_LOG_PROGRAMS=91,92,93
+make test-regression      # Build headless draw-pipeline regression suite
+make test-mapped-vertex   # Build mapped VBO and fence synchronization tests
+make test-upstream-api    # Build & run headless GL API conformance tests
+make test-packed-uniforms # Build & run packed uniform tests
+make test-point-size      # Build & run point-size saturation tests
+make test-metalfx         # Build & run MetalFX C API tests
+make bench                # Build generic GL benchmark harness
 ```
 
-| 变量 | 说明 |
-|------|------|
-| `MGL_TRACE_LOG` | 启用 trace 文件输出 |
-| `MGL_TRACE_LOG_STDERR` | 将 trace 同步镜像到 `stderr`，默认关闭 |
-| `MGL_TRACE_LOG_DRAW` | 记录绘制调用与 draw replay 相关诊断 |
-| `MGL_TRACE_LOG_RESOURCES` | 记录更详细的 buffer/texture/sampler 绑定诊断 |
-| `MGL_TRACE_LOG_GUI` | 记录 GUI 相关诊断 |
-| `MGL_TRACE_LOG_PROGRAMS` | 只重点追踪指定 program，支持逗号/空格/分号/冒号分隔 |
+Additional runner scripts:
 
-`MGL TRACE`、`MGL DUMP`、shader interface dump 等诊断输出统一进入 trace 文件。`MGL ERROR` / `MGL WARNING` 仍会保留在普通日志路径中，方便第一时间发现真实故障。
+```bash
+scripts/test_gl46_indirect.sh   # 11 headless compute / SSBO / indirect / Hi-Z tests
+scripts/check_glfw_abi.sh       # Verify exported GLFW 3.4 symbols in libglfw.dylib
+scripts/stress_loop.sh 50       # Repeat regression suite to catch nondeterminism
+```
 
-示例：
+### Sanitizers (ASan / UBSan)
+
+Copy `config.mk.example` to `config.mk` to instrument both `libmgl.dylib` and the test host with AddressSanitizer and UndefinedBehaviorSanitizer. Both binaries must be instrumented together; see `config.mk.example` for the exact invocation.
+
+---
+
+## Debugging
+
+Enable internal trace logging with `MGL_TRACE_LOG=1`. Logs are written next to `libmgl.dylib` as `mgl-trace-<pid>.log` and are not echoed to `stderr` by default.
 
 ```bash
 MGL_TRACE_LOG=1 MGL_TRACE_LOG_DRAW=1 MGL_TRACE_LOG_PROGRAMS=91,92
 ```
 
-启动后，在 MGL dylib 所在目录查找 `mgl-trace-<pid>.log`。
+For the complete list of trace, profiling, and renderer environment variables, see [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
-## 文档
+---
 
-计时、测量方法与历史记录见 [文档索引](docs/README.md)。
+## Documentation
 
-## 致谢
+- [docs/README.md](docs/README.md) — Documentation index
+- [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) — Runtime environment variables and renderer switches
+- [docs/GPU_PROFILING.md](docs/GPU_PROFILING.md) — GPU timing, frame statistics, and measurement methodology
+- [benchmark/README.md](benchmark/README.md) — Generic GL benchmark harness and workload definitions
 
-- [Khronos Group](https://www.khronos.org/) - SPIRV-Cross, glslang, SPIRV-Tools,VK-GL-CTS
-- [GLFW](https://www.glfw.org/) - 窗口管理库
-- [openglonmetal/MGL](https://github.com/openglonmetal/MGL) - MGL框架，没有它就没有MGL-minecraft
-- [Hexeption/MCP-Reborn](https://github.com/Hexeption/MCP-Reborn) 
+---
+
+## Acknowledgements
+
+- [Khronos Group](https://www.khronos.org/) — SPIRV-Cross, glslang, SPIRV-Tools, VK-GL-CTS
+- [GLFW](https://www.glfw.org/) — Window and context management
+- [openglonmetal/MGL](https://github.com/openglonmetal/MGL) — Upstream MGL framework
+- [Hexeption/MCP-Reborn](https://github.com/Hexeption/MCP-Reborn)
 - [apitrace](https://github.com/apitrace/apitrace)
 
-## 许可证
+## License
 
-本项目采用 Apache License 2.0 许可证 - 详见 [LICENSE](LICENSE) 文件。
+Apache License 2.0 — see [LICENSE](LICENSE).
