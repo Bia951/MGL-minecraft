@@ -18,7 +18,6 @@ external/glslang/
 /tools/java-tex-probe/classes/
 /tools/java-tex-probe/*.jar
 /.claude
-/docs
 /.workbuddy
 /.workbuddy-ai/
 /.trae
