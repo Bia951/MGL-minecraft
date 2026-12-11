@@ -1,9 +1,6 @@
 # Environment Variables & Runtime Switches
 
-MGL reads configuration from process environment variables. For profiling and selected renderer switches, you can also:
-
-- Place `MGL_NAME=VALUE` entries (one per line) in an `mgl.env` file beside `libmgl.dylib` (process environment takes precedence).
-- Pass Java system properties (`-DMGL_NAME=VALUE`) when running under a JVM.
+MGL reads configuration from process environment variables. For profiling and selected renderer switches, you can also place `MGL_NAME=VALUE` entries (one per line) in an `mgl.env` file beside `libmgl.dylib` (process environment variables take precedence).
 
 > **Important:** Some diagnostic flags (such as `MGL_VERIFY_VBO_STALE`) check for variable *existence* rather than numeric value, meaning `=0` still enables them. For formal performance measurements, **unset** all trace, capture, audit, profiling, and verification variables.
 

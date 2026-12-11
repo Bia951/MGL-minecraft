@@ -29,7 +29,7 @@ Apple deprecated OpenGL on macOS at WWDC 2018, leaving the system driver frozen 
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/53453450/MGL-minecraft.git
+git clone https://github.com/Bia951/MGL-minecraft.git
 cd MGL-minecraft
 ```
 
