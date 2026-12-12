@@ -400,6 +400,56 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     return stageInBuffer;
 }
 
+/* TCS and TES run as compute kernels. Materialize sampled textures before
+ * opening the encoder, since allocating or uploading a texture may use a blit. */
+- (bool)prepareTessSampledTextures:(Program *)program
+                             stage:(int)stage
+                          textures:(id<MTLTexture> __strong *)textures
+                          samplers:(id<MTLSamplerState> __strong *)samplers
+{
+    SpirvResourceList *resources = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+    for (GLuint i = 0; i < resources->count; ++i) {
+        SpirvResource *resource = &resources->list[i];
+        if (mglShouldSkipStageTextureResource(program, stage, SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, resource)) {
+            continue;
+        }
+        MTLTextureType type = [self getProgramDeclaredTextureType:stage
+            type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE index:(int)i];
+        MGLTextureDataKind kind = [self getProgramExpectedTextureDataKind:stage
+            type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE index:(int)i];
+        for (GLint element = 0; element < MAX(1, resource->gl_array_size); ++element) {
+            GLuint slot = mglMetalResourceSlotForElement(resource, element);
+            if (slot >= TEXTURE_UNITS) break;
+            SpirvResource *elementResource = element ? NULL : resource;
+            Texture *tex = [self textureForSampledResource:elementResource
+                metalBinding:slot stage:stage expectedType:type];
+            if (tex) {
+                RETURN_FALSE_ON_FAILURE([self bindMTLTexture:tex]);
+                textures[slot] = mglSampledTextureViewForBaseLevel(tex, (__bridge id<MTLTexture>)tex->mtl_data);
+                GLuint unit = [self textureUnitForSampledResource:elementResource metalBinding:slot stage:stage];
+                Sampler *glSampler = STATE(texture_samplers[unit]);
+                if (glSampler) {
+                    if (glSampler->dirty_bits) mglSafeReleaseMetalObj(&glSampler->mtl_data);
+                    if (!glSampler->mtl_data) {
+                        glSampler->mtl_data = (void *)CFBridgingRetain(
+                            [self createMTLSamplerForTexParam:&glSampler->params target:tex->target]);
+                        glSampler->dirty_bits = 0;
+                    }
+                    samplers[slot] = (__bridge id<MTLSamplerState>)glSampler->mtl_data;
+                } else {
+                    samplers[slot] = (__bridge id<MTLSamplerState>)tex->params.mtl_data;
+                }
+            }
+            if (!textures[slot]) {
+                textures[slot] = [self fallbackSampledTextureForExpectedType:type dataKind:kind];
+                samplers[slot] = nil;
+            }
+            if (!samplers[slot]) samplers[slot] = [self fallbackSamplerState];
+        }
+    }
+    return true;
+}
+
 -(bool) dispatchTessControlShader:(GLMContext) glm_ctx
                           program:(Program *) tcsProgram
                             first:(GLint) first
@@ -482,6 +532,11 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         }
     }
 
+    id<MTLTexture> sampledTextures[TEXTURE_UNITS] = {nil};
+    id<MTLSamplerState> sampledSamplers[TEXTURE_UNITS] = {nil};
+    RETURN_FALSE_ON_FAILURE([self prepareTessSampledTextures:tcsProgram stage:_TESS_CONTROL_SHADER
+                                                   textures:sampledTextures samplers:sampledSamplers]);
+
     id<MTLComputeCommandEncoder> computeEncoder = mglProfileCompute(_currentCommandBuffer, __func__, __LINE__);
     if (!computeEncoder) {
         NSLog(@"MGL TESS ERROR: failed to create compute encoder for TCS dispatch");
@@ -537,38 +592,11 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         [computeEncoder setTexture:texture atIndex:metalSlot];
     }
 
-    /* Also bind sampled (read-only) images for TCS stage. */
-    GLuint tcsSampledCount = [self getProgramBindingCount:_TESS_CONTROL_SHADER
-                                                     type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
-    for (GLuint i = 0; i < tcsSampledCount; i++) {
-        SpirvResource *resource = NULL;
-        if (tcsProgram &&
-            i < tcsProgram->spirv_resources_list[_TESS_CONTROL_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE].count) {
-            resource = &tcsProgram->spirv_resources_list[_TESS_CONTROL_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE].list[i];
+    for (GLuint slot = 0; slot < TEXTURE_UNITS; ++slot) {
+        if (sampledTextures[slot]) {
+            [computeEncoder setTexture:sampledTextures[slot] atIndex:slot];
+            [computeEncoder setSamplerState:sampledSamplers[slot] atIndex:slot];
         }
-        if (mglShouldSkipStageTextureResource(tcsProgram,
-                                              _TESS_CONTROL_SHADER,
-                                              SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
-                                              resource)) {
-            continue;
-        }
-        GLuint metalSlot = resource ? mglMetalResourceSlot(resource)
-                                    : [self getProgramBinding:_TESS_CONTROL_SHADER
-                                                        type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
-                                                       index:(int)i];
-        GLuint glUnit = resource ? resource->gl_binding
-                                 : [self getProgramGLBinding:_TESS_CONTROL_SHADER
-                                                        type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
-                                                       index:(int)i];
-        if (metalSlot >= TEXTURE_UNITS || glUnit >= TEXTURE_UNITS) {
-            continue;
-        }
-        Texture *ptr = STATE(active_textures[glUnit]);
-        if (ptr && !ptr->mtl_data) {
-            [self bindMTLTexture:ptr];
-        }
-        id<MTLTexture> texture = ptr ? (__bridge id<MTLTexture>)(ptr->mtl_data) : nil;
-        [computeEncoder setTexture:texture atIndex:metalSlot];
     }
 
     /* Bind stage buffers (UBO, SSBO, atomic counters) for TCS. */
@@ -627,9 +655,17 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
     GLuint patchCountTC = vertexCount / patchVertices;
     if (patchCountTC == 0u) patchCountTC = 1u;
+    if (tcsOutStride > NSUIntegerMax / patchCountTC / tcsOutVertices) {
+        [computeEncoder endEncoding];
+        return false;
+    }
     NSUInteger tcsOutSize = (NSUInteger)patchCountTC * tcsOutVertices * tcsOutStride;
     _tcsOutputBuffer = [_device newBufferWithLength:tcsOutSize
                                             options:MTLResourceStorageModeShared];
+    if (!_tcsOutputBuffer) {
+        [computeEncoder endEncoding];
+        return false;
+    }
     memset(_tcsOutputBuffer.contents, 0, tcsOutSize);
     [computeEncoder setBuffer:_tcsOutputBuffer offset:0 atIndex:28];
 
@@ -659,6 +695,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     NSUInteger tcsPatchSize = (NSUInteger)patchCountTC * tcsPatchStride;
     _tcsPatchOutBuffer = [_device newBufferWithLength:tcsPatchSize
                                               options:MTLResourceStorageModeShared];
+    if (!_tcsPatchOutBuffer) {
+        [computeEncoder endEncoding];
+        return false;
+    }
     memset(_tcsPatchOutBuffer.contents, 0, tcsPatchSize);
     [computeEncoder setBuffer:_tcsPatchOutBuffer offset:0 atIndex:27];
 
@@ -675,6 +715,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     NSUInteger tessFactorSize = (NSUInteger)patchCount * 12u;
     id<MTLBuffer> tessFactorBuf = [_device newBufferWithLength:tessFactorSize
                                                        options:MTLResourceStorageModeShared];
+    if (!tessFactorBuf) {
+        [computeEncoder endEncoding];
+        return false;
+    }
     memset(tessFactorBuf.contents, 0, tessFactorSize);
     [computeEncoder setBuffer:tessFactorBuf offset:0 atIndex:26];
 
@@ -805,6 +849,11 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         }
     }
 
+    id<MTLTexture> sampledTextures[TEXTURE_UNITS] = {nil};
+    id<MTLSamplerState> sampledSamplers[TEXTURE_UNITS] = {nil};
+    RETURN_FALSE_ON_FAILURE([self prepareTessSampledTextures:tesProgram stage:_TESS_EVALUATION_SHADER
+                                                   textures:sampledTextures samplers:sampledSamplers]);
+
     id<MTLComputeCommandEncoder> computeEncoder = mglProfileCompute(_currentCommandBuffer, __func__, __LINE__);
     if (!computeEncoder) {
         NSLog(@"MGL TESS ERROR: failed to create compute encoder for TES dispatch");
@@ -860,38 +909,11 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         [computeEncoder setTexture:texture atIndex:metalSlot];
     }
 
-    /* Also bind sampled (read-only) images for TES stage. */
-    GLuint tesSampledCount = [self getProgramBindingCount:_TESS_EVALUATION_SHADER
-                                                     type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
-    for (GLuint i = 0; i < tesSampledCount; i++) {
-        SpirvResource *resource = NULL;
-        if (tesProgram &&
-            i < tesProgram->spirv_resources_list[_TESS_EVALUATION_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE].count) {
-            resource = &tesProgram->spirv_resources_list[_TESS_EVALUATION_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE].list[i];
+    for (GLuint slot = 0; slot < TEXTURE_UNITS; ++slot) {
+        if (sampledTextures[slot]) {
+            [computeEncoder setTexture:sampledTextures[slot] atIndex:slot];
+            [computeEncoder setSamplerState:sampledSamplers[slot] atIndex:slot];
         }
-        if (mglShouldSkipStageTextureResource(tesProgram,
-                                              _TESS_EVALUATION_SHADER,
-                                              SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
-                                              resource)) {
-            continue;
-        }
-        GLuint metalSlot = resource ? mglMetalResourceSlot(resource)
-                                    : [self getProgramBinding:_TESS_EVALUATION_SHADER
-                                                        type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
-                                                       index:(int)i];
-        GLuint glUnit = resource ? resource->gl_binding
-                                 : [self getProgramGLBinding:_TESS_EVALUATION_SHADER
-                                                        type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
-                                                       index:(int)i];
-        if (metalSlot >= TEXTURE_UNITS || glUnit >= TEXTURE_UNITS) {
-            continue;
-        }
-        Texture *ptr = STATE(active_textures[glUnit]);
-        if (ptr && !ptr->mtl_data) {
-            [self bindMTLTexture:ptr];
-        }
-        id<MTLTexture> texture = ptr ? (__bridge id<MTLTexture>)(ptr->mtl_data) : nil;
-        [computeEncoder setTexture:texture atIndex:metalSlot];
     }
 
     /* Bind stage buffers (UBO, SSBO, atomic counters) for TES. */
