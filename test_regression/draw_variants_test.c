@@ -197,6 +197,13 @@ int main(void)
     const GLsizei lengths[] = {1, 1};
     glMultiDrawArrays(GL_POINTS, starts, lengths, 2);
     pass &= check("multi cull distance", 0x02, 0);
+    const GLushort pointIndices[] = {1, 0};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(pointIndices), pointIndices, GL_STATIC_DRAW);
+    glDrawElements(GL_POINTS, 2, GL_UNSIGNED_SHORT, NULL);
+    pass &= check("indexed cull distance", 0x02, 0);
+    glDrawElementsInstanced(GL_POINTS, 2, GL_UNSIGNED_SHORT, NULL, 2);
+    pass &= check("indexed instanced cull distance", 0x02, 0);
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(cull);
 

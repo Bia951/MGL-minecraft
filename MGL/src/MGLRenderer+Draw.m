@@ -3401,11 +3401,10 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         uint32_t restart;
         if (mglPrimitiveRestartIndexForType(glm_ctx, batch->commands[0].indexType, &restart))
             return MGL_BATCH_PATH_DIRECT;
-    } else {
-        Program *vs = mglResolveProgramForStageFromState(glm_ctx, _VERTEX_SHADER);
-        if (vs && vs->spirv[_VERTEX_SHADER].uses_cull_distance_emulation)
-            return MGL_BATCH_PATH_DIRECT;
     }
+    Program *vs = mglResolveProgramForStageFromState(glm_ctx, _VERTEX_SHADER);
+    if (vs && vs->spirv[_VERTEX_SHADER].uses_cull_distance_emulation)
+        return MGL_BATCH_PATH_DIRECT;
 
     if (options->icbBatch) {
         if (@available(macOS 10.14, *)) return MGL_BATCH_PATH_ICB;
@@ -3673,7 +3672,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         return NO;
     }
 
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:batch->uses_elements];
     return YES;
 }
 
@@ -4346,7 +4345,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
                                 i, (unsigned)mglCurrentRenderProgramKey(context), p.mode,
                                 cmd->first, cmd->count, _currentRenderEncoder, _pipelineState);
                 }
-                [self bindCullDistanceEmulationBuffers:p.mode];
             }
             result = mglEncodeDirectArrays(_currentRenderEncoder, _device, context, p, cmd->first,
                                            cmd->count, cmd->instanceCount, cmd->baseInstance, "batch");
@@ -4862,11 +4860,13 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
     return NO;
 }
 
-- (void)applyPolygonOffsetForDrawMode:(GLenum)mode
+- (void)applyDrawStateForMode:(GLenum)mode indexed:(BOOL)indexed
 {
     if (!_currentRenderEncoder) {
         return;
     }
+
+    [self bindCullDistanceEmulationBuffers:mode indexed:indexed];
 
     MTLTriangleFillMode triangleFillMode = MTLTriangleFillModeFill;
     if (ctx && mglDrawModeProducesPolygons(mode)) {
@@ -4930,7 +4930,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
            mglDrawModeProducesPolygons(mode);
 }
 
-- (void)bindCullDistanceEmulationBuffers:(GLenum)mode
+- (void)bindCullDistanceEmulationBuffers:(GLenum)mode indexed:(BOOL)indexed
 {
     if (!ctx || !_currentRenderEncoder) {
         return;
@@ -4940,23 +4940,10 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
     VertexArray *vao = mglCurrentVAO(ctx, "bindCullDistanceEmu");
     if (!vao) return;
 
-    /* Determine primitive vertex count from the draw mode. */
-    uint32_t prim_vertex_count = 0;
-    switch (mode) {
-        case GL_TRIANGLES: prim_vertex_count = 3; break;
-        case GL_TRIANGLE_STRIP: prim_vertex_count = 3; break;
-        case GL_TRIANGLE_FAN: prim_vertex_count = 3; break;
-        case GL_LINES: prim_vertex_count = 2; break;
-        case GL_LINE_STRIP: prim_vertex_count = 2; break;
-        case GL_LINE_LOOP: prim_vertex_count = 2; break;
-        case GL_POINTS: prim_vertex_count = 1; break;
-        default: prim_vertex_count = 1; break;
-    }
-
-    /* Scan enabled attributes for cull distance entries. The GLSL source
-     * uses "culldistance_data" as the attribute name. We identify them
-     * via the SPIRV-Cross resource list (which preserves the name) or
-     * by checking the MSL source for [[attribute(N)]] with that name. */
+    // vertex_id cannot identify the other vertices of an indexed or shared
+    // primitive. Keep the slots bound, but skip adjacent-vertex reads there.
+    const BOOL contiguous = !indexed && (mode == GL_TRIANGLES || mode == GL_LINES);
+    uint32_t prim_vertex_count = contiguous ? (mode == GL_TRIANGLES ? 3 : 2) : 1;
     id<MTLBuffer> cullMtlBuffer = nil;
     GLintptr cullBindingOffset = 0;
     GLuint cullStride = 0;
@@ -4966,7 +4953,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
     SpirvResourceList *vsInputs =
         &activeProgram->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
 
-    for (GLuint attrib = 0; attrib < MAX_ATTRIBS; attrib++) {
+    for (GLuint attrib = 0; (contiguous || mode == GL_POINTS) && attrib < MAX_ATTRIBS; attrib++) {
         if (!mglRendererProgramUsesVertexAttrib(activeProgram, attrib)) {
             continue;
         }
@@ -5023,24 +5010,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         cullDistSize++;
     }
 
-    if (!cullMtlBuffer || cullDistSize == 0) {
-        /* No cull distance attributes found; bind a dummy buffer to satisfy
-         * Metal validation (the shader still references the slots). */
-        static id<MTLBuffer> sDummyCullBuffer = nil;
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            float dummy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            sDummyCullBuffer = [_device newBufferWithBytes:dummy
-                                                    length:sizeof(dummy)
-                                                   options:MTLResourceStorageModeShared];
-        });
-        cullMtlBuffer = sDummyCullBuffer;
-        cullBindingOffset = 0;
-        cullStride = 4;
-        cullFirstRelativeOffset = 0;
-        cullDistSize = 0; /* zero size means the shader loop is skipped */
-    }
-
     /* The cull distance offset within each vertex is the binding offset plus
      * the relative offset of the first cull distance attribute. */
     uint32_t culldist_offset = (uint32_t)(cullBindingOffset + (cullFirstRelativeOffset >= 0 ? cullFirstRelativeOffset : 0));
@@ -5051,13 +5020,16 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
     params.vertex_stride = (uint32_t)cullStride;
     params.culldist_size = cullDistSize;
 
-    [_currentRenderEncoder setVertexBuffer:cullMtlBuffer
-                                    offset:0
-                                   atIndex:kMGLCullDistanceVertexBufferIndex];
-    [self recordLastBoundVertexBuffer:cullMtlBuffer
-                               offset:0
-                              atIndex:kMGLCullDistanceVertexBufferIndex];
-    MGL_PERF_INC(g_mglSetVertexBufferCallsSinceSwap);
+    if (cullMtlBuffer && cullDistSize) {
+        [_currentRenderEncoder setVertexBuffer:cullMtlBuffer offset:0 atIndex:kMGLCullDistanceVertexBufferIndex];
+        [self recordLastBoundVertexBuffer:cullMtlBuffer offset:0 atIndex:kMGLCullDistanceVertexBufferIndex];
+        MGL_PERF_INC(g_mglSetVertexBufferCallsSinceSwap);
+    } else {
+        const float dummy = 0;
+        params.culldist_size = 0;
+        [_currentRenderEncoder setVertexBytes:&dummy length:sizeof(dummy) atIndex:kMGLCullDistanceVertexBufferIndex];
+        [self invalidateLastBoundVertexBufferAtIndex:kMGLCullDistanceVertexBufferIndex];
+    }
     [_currentRenderEncoder setVertexBytes:&params
                                     length:sizeof(params)
                                    atIndex:kMGLCullDistanceParamsBufferIndex];
@@ -5234,7 +5206,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         }
         return;
     }
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:NO];
     // Additional safety check after processGLState
     if (!_currentRenderEncoder) {
         // One recovery attempt to avoid persistent "No current render encoder" failure loops.
@@ -5476,7 +5448,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
             return;
         }
 
-    [self bindCullDistanceEmulationBuffers:mode];
 
     @try {
         mglTraceLog("DRAW_ARRAYS_OBJ_SUBMIT call=%llu program=%u mode=0x%x first=%d count=%d encoder=%p pipeline=%p",
@@ -5667,7 +5638,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         }
         return;
     }
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:YES];
 
     if (ctx && activeProgramName != 0u) {
         VertexArray *validVAO = mglCurrentVAO(ctx, "drawElements.enabledMask");
@@ -6669,6 +6640,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
             instances:(GLsizei)instances baseInstance:(GLuint)baseInstance
                 label:(const char *)label
 {
+    if (instances <= 0) return;
     if (mode == GL_PATCHES) {
         // A passthrough program can rewrite mode and fall through to normal drawing.
         GLsizei i = 0;
@@ -6687,7 +6659,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
 
     RETURN_ON_FAILURE([self processGLState:true]);
     if ([self currentDrawRasterizationIsEmpty] || [self currentDrawModeIsFullyCulled:mode]) return;
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:!firsts];
 
     MGLDirectPrimitive p = mglDirectPrimitive(context, mode, NULL);
     if ((GLuint)p.metal == UINT32_MAX) {
@@ -6697,7 +6669,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
 
     uint64_t submitted = 0;
     if (firsts) {
-        if (p.native) [self bindCullDistanceEmulationBuffers:mode];
         for (GLsizei i = 0; i < drawCount; ++i) {
             MGLDirectResult result = mglEncodeDirectArrays(_currentRenderEncoder, _device, context, p,
                 firsts[i], counts[i], instances, baseInstance, label);
@@ -6855,7 +6826,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
                     (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
         return;
     }
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:NO];
     BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
     if (polygonModePoint && mode != GL_QUADS &&
         mglSkipIndirectDrawWhenPolygonPointEmulationNeeded(ctx, mode, "drawArraysIndirect")) {
@@ -6991,7 +6962,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
                     (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
         return;
     }
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:YES];
     BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
     if (polygonModePoint && mode != GL_QUADS &&
         mglSkipIndirectDrawWhenPolygonPointEmulationNeeded(ctx, mode, "drawElementsIndirect")) {
@@ -7190,7 +7161,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
                     (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
         return;
     }
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:NO];
     BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
     if (polygonModePoint && mode != GL_QUADS &&
         mglSkipIndirectDrawWhenPolygonPointEmulationNeeded(ctx, mode, "multiDrawArraysIndirect")) {
@@ -7425,7 +7396,7 @@ enum { kMaxMaskedIndexedDraws = 1024 };
 
     if (![self processGLState:true]) return false;
     if ([self currentDrawRasterizationIsEmpty] || [self currentDrawModeIsFullyCulled:GL_TRIANGLES]) return true;
-    [self applyPolygonOffsetForDrawMode:GL_TRIANGLES];
+    [self applyDrawStateForMode:GL_TRIANGLES indexed:YES];
     for (NSUInteger slot = 0; slot < (NSUInteger)maximum; ++slot) {
         [_currentRenderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:getMTLIndexType(type)
                                          indexBuffer:index indexBufferOffset:0 indirectBuffer:_indexedCountMaskedArgs
@@ -7461,7 +7432,7 @@ enum { kMaxMaskedIndexedDraws = 1024 };
                     (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u), (unsigned)mode);
         return;
     }
-    [self applyPolygonOffsetForDrawMode:mode];
+    [self applyDrawStateForMode:mode indexed:YES];
     BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
     if (polygonModePoint && mode != GL_QUADS &&
         mglSkipIndirectDrawWhenPolygonPointEmulationNeeded(ctx, mode, "multiDrawElementsIndirect")) {
