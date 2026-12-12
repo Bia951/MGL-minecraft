@@ -829,6 +829,7 @@ void destroyGLMContext(GLMContext ctx)
     mglHashTableForEach(&ctx->state.sampler_table, mglDestroyContextSampler, ctx);
     mglHashTableForEach(&ctx->state.renderbuffer_table, mglDestroyContextRenderbuffer, ctx);
     mglHashTableForEach(&ctx->state.framebuffer_table, mglDestroyContextFramebuffer, ctx);
+    free(ctx->default_vao);
     mglHashTableForEach(&ctx->state.vao_table, mglDestroyContextVertexArray, ctx);
     mglHashTableForEach(&ctx->state.program_pipeline_table, mglDestroyContextProgramPipeline, ctx);
     mglHashTableForEach(&ctx->state.transform_feedback_table, mglDestroyContextTransformFeedback, ctx);

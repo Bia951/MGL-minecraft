@@ -138,34 +138,6 @@ static bool mglValidateDrawIndirectCommands(GLMContext ctx,
     return true;
 }
 
-static void mglInitVertexArrayDefaultsForDraw(VertexArray *vao)
-{
-    if (!vao)
-        return;
-
-    for (int i = 0; i < MAX_ATTRIBS; i++)
-    {
-        vao->attrib[i].size = 4;
-        vao->attrib[i].type = GL_FLOAT;
-        vao->attrib[i].integer = 0;
-        vao->attrib[i].long_attribute = 0;
-        vao->attrib[i].stride = 0;
-        vao->attrib[i].divisor = 0;
-        vao->attrib[i].relativeoffset = 0;
-        vao->attrib[i].binding_offset = 0;
-        vao->attrib[i].buffer_bindingindex = (i < MGL_MAX_VERTEX_ATTRIB_BINDINGS) ? (GLuint)i : 0u;
-        vao->attrib[i].buffer = NULL;
-    }
-
-    for (int i = 0; i < MGL_MAX_VERTEX_ATTRIB_BINDINGS; i++)
-    {
-        vao->bindings[i].buffer = NULL;
-        vao->bindings[i].offset = 0;
-        vao->bindings[i].stride = 16;
-        vao->bindings[i].divisor = 0;
-    }
-}
-
 static Buffer *mglResolveVertexAttribBufferForDraw(VertexArray *vao, GLuint attrib)
 {
     if (!vao || attrib >= MAX_ATTRIBS)
@@ -180,119 +152,16 @@ static Buffer *mglResolveVertexAttribBufferForDraw(VertexArray *vao, GLuint attr
     return a->buffer;
 }
 
-static VertexArray *mglGetOrCreateDefaultVAO(GLMContext ctx)
-{
-    VertexArray *vao;
-
-    if (!ctx)
-        return NULL;
-
-    vao = (VertexArray *)searchHashTable(&STATE(vao_table), 0);
-    if (vao &&
-        (!mglObjectPointerLooksPlausible(vao) ||
-         !mglPointerRangeIsReadable(vao, sizeof(*vao)) ||
-         vao->magic != MGL_VAO_MAGIC))
-    {
-        fprintf(stderr, "MGL WARNING: default VAO entry is invalid (%p), recreating VAO 0\n", (void *)vao);
-        deleteHashElement(&STATE(vao_table), 0);
-        vao = NULL;
-    }
-
-    if (!vao)
-    {
-        vao = (VertexArray *)calloc(1, sizeof(VertexArray));
-        if (!vao)
-            return NULL;
-
-        vao->magic = MGL_VAO_MAGIC;
-        vao->name = 0;
-
-        mglInitVertexArrayDefaultsForDraw(vao);
-
-        insertHashElement(&STATE(vao_table), 0, vao);
-    }
-
-    // Keep VAO0 EBO compatibility slot synchronized.
-    vao->element_array.buffer = STATE(default_vao_element_array_buffer);
-
-    return vao;
-}
-
 static bool should_log_throttled(uint64_t *counter, uint64_t burst_limit, uint64_t every_n)
 {
     (*counter)++;
     return (*counter <= burst_limit) || ((*counter % every_n) == 0);
 }
 
-static void mglDropCurrentVAO(GLMContext ctx)
-{
-    if (!ctx)
-        return;
-
-    ctx->state.vao = NULL;
-    STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = STATE(default_vao_element_array_buffer);
-    STATE_VAR(element_array_buffer_binding) =
-        STATE(default_vao_element_array_buffer) ? STATE(default_vao_element_array_buffer)->name : 0;
-    STATE(dirty_bits) |= DIRTY_VAO;
-}
-
-static VertexArray *mglGetSafeCurrentVAO(GLMContext ctx, const char *caller)
-{
-    VertexArray *vao;
-    bool tableMember;
-
-    if (!ctx)
-        return NULL;
-
-    vao = ctx->state.vao;
-    if (!vao)
-        return NULL;
-
-    if (!mglObjectPointerLooksPlausible(vao))
-    {
-        static uint64_t invalid_vao_count = 0;
-        if (should_log_throttled(&invalid_vao_count, 8, 1000)) {
-            fprintf(stderr,
-                    "MGL WARNING: %s: dropping invalid current VAO pointer %p\n",
-                    caller ? caller : "draw",
-                    (void *)vao);
-        }
-        mglDropCurrentVAO(ctx);
-        return NULL;
-    }
-
-    /* A table member is still owned by vao_table, so its allocation is live. */
-    tableMember = mglHashTableContainsData(&STATE(vao_table), vao);
-    if (!tableMember)
-    {
-        static uint64_t invalid_vao_count = 0;
-        if (should_log_throttled(&invalid_vao_count, 8, 1000)) {
-            fprintf(stderr,
-                    "MGL WARNING: %s: dropping invalid current VAO pointer %p\n",
-                    caller ? caller : "draw",
-                    (void *)vao);
-        }
-        mglDropCurrentVAO(ctx);
-        return NULL;
-    }
-
-    if (vao->magic != MGL_VAO_MAGIC)
-    {
-        fprintf(stderr, "MGL WARNING: %s: current VAO magic invalid vao=%p magic=0x%x\n",
-                caller ? caller : "draw",
-                (void *)vao,
-                vao->magic);
-        mglDropCurrentVAO(ctx);
-        return NULL;
-    }
-
-    return vao;
-}
-
 static bool should_skip_indexed_draw_no_element_buffer(GLMContext ctx, const char *caller)
 {
     static uint64_t missing_element_buffer_count = 0;
-    VertexArray *vao = mglGetSafeCurrentVAO(ctx, caller);
+    VertexArray *vao = mglCurrentVAO(ctx, caller);
 
     if (!vao || vao->element_array.buffer) {
         return false;
@@ -310,7 +179,7 @@ static bool should_skip_indexed_draw_no_element_buffer(GLMContext ctx, const cha
 
 static Buffer *mglCurrentElementBuffer(GLMContext ctx, const char *caller)
 {
-    VertexArray *vao = mglGetSafeCurrentVAO(ctx, caller);
+    VertexArray *vao = mglCurrentVAO(ctx, caller);
     return vao ? vao->element_array.buffer : NULL;
 }
 
@@ -355,7 +224,7 @@ bool processVAO(GLMContext ctx)
 {
     VertexArray *vao;
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     if (!vao) {
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
     }
@@ -393,8 +262,9 @@ bool validate_vao(GLMContext ctx, bool uses_elements)
     if (!ctx)
         return false;
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     if (!vao) {
+        if (STATE(vao) || STATE_VAR(vertex_array_binding)) return false;
         VertexArray *default_vao = mglGetOrCreateDefaultVAO(ctx);
         if (!default_vao) {
             fprintf(stderr, "MGL Error: validate_vao: VAO is NULL and default VAO creation failed\n");
@@ -405,7 +275,6 @@ bool validate_vao(GLMContext ctx, bool uses_elements)
         STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = default_vao->element_array.buffer;
         STATE_VAR(element_array_buffer_binding) =
             default_vao->element_array.buffer ? default_vao->element_array.buffer->name : 0;
-        fprintf(stderr, "MGL INFO: validate_vao: rebound to default VAO\n");
         vao = default_vao;
     }
 
@@ -1255,8 +1124,8 @@ static bool mglCPUFeedbackCaptureGate(GLMContext ctx,
         return false;
     }
 
-    VertexArray *vao = ctx->state.vao;
-    if (!vao) {
+    VertexArray *vao = mglCurrentVAO(ctx, __func__);
+    if (!vao && !STATE(vao) && !STATE_VAR(vertex_array_binding)) {
         vao = mglGetOrCreateDefaultVAO(ctx);
     }
     if (!vao) {

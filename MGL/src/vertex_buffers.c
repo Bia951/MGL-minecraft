@@ -29,17 +29,6 @@ extern int isVAO(GLMContext ctx, GLuint vao);
 extern VertexArray *getVAO(GLMContext ctx, GLuint vao);
 extern void mglGenVertexArrays(GLMContext ctx, GLsizei n, GLuint *arrays);
 
-static GLuint mglVertexAttribBindingLimit(GLMContext ctx)
-{
-    GLuint limit = ctx ? ctx->state.var.max_vertex_attrib_bindings : MGL_MAX_VERTEX_ATTRIB_BINDINGS;
-    if (limit == 0u ||
-        limit == 0x01010101u ||
-        limit > MGL_MAX_VERTEX_ATTRIB_BINDINGS) {
-        limit = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
-    }
-    return limit;
-}
-
 bool bindVertexBuffer(GLMContext ctx, GLuint vaobj, GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride)
 {
     VertexArray *vao;
@@ -52,7 +41,7 @@ bool bindVertexBuffer(GLMContext ctx, GLuint vaobj, GLuint bindingindex, GLuint 
     }
     else
     {
-        vao = ctx->state.vao;
+        vao = mglCurrentVAO(ctx, __func__);
         // no vao bound
         ERROR_CHECK_RETURN_VALUE(vao, GL_INVALID_VALUE, false);
     }
@@ -96,7 +85,7 @@ bool bindVertexBuffer(GLMContext ctx, GLuint vaobj, GLuint bindingindex, GLuint 
 void mglBindVertexBuffer(GLMContext ctx, GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride)
 {
     ERROR_CHECK_RETURN(ctx->state.vao, GL_INVALID_OPERATION);
-    ERROR_CHECK_RETURN(bindingindex < mglVertexAttribBindingLimit(ctx), GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(bindingindex < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE);
 
     bindVertexBuffer(ctx, 0, bindingindex, buffer, offset, stride);
 }
@@ -105,7 +94,7 @@ void mglBindVertexBuffers(GLMContext ctx, GLuint first, GLsizei count, const GLu
 {
     ERROR_CHECK_RETURN(ctx->state.vao, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
-    GLuint limit = mglVertexAttribBindingLimit(ctx);
+    GLuint limit = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
     /* Per ARB_multi_bind spec:
      * - GL_INVALID_VALUE if first >= MAX_VERTEX_ATTRIB_BINDINGS
      * - GL_INVALID_OPERATION if first + count > MAX_VERTEX_ATTRIB_BINDINGS */
@@ -189,7 +178,7 @@ void mglVertexArrayVertexBuffer(GLMContext ctx, GLuint vaobj, GLuint bindinginde
         ERROR_CHECK_RETURN(ctx->state.vao, GL_INVALID_OPERATION);
     }
 
-    ERROR_CHECK_RETURN(bindingindex < mglVertexAttribBindingLimit(ctx), GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(bindingindex < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE);
 
     bindVertexBuffer(ctx, vaobj, bindingindex, buffer, offset, stride);
 }
@@ -205,7 +194,7 @@ void mglVertexArrayVertexBuffers(GLMContext ctx, GLuint vaobj, GLuint first, GLs
         ERROR_CHECK_RETURN(ctx->state.vao, GL_INVALID_OPERATION);
     }
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
-    GLuint limit = mglVertexAttribBindingLimit(ctx);
+    GLuint limit = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
     /* Per ARB_multi_bind spec:
      * - GL_INVALID_VALUE if first >= MAX_VERTEX_ATTRIB_BINDINGS
      * - GL_INVALID_OPERATION if first + count > MAX_VERTEX_ATTRIB_BINDINGS */

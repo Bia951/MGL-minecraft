@@ -503,7 +503,6 @@ static bool mglInitializeBatchStateSnapshot(GLMContext ctx, MGLDrawBatch *batch)
     batch->source_vao = ctx->state.vao;
     if (ctx->state.vao) {
         memcpy(batch->vao_snapshot, ctx->state.vao, sizeof(VertexArray));
-        ((VertexArray *)batch->vao_snapshot)->transient_batch_vao = GL_TRUE;
         ((GLMState *)batch->state_snapshot)->vao = (VertexArray *)batch->vao_snapshot;
     } else {
         if (!batch->arena_managed) {
@@ -2385,7 +2384,6 @@ static bool mglInitializeStreamMergedBatch(GLMContext ctx,
     Buffer *vertexBuffer = (Buffer *)batch->stream_vertex_buffer;
     Buffer *indexBuffer = (Buffer *)batch->stream_index_buffer;
 
-    vao->transient_batch_vao = GL_TRUE;
     /* vao_snapshot is a shallow copy of the live VAO — do NOT release the
      * Metal object through a callback; the live VAO still owns it.  Only
      * nullify the pointer so batch replay doesn't reference the live VAO's

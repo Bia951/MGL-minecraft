@@ -120,7 +120,7 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
         return false;
     }
 
-    vao = mglRendererGetValidatedVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     if (!vao) {
         NSLog(@"MGL VBIND skip: vao nil/invalid");
         return false;
@@ -4312,12 +4312,13 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
 
     /* VAO */
     uint32_t vaoName = key->vao_name;
-    if (vaoName != (glm_ctx->state.vao ? glm_ctx->state.vao->name : 0)) {
+    if (vaoName != glm_ctx->state.var.vertex_array_binding) {
         VertexArray *vaoInst = NULL;
         if (vaoName != 0) {
             vaoInst = (VertexArray *)searchHashTable(&glm_ctx->state.vao_table, vaoName);
         }
         glm_ctx->state.vao = vaoInst;
+        glm_ctx->state.var.vertex_array_binding = vaoName;
     }
 
     /* FBO */
@@ -4383,7 +4384,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
         return;
     }
 
-    VertexArray *vao = mglRendererGetValidatedVAO(glm_ctx, "replay.batch.trace");
+    VertexArray *vao = mglCurrentVAO(glm_ctx, "replay.batch.trace");
     Framebuffer *fbo = glm_ctx->state.framebuffer;
     GLuint fboName = 0u;
     if (fbo &&
@@ -6894,7 +6895,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     }
 
     uint64_t lastVertex = firstVertex + vertexCount - 1u;
-    VertexArray *vao = mglRendererGetValidatedVAO(drawCtx, "drawArrays.vboRange");
+    VertexArray *vao = mglCurrentVAO(drawCtx, "drawArrays.vboRange");
     if (!vao) {
         NSLog(@"MGL DRAWARRAYS BLOCK call=%llu reason=invalid_vao mode=0x%x first=%d count=%d",
               (unsigned long long)drawCall, (unsigned)mode, (int)first, (int)count);
@@ -7422,7 +7423,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     if (!ctx || !_currentRenderEncoder) {
         return;
     }
-    VertexArray *vao = mglRendererGetValidatedVAO(ctx, "bindCullDistanceEmu");
+    VertexArray *vao = mglCurrentVAO(ctx, "bindCullDistanceEmu");
     if (!vao) {
         return;
     }
@@ -7676,7 +7677,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     Program *activeProgram = mglResolveProgramForStageFromState(ctx, _VERTEX_SHADER);
     BOOL traceLogDraw = mglProgramNeedsTraceLog(activeProgram);
     if (traceLogDraw) {
-        VertexArray *drawVAO = mglRendererGetValidatedVAO(ctx, "drawArrays.trace");
+        VertexArray *drawVAO = mglCurrentVAO(ctx, "drawArrays.trace");
         mglTraceLog("DRAW_ARRAYS_BEGIN call=%llu program=%u mode=0x%x first=%d count=%d fbo=%u vao=%p enabled=0x%x viewport=%d,%d,%d,%d scissor(test=%d box=%d,%d,%d,%d) drawBuf=0x%x readBuf=0x%x colorMask=%d%d%d%d depth(test=%d write=%d func=0x%x) blend=%d cull=%d cullFace=0x%x frontFace=0x%x",
                     (unsigned long long)drawCall,
                     activeProgram ? (unsigned)activeProgram->name : (unsigned)mglCurrentRenderProgramKey(ctx),
@@ -8114,7 +8115,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     drawProgram = activeProgram ? activeProgram : (drawFragmentProgram ? drawFragmentProgram : drawVertexProgram);
     BOOL traceLogDraw = mglProgramNeedsTraceLog(drawProgram);
     if (traceLogDraw && ctx) {
-        VertexArray *drawVAO = mglRendererGetValidatedVAO(ctx, "drawElements.trace");
+        VertexArray *drawVAO = mglCurrentVAO(ctx, "drawElements.trace");
         mglTraceLog("DRAW_ELEMENTS_BEGIN call=%llu program=%u mode=0x%x count=%d type=0x%x indices=%p fbo=%u vao=%p enabled=0x%x viewport=%d,%d,%d,%d scissor(test=%d box=%d,%d,%d,%d) drawBuf=0x%x readBuf=0x%x colorMask=%d%d%d%d depth(test=%d write=%d func=0x%x) blend=%d cull=%d cullFace=0x%x frontFace=0x%x",
                     (unsigned long long)drawCall,
                     (unsigned)activeProgramName,
@@ -8167,7 +8168,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     [self applyPolygonOffsetForDrawMode:mode];
 
     if (ctx && activeProgramName != 0u) {
-        VertexArray *validVAO = mglRendererGetValidatedVAO(ctx, "drawElements.enabledMask");
+        VertexArray *validVAO = mglCurrentVAO(ctx, "drawElements.enabledMask");
         GLuint enabledAttribMask = validVAO ? validVAO->enabled_attribs : 0u;
         mglObserveProgramDrawForFocus(activeProgramName, count, enabledAttribMask);
 
@@ -8456,7 +8457,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                                minIndex:(uint32_t)minIndexForDraw
                                maxIndex:(uint32_t)maxIndexForDraw
 {
-    VertexArray *vao = mglRendererGetValidatedVAO(ctx, __FUNCTION__);
+    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
     if (vao) {
         GLuint maxAttribs = MAX_ATTRIBS;
 

@@ -66,7 +66,6 @@ BOOL mglRendererPointerInHashTable(HashTable *table, const void *ptr);
 Program *mglResolveProgramForStageFromState(GLMContext ctx, int stage);
 void mglNormalizePipelineDepthStencilFormats(MTLRenderPipelineDescriptor *desc,
                                              const char *label);
-VertexArray *mglRendererGetValidatedVAO(GLMContext ctx, const char *where);
 
 /* Render-pass logging / validation helpers. */
 void mglLogLoopHeartbeat(const char *tag,

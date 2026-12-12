@@ -55,44 +55,32 @@ static void mglInitVertexArrayDefaults(VertexArray *vao)
     }
 }
 
-static VertexArray *mglGetSafeCurrentVAO(GLMContext ctx, const char *func_name)
+VertexArray *mglCurrentVAO(GLMContext ctx, const char *caller)
 {
-    VertexArray *vao;
+    if (!ctx) return NULL;
+    VertexArray *vao = STATE(vao);
+    GLuint name = STATE_VAR(vertex_array_binding);
+    if (!vao && !name) return NULL;
 
-    if (!ctx)
-        return NULL;
-
-    vao = ctx->state.vao;
-    if (!vao)
-        return NULL;
-
-    if (!mglObjectPointerLooksPlausible(vao) ||
-        !mglHashTableContainsData(&STATE(vao_table), vao) ||
-        !mglPointerRangeIsReadable(vao, sizeof(*vao)))
-    {
-        fprintf(stderr, "MGL VAO INVALID in %s vao=%p (not found in sane vao_table)\n",
-                func_name, (void *)vao);
-        ctx->state.vao = NULL;
-        ctx->state.buffers[_ELEMENT_ARRAY_BUFFER] = ctx->state.default_vao_element_array_buffer;
-        ctx->state.var.element_array_buffer_binding =
-            ctx->state.default_vao_element_array_buffer ? ctx->state.default_vao_element_array_buffer->name : 0;
-        STATE(dirty_bits) |= DIRTY_VAO;
-        return NULL;
+    /* Check ownership before dereferencing. Only the active batch owns
+     * the replay copy, and VAO 0 never belongs to the named object table. */
+    if (vao && vao != ctx->trusted_replay_vao && vao != ctx->default_vao) {
+        HashTable *table = &STATE(vao_table);
+        if (vao != ctx->validated_vao ||
+            table->deletion_generation != ctx->validated_vao_generation) {
+            if (!name || searchHashTable(table, name) != vao) goto invalid;
+            ctx->validated_vao = vao;
+            ctx->validated_vao_generation = table->deletion_generation;
+        }
     }
+    if (vao && vao->magic == MGL_VAO_MAGIC && vao->name == name)
+        return vao;
 
-    if (vao->magic != MGL_VAO_MAGIC)
-    {
-        fprintf(stderr, "MGL VAO INVALID in %s vao=%p magic=0x%x\n",
-                func_name, (void *)vao, vao->magic);
-        ctx->state.vao = NULL;
-        ctx->state.buffers[_ELEMENT_ARRAY_BUFFER] = ctx->state.default_vao_element_array_buffer;
-        ctx->state.var.element_array_buffer_binding =
-            ctx->state.default_vao_element_array_buffer ? ctx->state.default_vao_element_array_buffer->name : 0;
-        STATE(dirty_bits) |= DIRTY_VAO;
-        return NULL;
-    }
-
-    return vao;
+invalid:
+    fprintf(stderr, "MGL: invalid VAO binding in %s (name=%u, ptr=%p)\n",
+            caller, name, (void *)vao);
+    mglDispatchError(ctx, caller, GL_INVALID_OPERATION);
+    return NULL;
 }
 
 GLsizei typeSize(GLenum type)
@@ -160,6 +148,18 @@ VertexArray *newVAO(GLMContext ctx, GLuint vao)
     return ptr;
 }
 
+VertexArray *mglGetOrCreateDefaultVAO(GLMContext ctx)
+{
+    if (!ctx->default_vao)
+        ctx->default_vao = newVAO(ctx, 0);
+    VertexArray *vao = ctx->default_vao;
+    if (!vao) return NULL;
+    ERROR_CHECK_RETURN_VALUE(vao->magic == MGL_VAO_MAGIC && vao->name == 0,
+                             GL_INVALID_OPERATION, NULL);
+    vao->element_array.buffer = STATE(default_vao_element_array_buffer);
+    return vao;
+}
+
 VertexArray *getVAO(GLMContext ctx, GLuint vao)
 {
     return (VertexArray *)searchHashTable(&STATE(vao_table), vao);
@@ -207,12 +207,14 @@ void mglBindVertexArray(GLMContext ctx, GLuint array)
     else
     {
         ptr = getVAO(ctx, array);
-        ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(ptr && ptr->name == array && ptr->magic == MGL_VAO_MAGIC,
+                           GL_INVALID_OPERATION);
     }
 
-    if (STATE(vao) != ptr)
+    if (STATE(vao) != ptr || STATE_VAR(vertex_array_binding) != array)
     {
         STATE(vao) = ptr;
+        STATE_VAR(vertex_array_binding) = array;
         // GL_ELEMENT_ARRAY_BUFFER binding is VAO state. Keep the legacy state slot
         // synchronized with the newly bound VAO for existing code paths.
         if (ptr)
@@ -270,7 +272,7 @@ void mglDeleteVertexArrays(GLMContext ctx, GLsizei n, const GLuint *arrays)
                     mglBindVertexArray(ctx, 0);
                 }
 
-                // delete any mtl_data
+                if (ctx->validated_vao == ptr) ctx->validated_vao = NULL;
                 ptr->magic = 0;
             }
 
@@ -291,10 +293,12 @@ void mglGetVertexAttribdv(GLMContext ctx, GLuint index, GLenum pname, GLdouble *
     VertexArray *vao;
     Buffer *buf;
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
     (void)vao;
 
+    ERROR_CHECK_RETURN(index < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(params, GL_INVALID_VALUE);
     /* For binding-related queries with index >= MAX_ATTRIBS, treat the index
      * as a direct binding point and return the binding's state.  This allows
      * glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, ...) to
@@ -496,7 +500,7 @@ void setVertexAttrib(GLMContext ctx,
         stride = genStrideFromTypeSize(type, size);
 
     ERROR_CHECK_RETURN(stride, GL_INVALID_ENUM);
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
     array_buffer = STATE(buffers[_ARRAY_BUFFER]);
     ERROR_CHECK_RETURN(array_buffer, GL_INVALID_OPERATION);
@@ -551,7 +555,7 @@ void mglVertexAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum typ
         return;
     }
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
     (void)vao;
 
@@ -598,7 +602,7 @@ void mglVertexAttribIPointer(GLMContext ctx, GLuint index, GLint size, GLenum ty
 
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
 
     ERROR_CHECK_RETURN(stride >= 0, GL_INVALID_VALUE);
@@ -640,7 +644,7 @@ void mglVertexAttribLPointer(GLMContext ctx, GLuint index, GLint size, GLenum ty
 
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
 
     ERROR_CHECK_RETURN(stride >= 0, GL_INVALID_VALUE);
@@ -674,7 +678,7 @@ void mglGetVertexAttribPointerv(GLMContext ctx, GLuint index, GLenum pname, void
 
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
 
     switch(pname)
@@ -752,7 +756,7 @@ void mglEnableVertexAttribArray(GLMContext ctx, GLuint index)
 {
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    VertexArray *vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
 
     if ((vao->enabled_attribs & (0x1 << index)) != 0)
@@ -770,7 +774,7 @@ void mglDisableVertexAttribArray(GLMContext ctx, GLuint index)
 {
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    VertexArray *vao = mglGetSafeCurrentVAO(ctx, __FUNCTION__);
+    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
     ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
 
     if ((vao->enabled_attribs & (0x1 << index)) == 0)
@@ -867,7 +871,7 @@ void mglVertexAttribBinding(GLMContext ctx, GLuint attribindex, GLuint bindingin
 {
     VertexArray *ptr;
 
-    ptr = ctx->state.vao;
+    ptr = mglCurrentVAO(ctx, __func__);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
@@ -945,7 +949,7 @@ void mglVertexAttribFormat(GLMContext ctx, GLuint attribindex, GLint size, GLenu
 {
     VertexArray *ptr;
 
-    ptr = ctx->state.vao;
+    ptr = mglCurrentVAO(ctx, __func__);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
@@ -1018,7 +1022,7 @@ void mglVertexAttribIFormat(GLMContext ctx, GLuint attribindex, GLint size, GLen
 {
     VertexArray *ptr;
 
-    ptr = ctx->state.vao;
+    ptr = mglCurrentVAO(ctx, __func__);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
@@ -1081,7 +1085,7 @@ void mglVertexAttribLFormat(GLMContext ctx, GLuint attribindex, GLint size, GLen
 {
     VertexArray *ptr;
 
-    ptr = ctx->state.vao;
+    ptr = mglCurrentVAO(ctx, __func__);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
@@ -1103,7 +1107,7 @@ void mglVertexAttribDivisor(GLMContext ctx, GLuint index, GLuint divisor)
 {
     VertexArray *ptr;
 
-    ptr = ctx->state.vao;
+    ptr = mglCurrentVAO(ctx, __func__);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
@@ -1149,7 +1153,7 @@ void mglVertexBindingDivisor(GLMContext ctx, GLuint bindingindex, GLuint divisor
 {
     VertexArray *ptr;
 
-    ptr = ctx->state.vao;
+    ptr = mglCurrentVAO(ctx, __func__);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
@@ -1225,7 +1229,7 @@ void mglGetVertexArrayIndexediv(GLMContext ctx, GLuint vaobj, GLuint index, GLen
         case GL_VERTEX_BINDING_OFFSET:
         case GL_VERTEX_BINDING_STRIDE:
         case GL_VERTEX_BINDING_DIVISOR:
-            if (index >= MAX_ATTRIBS) {
+            if (index >= MGL_MAX_VERTEX_ATTRIB_BINDINGS) {
                 ERROR_RETURN(GL_INVALID_VALUE);
                 return;
             }
@@ -1320,7 +1324,7 @@ void mglGetVertexArrayIndexed64iv(GLMContext ctx, GLuint vaobj, GLuint index, GL
             ERROR_RETURN(GL_INVALID_OPERATION);
             return;
         }
-        if (index >= MAX_ATTRIBS) {
+        if (index >= MGL_MAX_VERTEX_ATTRIB_BINDINGS) {
             ERROR_RETURN(GL_INVALID_VALUE);
             return;
         }
