@@ -219,6 +219,10 @@ static inline int mglSampleFlipResourceIndex(Program *program, const SpirvResour
     return -1;
 }
 
+@interface MGLRenderer (Draw)
+- (void)restoreStateFromKey:(const MGLStateKey *)key context:(GLMContext)glm_ctx;
+@end
+
 @interface MGLRenderer (TextureBindings)
 - (bool)bindTexturesToCurrentRenderEncoder;
 @end

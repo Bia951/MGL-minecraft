@@ -83,6 +83,19 @@ invalid:
     return NULL;
 }
 
+/* Core profile vertex-array commands require a nonzero named VAO. A draw may
+ * materialize the compatibility VAO 0 in state.vao, so test the binding name
+ * rather than the cached pointer before exposing it to API entry points. */
+static VertexArray *mglCurrentCoreVAO(GLMContext ctx, const char *caller)
+{
+    if (!ctx) return NULL;
+    if (!STATE_VAR(vertex_array_binding)) {
+        mglDispatchError(ctx, caller, GL_INVALID_OPERATION);
+        return NULL;
+    }
+    return mglCurrentVAO(ctx, caller);
+}
+
 GLsizei typeSize(GLenum type)
 {
     switch(type)
@@ -288,17 +301,22 @@ GLboolean mglIsVertexArray(GLMContext ctx, GLuint array)
     return isVAO(ctx, array);
 }
 
-void mglGetVertexAttribdv(GLMContext ctx, GLuint index, GLenum pname, GLdouble *params)
+static bool getVertexAttrib(GLMContext ctx, GLuint index, GLenum pname, GLdouble *params)
 {
     VertexArray *vao;
     Buffer *buf;
 
-    vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
-    (void)vao;
+    if (pname == GL_CURRENT_VERTEX_ATTRIB) {
+        ERROR_CHECK_RETURN_VALUE(index < MAX_ATTRIBS, GL_INVALID_VALUE, false);
+        for (int i = 0; i < 4; ++i)
+            params[i] = ctx->state.current_vertex_attrib[index].d[i];
+        return true;
+    }
+    vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return false;
 
-    ERROR_CHECK_RETURN(index < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE);
-    ERROR_CHECK_RETURN(params, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN_VALUE(index < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE, false);
+
     /* For binding-related queries with index >= MAX_ATTRIBS, treat the index
      * as a direct binding point and return the binding's state.  This allows
      * glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, ...) to
@@ -318,10 +336,9 @@ void mglGetVertexAttribdv(GLMContext ctx, GLuint index, GLenum pname, GLdouble *
                 *params = index;
                 break;
             default:
-                ERROR_RETURN(GL_INVALID_VALUE);
-                break;
+                ERROR_RETURN_VALUE(GL_INVALID_VALUE, false);
         }
-        return;
+        return true;
     }
 
     buf = vao->attrib[index].buffer;
@@ -396,90 +413,32 @@ void mglGetVertexAttribdv(GLMContext ctx, GLuint index, GLenum pname, GLdouble *
             *params = vao->attrib[index].relativeoffset;
             break;
 
-        case GL_CURRENT_VERTEX_ATTRIB:
-            for (int i = 0; i < 4; i++)
-                params[i] = ctx->state.current_vertex_attrib[index].d[i];
-            break;
-
         default:
-            ERROR_RETURN(GL_INVALID_ENUM);
+            ERROR_RETURN_VALUE(GL_INVALID_ENUM, false);
     }
+    return true;
+}
+
+void mglGetVertexAttribdv(GLMContext ctx, GLuint index, GLenum pname, GLdouble *params)
+{
+    ERROR_CHECK_RETURN(params, GL_INVALID_VALUE);
+    getVertexAttrib(ctx, index, pname, params);
 }
 
 void mglGetVertexAttribiv(GLMContext ctx, GLuint index, GLenum pname, GLint *params)
 {
-    double dparams[4];
-
-    if (pname != GL_CURRENT_VERTEX_ATTRIB)
-    {
-        ERROR_CHECK_RETURN(ctx->state.vao, GL_INVALID_OPERATION);
-    }
-
-    /* Binding-related queries (GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,
-     * GL_VERTEX_ATTRIB_ARRAY_DIVISOR, GL_VERTEX_ATTRIB_BINDING) accept index
-     * up to MAX_VERTEX_ATTRIB_BINDINGS, since binding points are independent
-     * of vertex attributes.  Other queries require index < MAX_ATTRIBS. */
-    if (pname == GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING ||
-        pname == GL_VERTEX_ATTRIB_ARRAY_DIVISOR ||
-        pname == GL_VERTEX_ATTRIB_BINDING)
-    {
-        ERROR_CHECK_RETURN(index < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE);
-    }
-    else
-    {
-        ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
-    }
-
-    if (params == NULL)
-        return;
-
-    mglGetVertexAttribdv(ctx, index, pname, dparams);
-
-    if (pname == GL_CURRENT_VERTEX_ATTRIB)
-    {
-        for(int i=0; i<4; i++)
-            params[i] = (GLint)dparams[i];
-    }
-    else
-    {
-        *params = (GLint)dparams[0];
-    }
+    GLdouble values[4];
+    if (!params || !getVertexAttrib(ctx, index, pname, values)) return;
+    for (int i = 0; i < (pname == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1); ++i)
+        params[i] = (GLint)values[i];
 }
 
 void mglGetVertexAttribfv(GLMContext ctx, GLuint index, GLenum pname, GLfloat *params)
 {
-    double dparams[4];
-
-    if (pname != GL_CURRENT_VERTEX_ATTRIB)
-    {
-        ERROR_CHECK_RETURN(ctx->state.vao, GL_INVALID_OPERATION);
-    }
-
-    if (pname == GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING ||
-        pname == GL_VERTEX_ATTRIB_ARRAY_DIVISOR ||
-        pname == GL_VERTEX_ATTRIB_BINDING)
-    {
-        ERROR_CHECK_RETURN(index < MGL_MAX_VERTEX_ATTRIB_BINDINGS, GL_INVALID_VALUE);
-    }
-    else
-    {
-        ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
-    }
-
-    if (params == NULL)
-        return;
-
-    mglGetVertexAttribdv(ctx, index, pname, dparams);
-
-    if (pname == GL_CURRENT_VERTEX_ATTRIB)
-    {
-        for(int i=0; i<4; i++)
-            params[i] = (GLfloat)dparams[i];
-    }
-    else
-    {
-        *params = (GLfloat)dparams[0];
-    }
+    GLdouble values[4];
+    if (!params || !getVertexAttrib(ctx, index, pname, values)) return;
+    for (int i = 0; i < (pname == GL_CURRENT_VERTEX_ATTRIB ? 4 : 1); ++i)
+        params[i] = (GLfloat)values[i];
 }
 
 void setVertexAttrib(GLMContext ctx,
@@ -500,8 +459,8 @@ void setVertexAttrib(GLMContext ctx,
         stride = genStrideFromTypeSize(type, size);
 
     ERROR_CHECK_RETURN(stride, GL_INVALID_ENUM);
-    vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
     array_buffer = STATE(buffers[_ARRAY_BUFFER]);
     ERROR_CHECK_RETURN(array_buffer, GL_INVALID_OPERATION);
     relativeoffset = (GLubyte *)pointer - (GLubyte *)NULL;
@@ -555,8 +514,8 @@ void mglVertexAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum typ
         return;
     }
 
-    vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
     (void)vao;
 
     ERROR_CHECK_RETURN(stride >= 0, GL_INVALID_VALUE);
@@ -602,8 +561,8 @@ void mglVertexAttribIPointer(GLMContext ctx, GLuint index, GLint size, GLenum ty
 
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
 
     ERROR_CHECK_RETURN(stride >= 0, GL_INVALID_VALUE);
 
@@ -644,8 +603,8 @@ void mglVertexAttribLPointer(GLMContext ctx, GLuint index, GLint size, GLenum ty
 
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
 
     ERROR_CHECK_RETURN(stride >= 0, GL_INVALID_VALUE);
 
@@ -678,8 +637,8 @@ void mglGetVertexAttribPointerv(GLMContext ctx, GLuint index, GLenum pname, void
 
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
 
     switch(pname)
     {
@@ -756,8 +715,8 @@ void mglEnableVertexAttribArray(GLMContext ctx, GLuint index)
 {
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    VertexArray *vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
 
     if ((vao->enabled_attribs & (0x1 << index)) != 0)
         return;
@@ -774,8 +733,8 @@ void mglDisableVertexAttribArray(GLMContext ctx, GLuint index)
 {
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
-    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
-    ERROR_CHECK_RETURN(vao, GL_INVALID_OPERATION);
+    VertexArray *vao = mglCurrentCoreVAO(ctx, __FUNCTION__);
+    if (!vao) return;
 
     if ((vao->enabled_attribs & (0x1 << index)) == 0)
         return;
@@ -871,9 +830,8 @@ void mglVertexAttribBinding(GLMContext ctx, GLuint attribindex, GLuint bindingin
 {
     VertexArray *ptr;
 
-    ptr = mglCurrentVAO(ctx, __func__);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
+    ptr = mglCurrentCoreVAO(ctx, __func__);
+    if (!ptr) return;
 
     setVertexBindingIndex(ctx, ptr, attribindex, bindingindex);
 }
@@ -949,9 +907,8 @@ void mglVertexAttribFormat(GLMContext ctx, GLuint attribindex, GLint size, GLenu
 {
     VertexArray *ptr;
 
-    ptr = mglCurrentVAO(ctx, __func__);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
+    ptr = mglCurrentCoreVAO(ctx, __func__);
+    if (!ptr) return;
 
     setAttribFormat(ctx, ptr, attribindex, size, type, normalized, relativeoffset);
 }
@@ -1022,9 +979,8 @@ void mglVertexAttribIFormat(GLMContext ctx, GLuint attribindex, GLint size, GLen
 {
     VertexArray *ptr;
 
-    ptr = mglCurrentVAO(ctx, __func__);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
+    ptr = mglCurrentCoreVAO(ctx, __func__);
+    if (!ptr) return;
 
     setAttribIFormat(ctx, ptr, attribindex, size, type, relativeoffset);
 }
@@ -1085,9 +1041,8 @@ void mglVertexAttribLFormat(GLMContext ctx, GLuint attribindex, GLint size, GLen
 {
     VertexArray *ptr;
 
-    ptr = mglCurrentVAO(ctx, __func__);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
+    ptr = mglCurrentCoreVAO(ctx, __func__);
+    if (!ptr) return;
 
     setAttribLFormat(ctx, ptr, attribindex, size, type, relativeoffset);
 }
@@ -1107,9 +1062,8 @@ void mglVertexAttribDivisor(GLMContext ctx, GLuint index, GLuint divisor)
 {
     VertexArray *ptr;
 
-    ptr = mglCurrentVAO(ctx, __func__);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
+    ptr = mglCurrentCoreVAO(ctx, __func__);
+    if (!ptr) return;
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
     if (ptr->attrib[index].divisor == divisor &&
@@ -1153,9 +1107,8 @@ void mglVertexBindingDivisor(GLMContext ctx, GLuint bindingindex, GLuint divisor
 {
     VertexArray *ptr;
 
-    ptr = mglCurrentVAO(ctx, __func__);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
+    ptr = mglCurrentCoreVAO(ctx, __func__);
+    if (!ptr) return;
 
     setBindingDivisor(ctx, ptr, bindingindex, divisor);
 }

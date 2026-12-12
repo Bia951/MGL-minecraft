@@ -1,6 +1,6 @@
 #define GL_GLEXT_PROTOTYPES 1
 #include <GL/glcorearb.h>
-#import "MGLRenderer.h"
+#import "MGLRenderer+Draw_Private.h"
 #import "mgl_msl_compat.h"
 #include <assert.h>
 #include "mgl_spirv_compile.h"
@@ -106,22 +106,46 @@ static void checkBindings(GLMContext ctx)
     glBindVertexArray(name);
     VertexArray *live = mglCurrentVAO(ctx, __func__);
     assert(live && live->name == name);
+    GLuint buffers[2] = {0};
+    glCreateBuffers(2, buffers);
+    const GLintptr offsets[] = {-1, 0};
+    const GLsizei strides[] = {16, 16};
+    glVertexArrayVertexBuffers(name, 0, 2, buffers, offsets, strides);
+    assert(glGetError() == GL_INVALID_VALUE && glGetError() == GL_NO_ERROR);
+    assert(!live->bindings[0].buffer && live->bindings[1].buffer->name == buffers[1]);
+    glBindVertexBuffers(MGL_MAX_VERTEX_ATTRIB_BINDINGS - 1, 2, NULL, NULL, NULL);
+    assert(glGetError() == GL_INVALID_OPERATION && glGetError() == GL_NO_ERROR);
+    glBindVertexBuffers(0, 2, NULL, NULL, NULL);
+    glDeleteBuffers(2, buffers);
     VertexArray snapshot = *live;
     ctx->trusted_replay_vao = &snapshot;
     STATE(vao) = &snapshot;
     assert(mglCurrentVAO(ctx, __func__) == &snapshot);
-    ctx->trusted_replay_vao = NULL;
+    MGLStateKey key = {.vao_name = name};
+    MGLRenderer *renderer = (__bridge MGLRenderer *)ctx->mtl_funcs.mtlObj;
+    [renderer restoreStateFromKey:&key context:ctx];
+    assert(!ctx->trusted_replay_vao && mglCurrentVAO(ctx, __func__) == live);
+    assert(glGetError() == GL_NO_ERROR);
     STATE(vao) = (VertexArray *)(uintptr_t)1;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     assert(glGetError() == GL_INVALID_OPERATION);
     assert(STATE(vao) == (VertexArray *)(uintptr_t)1 && STATE_VAR(vertex_array_binding) == name);
     STATE(vao) = live;
     live->magic = 0;
+    glVertexAttribFormat(0, 4, GL_FLOAT, GL_FALSE, 0);
+    assert(glGetError() == GL_INVALID_OPERATION && glGetError() == GL_NO_ERROR);
     assert(!mglCurrentVAO(ctx, __func__) && glGetError() == GL_INVALID_OPERATION);
     assert(STATE(vao) == live);
     live->magic = MGL_VAO_MAGIC;
     glDeleteVertexArrays(1, &name);
     assert(!STATE(vao) && !STATE_VAR(vertex_array_binding));
+    STATE(vao) = mglGetOrCreateDefaultVAO(ctx);
+    assert(STATE(vao));
+    glVertexAttribFormat(0, 4, GL_FLOAT, GL_FALSE, 0);
+    assert(glGetError() == GL_INVALID_OPERATION && glGetError() == GL_NO_ERROR);
+    glBindVertexBuffer(0, 0, 0, 16);
+    assert(glGetError() == GL_INVALID_OPERATION && glGetError() == GL_NO_ERROR);
+    STATE(vao) = NULL;
 }
 
 static void checkReflection(GLMContext ctx)

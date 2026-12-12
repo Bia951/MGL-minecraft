@@ -2582,16 +2582,11 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                                   key->program_name,
                                   key->program_pipeline_name);
 
-    /* VAO */
-    uint32_t vaoName = key->vao_name;
-    if (vaoName != glm_ctx->state.var.vertex_array_binding) {
-        VertexArray *vaoInst = NULL;
-        if (vaoName != 0) {
-            vaoInst = (VertexArray *)searchHashTable(&glm_ctx->state.vao_table, vaoName);
-        }
-        glm_ctx->state.vao = vaoInst;
-        glm_ctx->state.var.vertex_array_binding = vaoName;
-    }
+    // A snapshot and the live VAO can have the same name.
+    glm_ctx->trusted_replay_vao = NULL;
+    glm_ctx->state.var.vertex_array_binding = key->vao_name;
+    glm_ctx->state.vao = key->vao_name
+        ? searchHashTable(&glm_ctx->state.vao_table, key->vao_name) : NULL;
 
     /* FBO */
     uint32_t batchFBO = key->fbo_name;
@@ -3488,7 +3483,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         mglRestoreProgramPipelinePair(glm_ctx, glm_ctx->state.program_name,
                                      glm_ctx->state.var.program_pipeline_binding);
     } else {
-        glm_ctx->trusted_replay_vao = NULL;
         [self restoreStateFromKey:&batch->key context:glm_ctx];
     }
     /* Activate snapshot-based state access for sync functions.
