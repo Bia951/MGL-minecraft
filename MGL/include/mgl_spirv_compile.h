@@ -9,7 +9,7 @@
  * functions, MSL uniform buffer packing helpers, MSL patch pipeline step
  * functions, compile-state & link helpers, and the top-level non-static
  * entry points (error_callback, addShadersToProgram, parseSPIRVShaderToMetal,
- * mglCompileMSLCaptureVariant, mglProgramPipelinePerVertexCompatible).
+ * mglProgramPipelinePerVertexCompatible).
  *
  * Dependencies: glm_context.h (Program, GLMContext, SpirvResource, GL types) +
  * msl_patch_pipeline.h (MSLPatchContext) + glslang_c_interface.h
@@ -237,7 +237,6 @@ void addShadersToProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_
 char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage);
 /* Private fragment sampler variant; no GL reflection mutation. Caller frees. */
 char *mglNativeDepthMSL(GLMContext ctx, Program *program, uint64_t depth_mask, uint64_t flip_mask);
-char *mglCompileMSLCaptureVariant(GLMContext ctx, Program *ptr, int stage);
 GLboolean mglProgramPipelinePerVertexCompatible(Program *const *stage_programs);
 
 #ifdef __cplusplus

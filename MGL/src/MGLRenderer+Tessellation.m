@@ -957,17 +957,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
      * The TES kernel writes captured output fields into this buffer when
      * transform feedback is active with GL_INTERLEAVED_ATTRIBS.  The MSL
      * rewriter (mglFixMSLTesAsComputeKernel Step 6) injects the write code.
-     *
-     * TODO(gpu-xfb): General VS/GS XFB GPU capture. When
-     * spirv[_VERTEX_SHADER].msl_str_capture is non-NULL (compiled by
-     * mglCompileMSLCaptureVariant in program.c, gated on MGL_XFB_GPU_CAPTURE),
-     * build a rasterization-disabled render pipeline (or compute dispatch)
-     * that runs that capture-variant MSL and writes VS outputs to this same
-     * buffer(29). The bind logic below would then also apply to the VS path,
-     * generalized to N>0 buffers for GL_SEPARATE_ATTRIBS. Not yet wired —
-     * non-passthrough VS XFB currently falls through to the GPU render path
-     * which captures nothing (honest fail), and the CPU passthrough path in
-     * draw_buffers.c handles only true input→output copies. */
+     */
     if (tesProgram &&
         tesProgram->transform_feedback_varying_count > 0 &&
         tesProgram->transform_feedback_buffer_mode == GL_INTERLEAVED_ATTRIBS &&

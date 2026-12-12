@@ -72,7 +72,6 @@ int mglNativeTexelBufferEnabled(void)
 }
 
 static GLboolean mglAllocateVertexInputLocations(Program *program, spvc_compiler compiler);
-static GLboolean mglApplyLinkedVertexInputLocations(Program *program, spvc_compiler compiler);
 
 bool mglMSLIdentifierChar(char c)
 {
@@ -5632,168 +5631,6 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
     return str_ret;
 }
 
-/* Compile an MSL "capture" variant for GPU transform feedback.
- *
- * Re-runs the SPIRV-Cross MSL backend with output-capture options so the
- * generated vertex function writes its stage-output struct into a device
- * buffer (the XFB buffer), mirroring what the TES-as-compute-kernel path
- * does by hand in mglFixMSLTesAsComputeKernel Step 6.
- *
- * The variant is stored separately in spirv[stage].msl_str_capture; the
- * normal render-pipeline MSL (spirv[stage].msl_str) is unchanged. This is
- * groundwork only: compiling and storing the variant confirms the capture
- * options build cleanly. The renderer dispatch that would actually run this
- * variant against the XFB buffer is NOT yet wired (see the TODO(gpu-xfb)
- * marker in mglDrawArrays).
- *
- * Gated on the MGL_XFB_GPU_CAPTURE env var so the default build pays no
- * cost. Only the vertex shader (the feedback stage for VS-only programs) is
- * compiled; the existing TES path handles tessellation XFB independently.
- * Returns a malloc'd MSL string (caller frees) or NULL on failure / when the
- * gate is off.
- */
-char *mglCompileMSLCaptureVariant(GLMContext ctx, Program *ptr, int stage)
-{
-    const SpvId *spirv;
-    size_t word_count;
-    spvc_context context = NULL;
-    spvc_parsed_ir ir = NULL;
-    spvc_compiler compiler_msl = NULL;
-    spvc_compiler_options options = NULL;
-    const char *result = NULL;
-    char *str_ret = NULL;
-
-    if (!ptr || stage < 0 || stage >= _MAX_SHADER_TYPES || !ptr->shader_slots[stage]) {
-        return NULL;
-    }
-    if (stage != _VERTEX_SHADER) {
-        /* Only VS XFB is targeted by this groundwork; TES has its own path. */
-        return NULL;
-    }
-    if (ptr->transform_feedback_varying_count <= 0) {
-        return NULL;
-    }
-    if (getenv("MGL_XFB_GPU_CAPTURE") == NULL) {
-        return NULL;
-    }
-
-    spirv = ptr->spirv[stage].ir;
-    word_count = ptr->spirv[stage].size;
-    if (!spirv || word_count == 0) {
-        return NULL;
-    }
-
-    if (spvc_context_create(&context) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: spvc_context_create failed\n");
-        return NULL;
-    }
-    if (spvc_context_parse_spirv(context, spirv, word_count, &ir) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: spvc_context_parse_spirv failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-    if (spvc_context_create_compiler(context, SPVC_BACKEND_MSL, ir,
-                                     SPVC_CAPTURE_MODE_TAKE_OWNERSHIP,
-                                     &compiler_msl) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: spvc_context_create_compiler failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-    if (!mglApplyLinkedVertexInputLocations(ptr, compiler_msl)) {
-        fprintf(stderr,
-                "MGL ERROR: mglCompileMSLCaptureVariant: linked vertex input locations unavailable program=%u\n",
-                ptr->name);
-        spvc_context_destroy(context);
-        return NULL;
-    }
-
-    if (spvc_compiler_create_compiler_options(compiler_msl, &options) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: options create failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-
-    if (mglNativeTexelBufferEnabled()) {
-        spvc_bool hasStorageTexelBuffer = SPVC_FALSE;
-        spvc_result scanResult = mglSPVCFindStorageTexelBufferImage(compiler_msl,
-                                                                     &hasStorageTexelBuffer);
-        if (scanResult != SPVC_SUCCESS || hasStorageTexelBuffer) {
-            fprintf(stderr,
-                    "MGL ERROR: mglCompileMSLCaptureVariant: native texel-buffer MSL does not support storage image buffers (program=%u stage=%d scan=%d)\n",
-                    ptr ? ptr->name : 0u,
-                    stage,
-                    scanResult);
-            spvc_context_destroy(context);
-            return NULL;
-        }
-    }
-
-    /* Mirror the base MSL options set in parseSPIRVShaderToMetal so the
-     * capture variant is otherwise consistent with the render variant. */
-    (void)spvc_compiler_options_set_bool(options,
-                                         SPVC_COMPILER_OPTION_MSL_TEXTURE_1D_AS_2D,
-                                         SPVC_TRUE);
-    if (spvc_compiler_options_set_bool(options,
-                                       SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE,
-                                       mglNativeTexelBufferEnabled() ? SPVC_TRUE : SPVC_FALSE) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: set TEXTURE_BUFFER_NATIVE failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-    (void)spvc_compiler_options_set_uint(options,
-                                         SPVC_COMPILER_OPTION_MSL_VERSION,
-                                         SPVC_MAKE_MSL_VERSION(3,1,0));
-    (void)spvc_compiler_options_set_bool(options,
-                                         SPVC_COMPILER_OPTION_FIXUP_DEPTH_CONVENTION,
-                                         SPVC_TRUE);
-    (void)spvc_compiler_options_set_uint(options,
-                                         SPVC_COMPILER_OPTION_MSL_BUFFER_SIZE_BUFFER_INDEX,
-                                         MGL_BUFFER_SIZE_BUFFER_INDEX);
-
-    /* SPIRV-Cross capture-to-buffer options. These make the vertex function
-     * write its output struct to a device buffer at the index below, and
-     * disable rasterization (no fragment stage needed for XFB-only draws). */
-    if (spvc_compiler_options_set_bool(options,
-                                       SPVC_COMPILER_OPTION_MSL_CAPTURE_OUTPUT_TO_BUFFER,
-                                       SPVC_TRUE) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: set CAPTURE_OUTPUT_TO_BUFFER failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-    if (spvc_compiler_options_set_bool(options,
-                                       SPVC_COMPILER_OPTION_MSL_DISABLE_RASTERIZATION,
-                                       SPVC_TRUE) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: set DISABLE_RASTERIZATION failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-    /* Reuse the TES XFB slot convention (buffer 29) so the same bind site in
-     * MGLRenderer.m can serve both paths once the dispatch is wired. */
-    if (spvc_compiler_options_set_uint(options,
-                                       SPVC_COMPILER_OPTION_MSL_SHADER_OUTPUT_BUFFER_INDEX,
-                                       29) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: set SHADER_OUTPUT_BUFFER_INDEX failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-
-    if (spvc_compiler_install_compiler_options(compiler_msl, options) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: install options failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-
-    if (spvc_compiler_compile(compiler_msl, &result) != SPVC_SUCCESS) {
-        fprintf(stderr, "MGL Error: mglCompileMSLCaptureVariant: compile failed\n");
-        spvc_context_destroy(context);
-        return NULL;
-    }
-
-    str_ret = result ? strdup(result) : NULL;
-
-    spvc_context_destroy(context);
-    return str_ret;
-}
 void clearStageCompileState(Program *pptr, int stage)
 {
     pptr->spirv[stage].packed_uniform_variable_id = 0;
@@ -5810,10 +5647,6 @@ void clearStageCompileState(Program *pptr, int stage)
     if (pptr->spirv[stage].msl_str) {
         free(pptr->spirv[stage].msl_str);
         pptr->spirv[stage].msl_str = NULL;
-    }
-    if (pptr->spirv[stage].msl_str_capture) {
-        free(pptr->spirv[stage].msl_str_capture);
-        pptr->spirv[stage].msl_str_capture = NULL;
     }
     if (pptr->spirv[stage].entry_point) {
         free(pptr->spirv[stage].entry_point);
@@ -6174,34 +6007,6 @@ static GLboolean mglAllocateVertexInputLocations(Program *program, spvc_compiler
     return ok;
 }
 
-static GLboolean mglApplyLinkedVertexInputLocations(Program *program, spvc_compiler compiler)
-{
-    spvc_resources resources;
-    if (!program || !compiler ||
-        spvc_compiler_create_shader_resources(compiler, &resources) != SPVC_SUCCESS) return GL_FALSE;
-    const spvc_reflected_resource *inputs = NULL;
-    size_t input_count = 0;
-    if (spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STAGE_INPUT,
-                                                  &inputs, &input_count) != SPVC_SUCCESS) return GL_FALSE;
-    SpirvResourceList *linked_inputs =
-        &program->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
-    for (size_t i = 0; i < input_count; i++) {
-        if (spvc_compiler_has_decoration(compiler, inputs[i].id, SpvDecorationBuiltIn)) continue;
-        GLboolean matched = GL_FALSE;
-        for (GLuint j = 0; linked_inputs->list && j < linked_inputs->count; j++) {
-            SpirvResource *linked = &linked_inputs->list[j];
-            if (linked->name && strcmp(linked->name, inputs[i].name) == 0) {
-                spvc_compiler_set_decoration(compiler, inputs[i].id,
-                                             SpvDecorationLocation, linked->location);
-                matched = GL_TRUE;
-                break;
-            }
-        }
-        if (!matched) return GL_FALSE;
-    }
-    return GL_TRUE;
-}
-
 /* Post-process uniform names for multi-dimensional arrays.
  *
  * GL requires that for `uniform vec4 a[3][4][5]` accessed as `a[2][1][i]`,
@@ -6525,18 +6330,6 @@ bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_progra
                     stage,
                     dump_path);
         }
-    }
-
-    /* Compile the GPU transform-feedback capture variant for the vertex
-     * stage when the program has XFB varyings. Groundwork only — the
-     * renderer dispatch is not yet wired. Off by default (env-gated). */
-    if (stage == _VERTEX_SHADER && pptr->transform_feedback_varying_count > 0) {
-        char *capture_msl = mglCompileMSLCaptureVariant(ctx, pptr, stage);
-        if (capture_msl) {
-            pptr->spirv[stage].msl_str_capture = capture_msl;
-        }
-        /* Failure is non-fatal: link still succeeds; the CPU passthrough
-         * path and the existing TES path remain available. */
     }
 
     return true;

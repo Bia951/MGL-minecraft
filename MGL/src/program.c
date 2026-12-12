@@ -347,10 +347,6 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
             free(ptr->spirv[i].msl_str);
             ptr->spirv[i].msl_str = NULL;
         }
-        if (ptr->spirv[i].msl_str_capture) {
-            free(ptr->spirv[i].msl_str_capture);
-            ptr->spirv[i].msl_str_capture = NULL;
-        }
         if (ptr->spirv[i].entry_point) {
             free(ptr->spirv[i].entry_point);
             ptr->spirv[i].entry_point = NULL;

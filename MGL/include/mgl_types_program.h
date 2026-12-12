@@ -128,11 +128,6 @@ typedef struct Spirv_t {
     void *mtl_argument_aux_buffers[MGL_MAX_ARGUMENT_BUFFER_SETS];
     uint64_t argument_buffer_signatures[MGL_MAX_ARGUMENT_BUFFER_SETS];
     size_t argument_buffer_lengths[MGL_MAX_ARGUMENT_BUFFER_SETS];
-    char *msl_str_capture; /* MSL variant compiled with SPIRV-Cross output-capture
-                            * options for GPU transform feedback. NULL unless
-                            * MGL_XFB_GPU_CAPTURE is set and the stage is the
-                            * program's feedback stage. The renderer dispatch
-                            * that consumes this variant is not yet wired. */
     GLuint point_size_buffer_slot; /* Slot of _mgl_point_size_params.
                                     * UINT32_MAX selects a function constant. */
 } Spirv;
