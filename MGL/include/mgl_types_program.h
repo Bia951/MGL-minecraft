@@ -214,6 +214,7 @@ typedef struct SpirvResource_t {
     /* UBO member uniforms (only valid for SPVC_RESOURCE_TYPE_UNIFORM_BUFFER). */
     SpirvUBOMember       *ubo_members;
     GLuint                ubo_member_count;
+    GLuint                uniform_element_locations; /* includes inactive struct members */
     /* When this resource is used as a placeholder during active-uniform
      * enumeration of UBO members, this points to the specific member. */
     const SpirvUBOMember *ubo_member;

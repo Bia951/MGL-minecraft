@@ -5218,9 +5218,9 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
                 array_size = res->gl_array_size;
             }
 
-            /* Use CTS-convention location step (matrices count as 1 location)
-             * so per-element offsets match explicit_uniform_location tests. */
+            /* Keep the declared stride even when only some leaves are active. */
             GLint elem_loc_count = mglSPVCTypeLocationStep(compiler_msl, elem_type);
+            res->uniform_element_locations = (GLuint)elem_loc_count;
 
             /* For plain struct uniforms, spvc_compiler_get_active_buffer_ranges
              * returns 0 (they are not buffer-backed).  Instead, we directly

@@ -120,8 +120,6 @@ GLint mglSpvcStructMemberArrayStride(spvc_compiler compiler,
                                      spvc_type struct_type,
                                      spvc_type_id struct_type_id,
                                      unsigned member_index);
-GLint mglGLTypeLocationCount(GLuint gl_type, GLint array_size);
-GLint mglSPVCTypeLocationCount(spvc_compiler compiler, spvc_type type);
 GLint mglSPVCTypeLocationStep(spvc_compiler compiler, spvc_type type);
 
 /* ---- Group A.3: UBO Member Reflection ---- */
