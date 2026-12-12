@@ -47,7 +47,36 @@ extern "C" {
 /* === Shader stage naming === */
 const char *mglShaderStageName(int stage);
 
-/* === MSL struct size computation === */
+/* === MSL struct size & member layout computation === */
+
+typedef enum {
+    MGLMSLBaseTypeFloat = 0,
+    MGLMSLBaseTypeInt = 1,
+    MGLMSLBaseTypeUInt = 2
+} MGLMSLBaseType;
+
+typedef struct {
+    NSUInteger size;
+    NSUInteger align;
+    NSUInteger componentBytes;
+    GLuint components;
+    MGLMSLBaseType baseType;
+} MGLMSLMemberLayout;
+
+typedef struct {
+    GLuint attribute;
+    NSUInteger offset;
+    MGLMSLMemberLayout layout;
+} MGLMSLStageInput;
+
+NSUInteger mglMSLStageInputLayout(const char *msl, MGLMSLStageInput *inputs,
+                                  NSUInteger capacity, NSUInteger *count);
+
+/* Parse the leading MSL type token from a struct member declaration and
+ * populate its Metal size, alignment, component width, count, and base kind.
+ * Returns false if the leading type token is unrecognized. */
+bool mglParseMSLMemberTypeLayout(const char *memberDecl,
+                                 MGLMSLMemberLayout *outLayout);
 
 /* Compute the size of an MSL struct whose name ends with `suffix` by parsing
  * the MSL source.  Returns 0 if no matching struct is found. */

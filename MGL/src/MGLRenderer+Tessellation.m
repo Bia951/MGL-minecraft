@@ -6,21 +6,6 @@
 
 extern void mglRecordActivePrimitiveQueryDraw(GLMContext ctx, GLuint64 generated, GLuint64 written);
 
-typedef enum MGLTCSStageInBaseType_t {
-    MGLTCSStageInBaseFloat = 0,
-    MGLTCSStageInBaseInt,
-    MGLTCSStageInBaseUInt
-} MGLTCSStageInBaseType;
-
-typedef struct MGLTCSStageInMember_t {
-    GLuint attribute;
-    NSUInteger offset;
-    NSUInteger size;
-    NSUInteger componentBytes;
-    GLuint components;
-    MGLTCSStageInBaseType baseType;
-} MGLTCSStageInMember;
-
 static const uint8_t *mglRendererReadableBufferBytes(Buffer *buffer)
 {
     if (!buffer) {
@@ -38,235 +23,37 @@ static const uint8_t *mglRendererReadableBufferBytes(Buffer *buffer)
     return NULL;
 }
 
-static bool mglTCSStageInParseAttributeMarker(const char *member, GLuint *outAttribute)
-{
-    if (!member || !outAttribute) {
-        return false;
-    }
-    const char *marker = strstr(member, "/*mgl_attribute(");
-    if (marker) {
-        marker += strlen("/*mgl_attribute(");
-        char *end = NULL;
-        unsigned long value = strtoul(marker, &end, 10);
-        if (end && end != marker && value < MAX_ATTRIBS) {
-            *outAttribute = (GLuint)value;
-            return true;
-        }
-    }
-
-    const char *attr = strstr(member, "[[attribute(");
-    if (attr) {
-        attr += strlen("[[attribute(");
-        char *end = NULL;
-        unsigned long value = strtoul(attr, &end, 10);
-        if (end && end != attr && value < MAX_ATTRIBS) {
-            *outAttribute = (GLuint)value;
-            return true;
-        }
-    }
-    return false;
-}
-
-static void mglTCSStageInDescribeMember(const char *member,
-                                        NSUInteger *outSize,
-                                        NSUInteger *outAlign,
-                                        NSUInteger *outComponentBytes,
-                                        GLuint *outComponents,
-                                        MGLTCSStageInBaseType *outBaseType)
-{
-    NSUInteger memberSize = 16u;
-    NSUInteger memberAlign = 16u;
-    NSUInteger componentBytes = 4u;
-    GLuint components = 4u;
-    MGLTCSStageInBaseType baseType = MGLTCSStageInBaseFloat;
-
-    if (!member) {
-        goto done;
-    }
-
-    if (strstr(member, "uint") || strstr(member, "uchar") || strstr(member, "ushort")) {
-        baseType = MGLTCSStageInBaseUInt;
-    } else if (strstr(member, "int") || strstr(member, "char") || strstr(member, "short")) {
-        baseType = MGLTCSStageInBaseInt;
-    }
-
-    if      (strstr(member, "float4"))  { memberSize = 16; memberAlign = 16; componentBytes = 4; components = 4; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "float3"))  { memberSize = 16; memberAlign = 16; componentBytes = 4; components = 3; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "float2"))  { memberSize =  8; memberAlign =  8; componentBytes = 4; components = 2; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "float"))   { memberSize =  4; memberAlign =  4; componentBytes = 4; components = 1; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "double4")) { memberSize = 32; memberAlign = 32; componentBytes = 8; components = 4; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "double3")) { memberSize = 32; memberAlign = 32; componentBytes = 8; components = 3; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "double2")) { memberSize = 16; memberAlign = 16; componentBytes = 8; components = 2; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "double"))  { memberSize =  8; memberAlign =  8; componentBytes = 8; components = 1; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "half4"))   { memberSize =  8; memberAlign =  8; componentBytes = 2; components = 4; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "half3"))   { memberSize =  8; memberAlign =  8; componentBytes = 2; components = 3; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "half2"))   { memberSize =  4; memberAlign =  4; componentBytes = 2; components = 2; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "half"))    { memberSize =  2; memberAlign =  2; componentBytes = 2; components = 1; baseType = MGLTCSStageInBaseFloat; }
-    else if (strstr(member, "4") && (strstr(member, "int") || strstr(member, "char"))) { memberSize = 16; memberAlign = 16; componentBytes = 4; components = 4; }
-    else if (strstr(member, "3") && (strstr(member, "int") || strstr(member, "char"))) { memberSize = 16; memberAlign = 16; componentBytes = 4; components = 3; }
-    else if (strstr(member, "2") && (strstr(member, "int") || strstr(member, "char"))) { memberSize =  8; memberAlign =  8; componentBytes = 4; components = 2; }
-    else if (strstr(member, "int") || strstr(member, "uint") || strstr(member, "char") || strstr(member, "uchar")) { memberSize = 4; memberAlign = 4; componentBytes = 4; components = 1; }
-    else if (strstr(member, "short4") || strstr(member, "ushort4")) { memberSize = 8; memberAlign = 8; componentBytes = 2; components = 4; }
-    else if (strstr(member, "short3") || strstr(member, "ushort3")) { memberSize = 8; memberAlign = 8; componentBytes = 2; components = 3; }
-    else if (strstr(member, "short2") || strstr(member, "ushort2")) { memberSize = 4; memberAlign = 4; componentBytes = 2; components = 2; }
-    else if (strstr(member, "short")  || strstr(member, "ushort"))  { memberSize = 2; memberAlign = 2; componentBytes = 2; components = 1; }
-    else if (strstr(member, "bool"))   { memberSize = 1; memberAlign = 1; componentBytes = 1; components = 1; baseType = MGLTCSStageInBaseUInt; }
-
-done:
-    if (outSize) *outSize = memberSize;
-    if (outAlign) *outAlign = memberAlign;
-    if (outComponentBytes) *outComponentBytes = componentBytes;
-    if (outComponents) *outComponents = components;
-    if (outBaseType) *outBaseType = baseType;
-}
-
-static NSUInteger mglParseTCSStageInMembers(const char *msl,
-                                            MGLTCSStageInMember *members,
-                                            NSUInteger capacity,
-                                            NSUInteger *outStride)
-{
-    if (outStride) {
-        *outStride = 0u;
-    }
-    if (!msl) {
-        return 0u;
-    }
-
-    const char *cursor = msl;
-    while ((cursor = strstr(cursor, "struct ")) != NULL) {
-        cursor += 7;
-        while (*cursor == ' ' || *cursor == '\t') {
-            cursor++;
-        }
-        const char *nameStart = cursor;
-        while (*cursor && *cursor != ' ' && *cursor != '\t' &&
-               *cursor != '\n' && *cursor != '\r' && *cursor != '{') {
-            cursor++;
-        }
-        size_t nameLen = (size_t)(cursor - nameStart);
-        if (nameLen <= 3u || strncmp(nameStart + nameLen - 3u, "_in", 3u) != 0) {
-            continue;
-        }
-
-        const char *braceStart = strchr(cursor, '{');
-        if (!braceStart) {
-            continue;
-        }
-        const char *braceEnd = braceStart + 1;
-        int depth = 1;
-        while (*braceEnd && depth > 0) {
-            if (*braceEnd == '{') depth++;
-            else if (*braceEnd == '}') depth--;
-            braceEnd++;
-        }
-        if (depth != 0) {
-            continue;
-        }
-
-        NSUInteger running = 0u;
-        NSUInteger maxAlign = 1u;
-        NSUInteger memberCount = 0u;
-        const char *p = braceStart + 1;
-        while (p < braceEnd - 1) {
-            const char *semi = p;
-            while (semi < braceEnd - 1 && *semi != ';') {
-                semi++;
-            }
-            if (semi >= braceEnd - 1) {
-                break;
-            }
-
-            const char *mp = p;
-            while (mp < semi && isspace((unsigned char)*mp)) {
-                mp++;
-            }
-            size_t mlen = (size_t)(semi - mp);
-            if (mlen > 0u) {
-                char member[512];
-                if (mlen >= sizeof(member)) {
-                    mlen = sizeof(member) - 1u;
-                }
-                memcpy(member, mp, mlen);
-                member[mlen] = '\0';
-
-                NSUInteger arrayCount = 1u;
-                char *arr = strchr(member, '[');
-                if (arr) {
-                    *arr = '\0';
-                    unsigned long cnt = strtoul(arr + 1, NULL, 10);
-                    if (cnt > 0u) {
-                        arrayCount = (NSUInteger)cnt;
-                    }
-                }
-
-                NSUInteger memberSize = 0u;
-                NSUInteger memberAlign = 0u;
-                NSUInteger componentBytes = 0u;
-                GLuint components = 0u;
-                MGLTCSStageInBaseType baseType = MGLTCSStageInBaseFloat;
-                mglTCSStageInDescribeMember(member,
-                                            &memberSize,
-                                            &memberAlign,
-                                            &componentBytes,
-                                            &components,
-                                            &baseType);
-                if (memberAlign == 0u) {
-                    memberAlign = 1u;
-                }
-                if (memberAlign > maxAlign) {
-                    maxAlign = memberAlign;
-                }
-                running = (running + memberAlign - 1u) & ~(memberAlign - 1u);
-
-                GLuint attribute = 0u;
-                if (mglTCSStageInParseAttributeMarker(mp, &attribute) && memberCount < capacity) {
-                    members[memberCount].attribute = attribute;
-                    members[memberCount].offset = running;
-                    members[memberCount].size = memberSize * arrayCount;
-                    members[memberCount].componentBytes = componentBytes;
-                    members[memberCount].components = components;
-                    members[memberCount].baseType = baseType;
-                    memberCount++;
-                }
-
-                running += memberSize * arrayCount;
-            }
-            p = semi + 1;
-        }
-
-        running = (running + maxAlign - 1u) & ~(maxAlign - 1u);
-        if (outStride) {
-            *outStride = running;
-        }
-        return memberCount;
-    }
-    return 0u;
-}
-
 static void mglWriteTCSStageInComponent(uint8_t *dst,
-                                        const MGLTCSStageInMember *member,
+                                        const MGLMSLStageInput *member,
                                         NSUInteger component,
                                         double value)
 {
-    if (!dst || !member || component >= member->components) {
+    if (!dst || !member || component >= member->layout.components) {
         return;
     }
-    uint8_t *componentDst = dst + member->offset + (component * member->componentBytes);
-    switch (member->baseType) {
-        case MGLTCSStageInBaseInt: {
+    uint8_t *componentDst = dst + member->offset + (component * member->layout.componentBytes);
+    switch (member->layout.baseType) {
+        case MGLMSLBaseTypeInt: {
             int32_t v = (int32_t)value;
-            memcpy(componentDst, &v, MIN(member->componentBytes, sizeof(v)));
+            memcpy(componentDst, &v, MIN(member->layout.componentBytes, sizeof(v)));
             break;
         }
-        case MGLTCSStageInBaseUInt: {
+        case MGLMSLBaseTypeUInt: {
             uint32_t v = (value < 0.0) ? 0u : (uint32_t)value;
-            memcpy(componentDst, &v, MIN(member->componentBytes, sizeof(v)));
+            memcpy(componentDst, &v, MIN(member->layout.componentBytes, sizeof(v)));
             break;
         }
-        case MGLTCSStageInBaseFloat:
+        case MGLMSLBaseTypeFloat:
         default: {
-            float v = (float)value;
-            memcpy(componentDst, &v, MIN(member->componentBytes, sizeof(v)));
+            if (member->layout.componentBytes == 2) {
+                __fp16 v = (__fp16)value;
+                memcpy(componentDst, &v, sizeof(v));
+            } else if (member->layout.componentBytes == 8) {
+                memcpy(componentDst, &value, sizeof(value));
+            } else {
+                float v = (float)value;
+                memcpy(componentDst, &v, sizeof(v));
+            }
             break;
         }
     }
@@ -599,16 +386,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         return nil;
     }
 
-    MGLTCSStageInMember members[MAX_ATTRIBS];
+    MGLMSLStageInput members[MAX_ATTRIBS];
     memset(members, 0, sizeof(members));
-    NSUInteger tcsInStride = 0u;
-    NSUInteger memberCount = mglParseTCSStageInMembers(tcsMsl,
-                                                       members,
-                                                       MAX_ATTRIBS,
-                                                       &tcsInStride);
-    if (tcsInStride == 0u) {
-        tcsInStride = mglComputeMSLStructSizeBySuffix(tcsMsl, "_in", 3);
-    }
+    NSUInteger memberCount = 0;
+    NSUInteger tcsInStride = mglMSLStageInputLayout(tcsMsl, members, MAX_ATTRIBS, &memberCount);
     if (tcsInStride == 0u) {
         NSLog(@"MGL TESS WARNING: unable to compute TCS stage_in stride for program %u",
               (unsigned)tcsProgram->name);
@@ -690,10 +471,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
         uint8_t *dstVertex = (uint8_t *)stageInBuffer.contents + (v * tcsInStride);
         for (NSUInteger m = 0; m < memberCount; m++) {
-            const MGLTCSStageInMember *member = &members[m];
+            const MGLMSLStageInput *member = &members[m];
             if (member->attribute >= MAX_ATTRIBS ||
                 member->offset >= tcsInStride ||
-                member->size > tcsInStride - member->offset) {
+                member->layout.size > tcsInStride - member->offset) {
                 continue;
             }
 
@@ -753,7 +534,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                 }
             }
 
-            for (GLuint c = 0; c < member->components && c < 4u; c++) {
+            for (GLuint c = 0; c < member->layout.components && c < 4u; c++) {
                 mglWriteTCSStageInComponent(dstVertex, member, c, values[c]);
             }
         }

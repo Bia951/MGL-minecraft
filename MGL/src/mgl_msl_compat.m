@@ -57,9 +57,206 @@ const char *mglShaderStageName(int stage)
     }
 }
 
-/* === MSL struct size computation === */
+/* === MSL struct size & member layout computation === */
 
-NSUInteger mglComputeMSLStructSizeBySuffix(const char *msl, const char *suffix, size_t suffixLen)
+static bool mglIsMSLIdentChar(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') ||
+           c == '_';
+}
+
+bool mglParseMSLMemberTypeLayout(const char *memberDecl,
+                                 MGLMSLMemberLayout *outLayout)
+{
+    if (!memberDecl || !outLayout) {
+        return false;
+    }
+
+    const char *p = memberDecl;
+    char tok[64];
+
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            p++;
+        }
+        if (*p == '\0') {
+            return false;
+        }
+        if (strncmp(p, "metal::", 7) == 0) {
+            p += 7;
+            continue;
+        }
+        size_t len = 0;
+        while (mglIsMSLIdentChar((unsigned char)p[len])) {
+            if (len + 1 < sizeof(tok)) {
+                tok[len] = p[len];
+            }
+            len++;
+        }
+        if (len == 0 || len >= sizeof(tok)) {
+            return false;
+        }
+        tok[len] = '\0';
+        p += len;
+
+        if (strcmp(tok, "const") == 0 ||
+            strcmp(tok, "volatile") == 0 ||
+            strcmp(tok, "device") == 0 ||
+            strcmp(tok, "constant") == 0 ||
+            strcmp(tok, "thread") == 0 ||
+            strcmp(tok, "threadgroup") == 0) {
+            continue;
+        }
+        break;
+    }
+
+    char *typeName = tok;
+    bool isPacked = false;
+    if (strncmp(typeName, "packed_", 7) == 0) {
+        isPacked = true;
+        typeName += 7;
+    }
+
+    size_t tlen = strlen(typeName);
+    if (tlen == 0) {
+        return false;
+    }
+
+    /* Metal matrices are arrays of aligned column vectors. */
+    GLuint columns = 1;
+    if (tlen > 3 && typeName[tlen - 2] == 'x' &&
+        typeName[tlen - 3] >= '2' && typeName[tlen - 3] <= '4' &&
+        typeName[tlen - 1] >= '2' && typeName[tlen - 1] <= '4') {
+        columns = typeName[tlen - 3] - '0';
+        typeName[tlen - 3] = typeName[tlen - 1];
+        tlen -= 2;
+        typeName[tlen] = 0;
+    }
+    GLuint components = 1u;
+    char baseBuf[64];
+    if (tlen > 1 && typeName[tlen - 1] >= '2' && typeName[tlen - 1] <= '4') {
+        components = (GLuint)(typeName[tlen - 1] - '0');
+        memcpy(baseBuf, typeName, tlen - 1);
+        baseBuf[tlen - 1] = '\0';
+    } else {
+        memcpy(baseBuf, typeName, tlen + 1);
+    }
+
+    NSUInteger componentBytes = 0;
+    MGLMSLBaseType baseType = MGLMSLBaseTypeFloat;
+
+    if (strcmp(baseBuf, "float") == 0) {
+        componentBytes = 4; baseType = MGLMSLBaseTypeFloat;
+    } else if (strcmp(baseBuf, "half") == 0) {
+        componentBytes = 2; baseType = MGLMSLBaseTypeFloat;
+    } else if (strcmp(baseBuf, "double") == 0) {
+        componentBytes = 8; baseType = MGLMSLBaseTypeFloat;
+    } else if (strcmp(baseBuf, "int") == 0) {
+        componentBytes = 4; baseType = MGLMSLBaseTypeInt;
+    } else if (strcmp(baseBuf, "uint") == 0) {
+        componentBytes = 4; baseType = MGLMSLBaseTypeUInt;
+    } else if (strcmp(baseBuf, "short") == 0) {
+        componentBytes = 2; baseType = MGLMSLBaseTypeInt;
+    } else if (strcmp(baseBuf, "ushort") == 0) {
+        componentBytes = 2; baseType = MGLMSLBaseTypeUInt;
+    } else if (strcmp(baseBuf, "char") == 0) {
+        componentBytes = 1; baseType = MGLMSLBaseTypeInt;
+    } else if (strcmp(baseBuf, "uchar") == 0) {
+        componentBytes = 1; baseType = MGLMSLBaseTypeUInt;
+    } else if (strcmp(baseBuf, "bool") == 0) {
+        componentBytes = 1; baseType = MGLMSLBaseTypeUInt;
+    } else {
+        return false;
+    }
+
+    NSUInteger paddedComponents = (components == 3u && !isPacked) ? 4u : components;
+    if (columns > 1 && (baseType != MGLMSLBaseTypeFloat || isPacked)) return false;
+    outLayout->componentBytes = componentBytes;
+    outLayout->components = components;
+    outLayout->baseType = baseType;
+    outLayout->size = componentBytes * paddedComponents;
+    outLayout->align = isPacked ? componentBytes : outLayout->size;
+    outLayout->size *= columns;
+    return true;
+}
+
+static bool mglTCSStageInParseAttributeMarker(const char *member, GLuint *outAttribute)
+{
+    if (!member || !outAttribute) {
+        return false;
+    }
+    const char *marker = strstr(member, "/*mgl_attribute(");
+    if (marker) {
+        marker += strlen("/*mgl_attribute(");
+        char *end = NULL;
+        unsigned long value = strtoul(marker, &end, 10);
+        if (end && end != marker && value < MAX_ATTRIBS) {
+            *outAttribute = (GLuint)value;
+            return true;
+        }
+    }
+
+    const char *attr = strstr(member, "[[attribute(");
+    if (attr) {
+        attr += strlen("[[attribute(");
+        char *end = NULL;
+        unsigned long value = strtoul(attr, &end, 10);
+        if (end && end != attr && value < MAX_ATTRIBS) {
+            *outAttribute = (GLuint)value;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mglMSLArrayCount(const char **cursor, char closing, NSUInteger *count)
+{
+    const char *p = *cursor;
+    while (isspace((unsigned char)*p)) ++p;
+    if (!isdigit((unsigned char)*p)) return false;
+    char *end;
+    errno = 0;
+    unsigned long n = strtoul(p, &end, 10);
+    if (errno || !n || n > NSUIntegerMax / *count) return false;
+    while (isspace((unsigned char)*end)) ++end;
+    if (*end != closing) return false;
+    *count *= n;
+    *cursor = end + 1;
+    return true;
+}
+
+/* SPIRV-Cross emits both C arrays and nested spvUnsafeArray<T, N>. */
+static bool mglMSLMemberLayout(const char *member, MGLMSLMemberLayout *layout)
+{
+    NSUInteger count = 1;
+    const char *p = member;
+    unsigned depth = 0;
+    while (!strncmp(p, "spvUnsafeArray<", 15) || !strncmp(p, "array<", 6)) {
+        p = strchr(p, '<') + 1;
+        while (isspace((unsigned char)*p)) ++p;
+        ++depth;
+    }
+    if (!mglParseMSLMemberTypeLayout(p, layout)) return false;
+    for (unsigned i = 0; i < depth; ++i) {
+        p = strchr(p, ',');
+        if (!p) return false;
+        ++p;
+        if (!mglMSLArrayCount(&p, '>', &count)) return false;
+    }
+    while ((p = strchr(p, '[')) && p[1] != '[') {
+        ++p;
+        if (!mglMSLArrayCount(&p, ']', &count)) return false;
+    }
+    if (count > NSUIntegerMax / layout->size) return false;
+    layout->size *= count;
+    return true;
+}
+
+static NSUInteger mglMSLStructLayout(const char *msl, const char *suffix, size_t suffixLen,
+                                     MGLMSLStageInput *inputs, NSUInteger capacity,
+                                     NSUInteger *count)
 {
     if (!msl || !suffix || suffixLen == 0) return 0;
 
@@ -91,6 +288,7 @@ NSUInteger mglComputeMSLStructSizeBySuffix(const char *msl, const char *suffix, 
         }
         if (depth != 0) continue;
 
+        NSUInteger used = 0;
         NSUInteger running = 0;
         NSUInteger maxAlign = 1;
 
@@ -109,58 +307,53 @@ NSUInteger mglComputeMSLStructSizeBySuffix(const char *msl, const char *suffix, 
             if (mlen == 0) { p = semi + 1; continue; }
 
             char member[512];
-            if (mlen >= sizeof(member)) mlen = sizeof(member) - 1;
+            if (mlen >= sizeof(member)) return 0;
             memcpy(member, mp, mlen);
             member[mlen] = '\0';
 
-            NSUInteger arrayCount = 1;
-            char *arr = strchr(member, '[');
-            if (arr)
-            {
-                *arr = '\0';
-                unsigned long cnt = strtoul(arr + 1, NULL, 10);
-                if (cnt > 0) arrayCount = (NSUInteger)cnt;
+            MGLMSLMemberLayout layout;
+            if (!mglMSLMemberLayout(member, &layout)) return 0;
+            if (layout.align > maxAlign) maxAlign = layout.align;
+            if (running > NSUIntegerMax - (layout.align - 1)) return 0;
+            running = (running + layout.align - 1) & ~(layout.align - 1);
+            if (layout.size > NSUIntegerMax - running) return 0;
+
+            GLuint attribute;
+            if (inputs && mglTCSStageInParseAttributeMarker(member, &attribute)) {
+                NSUInteger stride = layout.componentBytes *
+                    (layout.components == 3 && layout.align > layout.componentBytes ? 4 : layout.components);
+                NSUInteger slots = layout.size / stride;
+                if (slots > capacity - used || slots > MAX_ATTRIBS - attribute) return 0;
+                layout.size = stride;
+                for (NSUInteger i = 0; i < slots; ++i)
+                    inputs[used++] = (MGLMSLStageInput){attribute + (GLuint)i, running + i * stride, layout};
+                running += slots * stride;
+            } else {
+                running += layout.size;
             }
-
-            NSUInteger memberSize = 0, memberAlign = 0;
-
-            if      (strstr(member, "float4"))  { memberSize = 16; memberAlign = 16; }
-            else if (strstr(member, "float3"))  { memberSize = 16; memberAlign = 16; }
-            else if (strstr(member, "float2"))  { memberSize =  8; memberAlign =  8; }
-            else if (strstr(member, "float"))   { memberSize =  4; memberAlign =  4; }
-            else if (strstr(member, "double4")) { memberSize = 32; memberAlign = 32; }
-            else if (strstr(member, "double3")) { memberSize = 32; memberAlign = 32; }
-            else if (strstr(member, "double2")) { memberSize = 16; memberAlign = 16; }
-            else if (strstr(member, "double"))  { memberSize =  8; memberAlign =  8; }
-            else if (strstr(member, "half4"))   { memberSize =  8; memberAlign =  8; }
-            else if (strstr(member, "half3"))   { memberSize =  8; memberAlign =  8; }
-            else if (strstr(member, "half2"))   { memberSize =  4; memberAlign =  4; }
-            else if (strstr(member, "half"))    { memberSize =  2; memberAlign =  2; }
-            else if (strstr(member, "4") && (strstr(member, "int") || strstr(member, "char"))) { memberSize = 16; memberAlign = 16; }
-            else if (strstr(member, "3") && (strstr(member, "int") || strstr(member, "char"))) { memberSize = 16; memberAlign = 16; }
-            else if (strstr(member, "2") && (strstr(member, "int") || strstr(member, "char"))) { memberSize =  8; memberAlign =  8; }
-            else if (strstr(member, "int") || strstr(member, "uint") || strstr(member, "char") || strstr(member, "uchar")) { memberSize = 4; memberAlign = 4; }
-            else if (strstr(member, "short4") || strstr(member, "ushort4")) { memberSize = 8; memberAlign = 8; }
-            else if (strstr(member, "short3") || strstr(member, "ushort3")) { memberSize = 8; memberAlign = 8; }
-            else if (strstr(member, "short2") || strstr(member, "ushort2")) { memberSize = 4; memberAlign = 4; }
-            else if (strstr(member, "short")  || strstr(member, "ushort"))  { memberSize = 2; memberAlign = 2; }
-            else if (strstr(member, "bool"))   { memberSize =  1; memberAlign =  1; }
-            else                                { memberSize = 16; memberAlign = 16; }
-
-            memberSize *= arrayCount;
-            if (memberAlign > maxAlign) maxAlign = memberAlign;
-
-            running = (running + memberAlign - 1) & ~(memberAlign - 1);
-            running += memberSize;
 
             p = semi + 1;
         }
 
+        if (running > NSUIntegerMax - (maxAlign - 1)) return 0;
+        if (count) *count = used;
         running = (running + maxAlign - 1) & ~(maxAlign - 1);
         return running;
     }
 
     return 0;
+}
+
+NSUInteger mglMSLStageInputLayout(const char *msl, MGLMSLStageInput *inputs,
+                                  NSUInteger capacity, NSUInteger *count)
+{
+    if (count) *count = 0;
+    return mglMSLStructLayout(msl, "_in", 3, inputs, capacity, count);
+}
+
+NSUInteger mglComputeMSLStructSizeBySuffix(const char *msl, const char *suffix, size_t suffixLen)
+{
+    return mglMSLStructLayout(msl, suffix, suffixLen, NULL, 0, NULL);
 }
 
 NSUInteger mglComputeMSLOutputStructSize(const char *msl)
