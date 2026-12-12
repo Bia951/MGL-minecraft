@@ -884,6 +884,8 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     pptr->tess_control_output_vertices = 0;
     pptr->tess_gen_point_mode = GL_FALSE;
     pptr->tess_gen_mode = 0;
+    pptr->tess_gen_spacing = 0;
+    pptr->tess_gen_vertex_order = 0;
     pptr->uses_vertex_id = GL_FALSE;
     pptr->uses_primitive_id = GL_FALSE;
     /* Invalidate MSL query cache; repopulated from the freshly generated MSL
