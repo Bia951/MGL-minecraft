@@ -245,6 +245,10 @@ GLMContext createGLMContext(GLenum format, GLenum type,
 
     /* Normalize provider limits once, including the no-CGL path. */
     GLMParams *limits = &STATE(var);
+    if (limits->viewport_bounds_range[0] >= limits->viewport_bounds_range[1]) {
+        limits->viewport_bounds_range[0] = -32768.0f;
+        limits->viewport_bounds_range[1] = 32767.0f;
+    }
     if (limits->max_texture_size <= 1024 || limits->max_texture_size > 16384)
         limits->max_texture_size = 16384;
     if (!limits->max_texture_buffer_size || limits->max_texture_buffer_size > (1u << 28))
