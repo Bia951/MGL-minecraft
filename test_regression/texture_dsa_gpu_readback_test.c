@@ -77,6 +77,77 @@ static GLuint link_compute(const char *source)
     return program;
 }
 
+static void check_unpack_conversion(void)
+{
+    // Sample the Metal backing, since a direct read can use the CPU shadow.
+    GLuint program = link_compute(
+        "#version 450 core\n"
+        "layout(local_size_x=1, local_size_y=1) in;\n"
+        "layout(binding=0) uniform sampler2D src;\n"
+        "layout(rgba8,binding=1) uniform writeonly image2D dst;\n"
+        "void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);"
+        "imageStore(dst,p,texelFetch(src,p,0));}\n");
+    if (!program) { ++failures; return; }
+    const struct { GLenum storage, format; const char *name; } cases[] = {
+        {GL_RGBA8, GL_RGBA, "direct RGBA8"},
+        {GL_RGBA8, GL_BGRA, "BGRA to RGBA8"},
+        {GL_RGB8, GL_RGBA, "RGBA to RGB8"},
+        {GL_RGB16F, GL_RGBA, "RGBA to RGB16F"},
+        {GL_RGB32F, GL_RGBA, "RGBA to RGB32F"},
+    };
+    GLuint dst, pbo;
+    glCreateBuffers(1, &pbo);
+    glCreateTextures(GL_TEXTURE_2D, 1, &dst);
+    glTextureStorage2D(dst, 1, GL_RGBA8, 3, 2);
+    glUseProgram(program);
+    glBindImageTexture(1, dst, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        GLuint src;
+        glCreateTextures(GL_TEXTURE_2D, 1, &src);
+        glTextureStorage2D(src, 1, cases[i].storage, 3, 2);
+        glBindTextureUnit(0, src);
+        GLubyte input[2][5][4] = {0};
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 1; x <= 3; ++x) {
+                int bgra = cases[i].format == GL_BGRA;
+                input[y][x][0] = bgra ? 153 : 51;
+                input[y][x][1] = 102 + 10 * i + y * 3 + x;
+                input[y][x][2] = bgra ? 51 : 153;
+                input[y][x][3] = cases[i].storage == GL_RGBA8 ? 255 : 17;
+            }
+        }
+        glNamedBufferData(pbo, sizeof(input), input, GL_STATIC_DRAW);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 5);
+        glTextureSubImage2D(src, 0, 0, 0, 3, 2, cases[i].format, GL_UNSIGNED_BYTE, (void *)4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glDispatchCompute(3, 2, 1);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        GLubyte pixels[24] = {0};
+        glGetTextureImage(dst, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+        int ok = glGetError() == GL_NO_ERROR;
+        for (int j = 0; j < 6; ++j) {
+            const GLubyte expected[] = {51, 103 + 10 * i + j, 153, 255};
+            ok &= memcmp(pixels + 4 * j, expected, 4) == 0;
+        }
+        fprintf(stderr, "[%s] PBO %s first=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL",
+                cases[i].name, pixels[0], pixels[1], pixels[2], pixels[3]);
+        failures += !ok;
+        glDeleteTextures(1, &src);
+    }
+    glUseProgram(0);
+    glDeleteProgram(program);
+    glDeleteTextures(1, &dst);
+    glDeleteBuffers(1, &pbo);
+    glCreateBuffers(1, &pbo);
+    glNamedBufferStorage(pbo, 16, NULL, 0);
+    failures += glGetError() != GL_NO_ERROR;
+    glNamedBufferData(pbo, 32, NULL, GL_STATIC_DRAW);
+    failures += glGetError() != GL_INVALID_OPERATION;
+    glDeleteBuffers(1, &pbo);
+}
+
 static int check_cube_array_mip_gpu_copy(void)
 {
     /* Write one mip and face in cube 1 on the GPU, then copy it into a
@@ -175,6 +246,7 @@ int main(void) {
     glGetTextureImage(textures[0],1,GL_RGBA,GL_UNSIGNED_BYTE,16,pixels);
     check_pixels("derived mip after GPU generation",pixels,4);
     failures += check_partial_framebuffer_copy(fbo);
+    check_unpack_conversion();
     failures += check_cube_array_mip_gpu_copy();
     glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, textures[0], 0);
     /* Resize sequence: delete an attached color texture, then replace depth

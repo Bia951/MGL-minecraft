@@ -3957,6 +3957,13 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
         if (tex->mtl_data == NULL)
             continue;
 
+        // Only blit PBO bytes when they already match both GL storage and Metal.
+        // Otherwise use the rectangle converted above, including byte swaps.
+        if (ctx->state.unpack.swap_bytes || pixel_size != storage_pixel_size ||
+            !(mglIsIdentityPackedFormat(tex->internalformat, format, type) ||
+              mglIsIdentityUncompressedFormat(tex->internalformat, format, type)) ||
+            mglTextureRequiresUploadExpansion(tex)) continue;
+
         if (src_pitch < unpack_layout.row_copy_bytes) {
             continue;
         }
@@ -4029,8 +4036,7 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 
     bool uploaded_direct = false;
     bool had_pending_texture_data_before_direct = (tex->dirty_bits & DIRTY_TEXTURE_DATA) != 0;
-    if ((!resolved_unpack_buf || lvl->metal_data_authoritative) &&
-        ctx->mtl_funcs.mtlTexSubImageBytes &&
+    if (ctx->mtl_funcs.mtlTexSubImageBytes &&
         tex->mtl_data &&
         (tex->dirty_bits & DIRTY_TEXTURE_LEVEL) == 0 &&
         upload_rect_valid) {

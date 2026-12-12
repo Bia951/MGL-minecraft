@@ -1897,7 +1897,6 @@ void mglNamedBufferData(GLMContext ctx, GLuint buffer, GLsizeiptr size, const vo
     {
         ERROR_RETURN(GL_INVALID_OPERATION);
         return;
-        return;
     }
 
     if (size < 0)
@@ -1915,7 +1914,7 @@ void mglNamedBufferData(GLMContext ctx, GLuint buffer, GLsizeiptr size, const vo
 
 
     // buffer was created via buffer storage call for immutable storage
-    if (ptr->storage_flags)
+    if (ptr->immutable_storage)
     {
         ERROR_RETURN(GL_INVALID_OPERATION);
         return;

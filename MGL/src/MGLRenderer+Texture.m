@@ -2224,122 +2224,6 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
         return;
     }
 
-    /* PBO source data is in CPU/client layout (e.g. 3 bytes/pixel for GL_RGB8).
-     * When the Metal destination has a different texel size (RGBA8 = 4, RGBA16* = 8,
-     * RGBA32* = 16), expand the PBO data into a staging buffer in Metal layout
-     * before the blit — otherwise sourceBytesPerRow (CPU pitch) mismatches the
-     * Metal texture's expected row stride and pixels shift / stripe.  The non-PBO
-     * path (mtlTexSubImageBytes) already expands; this mirrors it.  When no
-     * expansion is needed, fall through to the direct blit below. */
-    if (tex->mtl_data) {
-        id<MTLTexture> dstTexture = (__bridge id<MTLTexture>)(tex->mtl_data);
-        MTLPixelFormat dstPixelFormat = dstTexture.pixelFormat;
-        BOOL needsChannelExpand = mglTextureNeedsChannelExpansion(tex->internalformat, dstPixelFormat);
-        BOOL needsRGBA8Expand = NO;
-        if (!needsChannelExpand) {
-            needsRGBA8Expand = mglTextureInternalFormatNeedsRGBA8Expansion(tex->internalformat, dstPixelFormat);
-        }
-        if (needsChannelExpand || needsRGBA8Expand) {
-            NSUInteger dstBytesPerPixel = needsChannelExpand
-                ? ((dstPixelFormat == MTLPixelFormatRGBA16Unorm ||
-                    dstPixelFormat == MTLPixelFormatRGBA16Snorm ||
-                    dstPixelFormat == MTLPixelFormatRGBA16Float ||
-                    dstPixelFormat == MTLPixelFormatRGBA16Sint ||
-                    dstPixelFormat == MTLPixelFormatRGBA16Uint) ? 8 : 16)
-                : 4;
-            NSUInteger cpuBytesPerPixel = (tex->faces[0].levels && level < tex->num_levels &&
-                                           tex->faces[0].levels[level].width > 0u &&
-                                           tex->faces[0].levels[level].pitch > 0u)
-                ? (NSUInteger)(tex->faces[0].levels[level].pitch / tex->faces[0].levels[level].width)
-                : [self bytesPerPixelForFormat:tex->internalformat];
-            if (cpuBytesPerPixel == 0u) {
-                cpuBytesPerPixel = (NSUInteger)sizeForInternalFormat(tex->internalformat, 0, 0);
-            }
-            if (cpuBytesPerPixel > 0u && cpuBytesPerPixel != dstBytesPerPixel) {
-                NSUInteger copyHeight = MAX((NSUInteger)height, 1UL);
-                NSUInteger copyDepth = MAX((NSUInteger)depth, 1UL);
-                NSUInteger dstRowBytes = (NSUInteger)width * dstBytesPerPixel;
-                NSUInteger dstImageBytes = dstRowBytes * copyHeight;
-                size_t sourceImagePitch = src_image_size;
-                size_t minimumImagePitch = src_pitch * copyHeight;
-                if (sourceImagePitch < minimumImagePitch) {
-                    sourceImagePitch = minimumImagePitch;
-                }
-                size_t packedBytes = dstImageBytes * copyDepth;
-                if (packedBytes != 0u && packedBytes <= (512u * 1024u * 1024u)) {
-                    const uint8_t *sourceBase = (const uint8_t *)buffer.contents;
-                    NSMutableData *packedUpload = [NSMutableData dataWithLength:packedBytes];
-                    if (packedUpload && packedUpload.mutableBytes && sourceBase) {
-                        uint8_t *packedBytesPtr = (uint8_t *)packedUpload.mutableBytes;
-                        bool expandOK = true;
-                        for (NSUInteger z = 0; z < copyDepth && expandOK; z++) {
-                            size_t sliceBaseOff = src_offset + (size_t)z * sourceImagePitch;
-                            size_t lastRowOff = sliceBaseOff + (size_t)(copyHeight - 1u) * src_pitch;
-                            size_t rowBytesCpu = (NSUInteger)width * cpuBytesPerPixel;
-                            if (lastRowOff > src_size || rowBytesCpu > src_size - lastRowOff) {
-                                expandOK = false;
-                                break;
-                            }
-                            const uint8_t *sliceSrc = sourceBase + sliceBaseOff;
-                            NSUInteger expandedBPR = 0, expandedBPI = 0;
-                            uint8_t *expanded = NULL;
-                            if (needsRGBA8Expand) {
-                                expanded = mglCreateRGBA8ExpandedUpload(tex,
-                                                                        sliceSrc,
-                                                                        width,
-                                                                        copyHeight,
-                                                                        src_pitch,
-                                                                        &expandedBPR,
-                                                                        &expandedBPI);
-                            } else {
-                                expanded = mglCreateChannelExpandedUpload(tex,
-                                                                           dstPixelFormat,
-                                                                           sliceSrc,
-                                                                           width,
-                                                                           copyHeight,
-                                                                           src_pitch,
-                                                                           &expandedBPR,
-                                                                           &expandedBPI);
-                            }
-                            if (!expanded) {
-                                expandOK = false;
-                                break;
-                            }
-                            memcpy(packedBytesPtr + (z * dstImageBytes), expanded, expandedBPI);
-                            free(expanded);
-                        }
-                        if (expandOK) {
-                            id<MTLBuffer> uploadBuffer = [_device newBufferWithBytes:packedUpload.bytes
-                                                                                length:packedBytes
-                                                                               options:MTLResourceStorageModeShared];
-                            if (uploadBuffer) {
-                                bool uploaded = [self encodeTextureBytesUpload:tex
-                                                                        source:uploadBuffer
-                                                                  sourceOffset:0
-                                                              sourceBytesPerRow:dstRowBytes
-                                                            sourceBytesPerImage:dstImageBytes
-                                                                       width:width
-                                                                      height:height
-                                                                       depth:depth
-                                                                       slice:slice
-                                                                       level:level
-                                                                     xoffset:xoffset
-                                                                     yoffset:yoffset
-                                                                     zoffset:zoffset
-                                                                      reason:"mtlTexSubImage"];
-                                if (!uploaded) {
-                                    NSLog(@"MGL ERROR: mtlTexSubImage expanded PBO upload failed (tex=%u slice=%u level=%u)",
-                                          tex->name, slice, level);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     bool uploaded = [self encodeTextureBytesUpload:tex
                                             source:buffer
                                       sourceOffset:src_offset
@@ -2355,7 +2239,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
                                            zoffset:zoffset
                                             reason:"mtlTexSubImage"];
     if (!uploaded) {
-        NSLog(@"MGL ERROR: mtlTexSubImage dedicated upload failed (tex=%u slice=%u level=%u)",
+        NSLog(@"MGL ERROR: mtlTexSubImage upload failed (tex=%u slice=%u level=%u)",
               tex->name, slice, level);
     }
 }

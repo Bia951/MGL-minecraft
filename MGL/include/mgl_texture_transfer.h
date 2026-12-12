@@ -19,6 +19,8 @@
 
 #include "glm_context.h"
 
+bool mglTextureRequiresUploadExpansion(const Texture *tex);
+
 /* ---------------------------------------------------------------------------
  * Layout descriptors shared between the pack (readback) and unpack (upload)
  * paths.  Moved here from textures.c so both textures.c and

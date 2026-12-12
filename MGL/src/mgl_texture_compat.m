@@ -24,6 +24,7 @@
  */
 
 #import "mgl_texture_compat.h"
+#include "mgl_texture_transfer.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdio.h>
@@ -433,6 +434,14 @@ bool mglTextureNeedsChannelExpansion(GLenum internalformat,
         default:
             return false;
     }
+}
+
+bool mglTextureRequiresUploadExpansion(const Texture *tex)
+{
+    id<MTLTexture> backing = (__bridge id<MTLTexture>)tex->mtl_data;
+    MTLPixelFormat format = backing.pixelFormat;
+    return mglTextureInternalFormatNeedsRGBA8Expansion(tex->internalformat, format) ||
+           mglTextureNeedsChannelExpansion(tex->internalformat, format);
 }
 
 uint8_t *mglCreateChannelExpandedUpload(Texture *tex,
