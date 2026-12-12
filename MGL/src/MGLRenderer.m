@@ -44,6 +44,7 @@
 #import "MGLRenderer_Private.h"
 #include "mgl_spirv_compile.h"
 #include "mgl_texel_buffer.h"
+#include "mgl_pixel_format.h"
 #import "MGLRenderer+ArgumentBuffer_Private.h"
 #import "mgl.h"
 #import "mgl_sampler_compat.h"
@@ -1925,11 +1926,9 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
 @interface MGLRenderer ()
 // createMTLTextureFromGLTexture: helpers
 - (id<MTLTexture>)createMTLTexelBufferTexture:(Texture *)tex;
-- (BOOL)checkTextureCompleteness:(Texture *)tex
-                          texType:(MTLTextureType)tex_type
-                         numFaces:(uint)num_faces
-             effectiveMipmapLevels:(GLuint *)outEffectiveMipmapLevels
-                 storageMipmapped:(BOOL *)outStorageMipmapped;
+- (BOOL)resolveTextureStorage:(Texture *)tex
+          effectiveMipmapLevels:(GLuint *)outEffectiveMipmapLevels
+              storageMipmapped:(BOOL *)outStorageMipmapped;
 - (void)uploadDirty3DTextureLevels:(Texture *)tex
                              metal:(id<MTLTexture>)texture
                        pixelFormat:(MTLPixelFormat)pixelFormat
@@ -5004,11 +5003,9 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
             return nil;
     }
 
-    if (![self checkTextureCompleteness:tex
-                               texType:tex_type
-                              numFaces:num_faces
-                  effectiveMipmapLevels:&effective_mipmap_levels
-                      storageMipmapped:&storageMipmapped]) {
+    if (![self resolveTextureStorage:tex
+                effectiveMipmapLevels:&effective_mipmap_levels
+                    storageMipmapped:&storageMipmapped]) {
         return nil;
     }
 
@@ -5749,148 +5746,35 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
     return bufferTexture;
 }
 
-- (BOOL)checkTextureCompleteness:(Texture *)tex
-                          texType:(MTLTextureType)tex_type
-                         numFaces:(uint)num_faces
-             effectiveMipmapLevels:(GLuint *)outEffectiveMipmapLevels
-                 storageMipmapped:(BOOL *)outStorageMipmapped
+- (BOOL)resolveTextureStorage:(Texture *)tex
+          effectiveMipmapLevels:(GLuint *)outEffectiveMipmapLevels
+              storageMipmapped:(BOOL *)outStorageMipmapped
 {
-    (void)tex_type;  /* unused: completeness does not depend on Metal texture type */
-    GLuint effective_mipmap_levels = tex->mipmap_levels;
-    BOOL storageMipmapped = NO;
-
-    uint completeness_check_faces = (tex->target == GL_TEXTURE_CUBE_MAP_ARRAY) ? 1 : num_faces;
-
-    /* Texture storage is independent from GL_TEXTURE_MAX_LEVEL.  Minecraft
-     * uses BASE/MAX_LEVEL to express temporary GpuTextureView mip windows; if
-     * those sampler parameters shrink the Metal texture allocation, later
-     * full-atlas sampling loses the higher mip levels and distant terrain
-     * reads empty/incorrect data.  Apply BASE/MAX only to completeness checks
-     * and sampled Metal views, not to the underlying storage level count. */
-
-    /* For CUBE_MAP_ARRAY, glTexImage3D stores all layer data in faces[0] with
-     * depth = 6 * num_cubes.  Faces 1-5 are never populated by createTextureLevel,
-     * so only check face 0 for completeness.  The upload code also reads from
-     * face 0 and distributes slices to Metal array layers. */
-
-    storageMipmapped = (tex->mipmap_levels > 1u) &&
-        (tex->num_levels > 1u || tex->is_render_target);
-
-    if (tex->num_levels > 1)
-    {
-        // mipmapped texture
-        if (effective_mipmap_levels == 0) {
-            effective_mipmap_levels = tex->num_levels;
-        }
-
-        if (!tex->is_render_target && tex->num_levels < effective_mipmap_levels)
-        {
-            static uint64_t s_mipmap_count_mismatch_logs = 0;
-            if (++s_mipmap_count_mismatch_logs <= 32 || (s_mipmap_count_mismatch_logs % 512) == 0) {
-                NSLog(@"MGL TEXTURE MIP COMPAT: tex=%u target=0x%x size=%ux%u num_levels=%u mipmap_levels=%u effective=%u base=%u max=%u immutable=%u isRT=%u; capping Metal mip count to uploaded levels hit=%llu",
-                      tex->name,
-                      tex->target,
-                      tex->width,
-                      tex->height,
-                      tex->num_levels,
-                      tex->mipmap_levels,
-                      effective_mipmap_levels,
-                      tex->params.base_level,
-                      tex->params.max_level,
-                      tex->immutable_storage,
-                      tex->is_render_target,
-                      (unsigned long long)s_mipmap_count_mismatch_logs);
-            }
-            effective_mipmap_levels = tex->num_levels;
-        }
-
-        /* GL texture completeness only requires levels in
-         * [base_level, min(max_level, mipmap_levels-1)] to be complete.
-         * Levels below base_level may be uninitialised and must NOT cause
-         * the texture to be rejected.  Minecraft 1.21.11 sets base_level>0
-         * on mipmap texture views (GlCommandEncoder.java). */
-        GLuint check_start = tex->params.base_level;
-        GLuint check_end = (tex->params.max_level == 1000u)
-            ? (tex->mipmap_levels > 0u ? tex->mipmap_levels - 1u : 0u)
-            : tex->params.max_level;
-        if (check_end >= tex->mipmap_levels)
-            check_end = (tex->mipmap_levels > 0u) ? tex->mipmap_levels - 1u : 0u;
-        if (check_end < check_start)
-            check_end = check_start;
-
-        /* Non-mipmap minification filters only require the base image.
-         * Keep the backing mip allocation independent of this sampling check:
-         * other levels may be rendered or exposed by a later mip window. */
-        if (tex->params.min_filter == GL_NEAREST || tex->params.min_filter == GL_LINEAR) {
-            check_end = check_start;
-        }
-
-        for(int face=0; face<completeness_check_faces; face++)
-        {
-            for (GLuint i=check_start; i<=check_end; i++)
-            {
-                // incomplete texture
-                if (tex->faces[face].levels[i].complete == false) {
-                    static uint64_t s_incomplete_mip_logs = 0;
-                    if (++s_incomplete_mip_logs <= 32 || (s_incomplete_mip_logs % 512) == 0) {
-                        NSLog(@"MGL TEXTURE INCOMPLETE: tex=%u target=0x%x face=%d level=%u incomplete num_levels=%u mipmap_levels=%u effective=%u base=%u max=%u check=[%u,%u] hit=%llu",
-                              tex->name,
-                              tex->target,
-                              face,
-                              i,
-                              tex->num_levels,
-                              tex->mipmap_levels,
-                              effective_mipmap_levels,
-                              tex->params.base_level,
-                              tex->params.max_level,
-                              check_start,
-                              check_end,
-                              (unsigned long long)s_incomplete_mip_logs);
-                    }
-                    return NO;
-                }
-            }
-        }
-
-        tex->mipmapped = true;
-    }
-    else if (tex->num_levels == 1)
-    {
-        if (!storageMipmapped) {
-            effective_mipmap_levels = 1;
-        }
-        // single level texture
-        // incomplete texture
-        for(int face=0; face<completeness_check_faces; face++)
-        {
-            if (tex->faces[face].levels[0].complete == false)
-            {
-                static uint64_t s_incomplete_base_logs = 0;
-                if (++s_incomplete_base_logs <= 32 || (s_incomplete_base_logs % 512) == 0) {
-                    NSLog(@"MGL TEXTURE INCOMPLETE: tex=%u target=0x%x face=%d base incomplete size=%ux%u hit=%llu",
-                          tex->name,
-                          tex->target,
-                          face,
-                          tex->width,
-                          tex->height,
-                          (unsigned long long)s_incomplete_base_logs);
-                }
-                return NO;
+    /* Backing storage may have holes in the GL mip chain. Rendering, image
+     * access, and readback can use a defined level regardless of sampling state. */
+    GLuint levels = MIN(tex->num_levels, tex->mipmap_levels);
+    GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
+    BOOL hasImage = NO;
+    for (GLuint face = 0; face < faces && !hasImage; ++face) {
+        const TextureLevel *images = tex->faces[face].levels;
+        for (GLuint level = 0; images && level < levels; ++level) {
+            if (images[level].complete) {
+                hasImage = YES;
+                break;
             }
         }
     }
-    else
-    {
-        NSLog(@"MGL TEXTURE ERROR: texture %u has no complete levels for Metal creation target=0x%x",
-              tex->name,
-              tex->target);
+    if (!hasImage) {
         return NO;
     }
 
+    BOOL mipmapped = tex->mipmap_levels > 1u && (levels > 1u || tex->is_render_target);
     tex->complete = true;
-
-    if (outEffectiveMipmapLevels) *outEffectiveMipmapLevels = effective_mipmap_levels;
-    if (outStorageMipmapped) *outStorageMipmapped = storageMipmapped;
+    if (levels > 1u) {
+        tex->mipmapped = true;
+    }
+    *outEffectiveMipmapLevels = mipmapped && tex->is_render_target ? tex->mipmap_levels : levels;
+    *outStorageMipmapped = mipmapped;
     return YES;
 }
 
@@ -6546,7 +6430,12 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return nil;
     }
 
-    uint32_t pixel = dataKind == MGLTextureDataKindDepth ? 0u : 0xff000000u;
+    uint32_t pixel = 0xff000000u;
+    if (dataKind == MGLTextureDataKindDepth) {
+        pixel = 0u;
+    } else if (dataKind == MGLTextureDataKindUint || dataKind == MGLTextureDataKindSint) {
+        pixel = 0x01000000u;
+    }
     MTLRegion region = textureType == MTLTextureType1D ||
                        textureType == MTLTextureType1DArray
         ? MTLRegionMake1D(0, 1)
@@ -6561,6 +6450,13 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
                        bytesPerRow:sizeof(pixel)
                      bytesPerImage:sizeof(pixel)];
         }
+    } else if (textureType == MTLTextureType3D) {
+        [texture replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+                   mipmapLevel:0
+                         slice:0
+                     withBytes:&pixel
+                   bytesPerRow:sizeof(pixel)
+                 bytesPerImage:sizeof(pixel)];
     } else if (textureType == MTLTextureType1DArray ||
                textureType == MTLTextureType2DArray) {
         [texture replaceRegion:region
@@ -6640,6 +6536,73 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
     return [self textureUnitForSampledResource:NULL metalBinding:metalBinding stage:stage];
 }
 
+/* GL 4.6 §8.17. Samplers override filtering, while the mip range and
+ * image definitions remain properties of the texture. */
+static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sampler)
+{
+    if (!tex || tex->target == GL_TEXTURE_BUFFER ||
+        tex->target == GL_TEXTURE_2D_MULTISAMPLE ||
+        tex->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY) {
+        return tex;
+    }
+
+    const TextureParameter *params = sampler ? &sampler->params : &tex->params;
+    GLenum format = tex->internalformat;
+    bool stencil = format == GL_STENCIL_INDEX || format == GL_STENCIL_INDEX1 ||
+                   format == GL_STENCIL_INDEX4 || format == GL_STENCIL_INDEX8 ||
+                   format == GL_STENCIL_INDEX16 ||
+                   (tex->params.depth_stencil_mode == GL_STENCIL_INDEX &&
+                    (format == GL_DEPTH_STENCIL || format == GL_DEPTH24_STENCIL8 ||
+                     format == GL_DEPTH32F_STENCIL8));
+    if ((stencil || mglInternalFormatIsInteger(format)) &&
+        (params->mag_filter != GL_NEAREST ||
+         (params->min_filter != GL_NEAREST && params->min_filter != GL_NEAREST_MIPMAP_NEAREST))) {
+        return NULL;
+    }
+
+    bool mipmapped = params->min_filter != GL_NEAREST && params->min_filter != GL_LINEAR;
+    if (tex->target == GL_TEXTURE_RECTANGLE && mipmapped) {
+        return NULL;
+    }
+    if (tex->immutable_storage) {
+        return tex->num_levels ? tex : NULL;
+    }
+
+    GLuint base = tex->params.base_level;
+    if (base >= tex->num_levels || !tex->faces[0].levels ||
+        (mipmapped && base > tex->params.max_level)) {
+        return NULL;
+    }
+    const TextureLevel *baseImage = &tex->faces[0].levels[base];
+    GLuint width = baseImage->width, height = baseImage->height, depth = baseImage->depth;
+    bool cube = tex->target == GL_TEXTURE_CUBE_MAP || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
+    if (!width || !height || !depth || (cube && width != height)) {
+        return NULL;
+    }
+
+    GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
+    bool halveHeight = tex->target != GL_TEXTURE_1D && tex->target != GL_TEXTURE_1D_ARRAY;
+    bool halveDepth = tex->target == GL_TEXTURE_3D;
+    for (GLuint level = base; level < tex->num_levels; ++level) {
+        for (GLuint face = 0; face < faces; ++face) {
+            const TextureLevel *images = tex->faces[face].levels;
+            if (!images || !images[level].complete || images[level].width != width ||
+                images[level].height != height || images[level].depth != depth ||
+                images[level].mtl_format != baseImage->mtl_format) {
+                return NULL;
+            }
+        }
+        if (!mipmapped || level == tex->params.max_level ||
+            (width == 1u && (!halveHeight || height == 1u) && (!halveDepth || depth == 1u))) {
+            return tex;
+        }
+        width = MAX(1u, width >> 1);
+        if (halveHeight) height = MAX(1u, height >> 1);
+        if (halveDepth) depth = MAX(1u, depth >> 1);
+    }
+    return NULL;
+}
+
 - (Texture *)textureForSampledResource:(SpirvResource *)sampledResource
                           metalBinding:(GLuint)metalBinding
                                   stage:(int)stage
@@ -6656,8 +6619,9 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return NULL;
     }
 
+    const Sampler *sampler = STATE(texture_samplers[textureUnit]);
     if (expectedType == 0) {
-        return STATE(active_textures[textureUnit]);
+        return mglTextureIfSamplingComplete(STATE(active_textures[textureUnit]), sampler);
     }
 
     int textureIndex = [self textureIndexForExpectedMetalType:expectedType];
@@ -6676,14 +6640,14 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
             }
         }
         if (typedTexture) {
-            return typedTexture;
+            return mglTextureIfSamplingComplete(typedTexture, sampler);
         }
 
         if (expectedType == MTLTextureType2D) {
             Texture *activeTexture = STATE(active_textures[textureUnit]);
             if (activeTexture &&
                 activeTexture->target == GL_TEXTURE_1D) {
-                return activeTexture;
+                return mglTextureIfSamplingComplete(activeTexture, sampler);
             }
         }
 
@@ -6731,7 +6695,7 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return NULL;
     }
 
-    return STATE(active_textures[textureUnit]);
+    return mglTextureIfSamplingComplete(STATE(active_textures[textureUnit]), sampler);
 }
 
 - (Texture *)textureForSampledBinding:(GLuint)metalBinding stage:(int)stage expectedType:(MTLTextureType)expectedType
@@ -8154,7 +8118,10 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
             if (slot >= TEXTURE_UNITS) break;
             Texture *object = [self textureForSampledResource:element ? NULL : resource
                 metalBinding:slot stage:_COMPUTE_SHADER expectedType:type];
-            if (!object) continue;
+            if (!object) {
+                sampled[slot] = [self fallbackSampledTextureForExpectedType:type dataKind:kind];
+                continue;
+            }
             RETURN_FALSE_ON_FAILURE([self bindMTLTexture:object]);
             id<MTLTexture> source = (__bridge id<MTLTexture>)object->mtl_data;
             if (!source) continue;
@@ -8372,9 +8339,20 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
                         return false;
                 }
 
+                if (!ptr && gl_texture_type == _TEXTURE && sampled[metalBinding]) {
+                    [computeCommandEncoder setTexture:sampled[metalBinding] atIndex:metalBinding];
+                    [computeCommandEncoder setSamplerState:[self fallbackSamplerState] atIndex:metalBinding];
+                    textures_to_be_mapped--;
+                    continue;
+                }
+
                 if (ptr)
                 {
-                    RETURN_FALSE_ON_FAILURE([self bindMTLTexture: ptr]);
+                    /* Sampled textures were prepared before opening the compute
+                     * encoder. Rebinding here can start a conflicting upload. */
+                    if (gl_texture_type == _IMAGE_TEXTURE) {
+                        RETURN_FALSE_ON_FAILURE([self bindMTLTexture:ptr]);
+                    }
                     if (!ptr->mtl_data) {
                         continue;
                     }
@@ -8480,7 +8458,7 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
                                                type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
                                               index:(int)resourceIndex];
             for (GLint element = 1; element < resource->gl_array_size; element++) {
-                GLuint metalSlot = resource->binding + (GLuint)element;
+                GLuint metalSlot = mglMetalResourceSlotForElement(resource, element);
                 if (metalSlot >= TEXTURE_UNITS) {
                     break;
                 }
@@ -8492,7 +8470,14 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
                                                    metalBinding:metalSlot
                                                            stage:_COMPUTE_SHADER
                                                     expectedType:expectedType];
-                if (!ptr || ![self bindMTLTexture:ptr] || !ptr->mtl_data) {
+                if (!ptr) {
+                    if (sampled[metalSlot]) {
+                        [computeCommandEncoder setTexture:sampled[metalSlot] atIndex:metalSlot];
+                        [computeCommandEncoder setSamplerState:[self fallbackSamplerState] atIndex:metalSlot];
+                    }
+                    continue;
+                }
+                if (!ptr->mtl_data) {
                     continue;
                 }
 

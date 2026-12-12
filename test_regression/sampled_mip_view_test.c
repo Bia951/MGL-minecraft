@@ -38,6 +38,61 @@ static int check(GLint base, GLint max, GLubyte expected)
     return error != GL_NO_ERROR || pixel[0] != expected;
 }
 
+static int check_incomplete_sampling(void)
+{
+    GLuint texture, sampler;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    fill_level(0, 4, 55);
+    glGenSamplers(1, &sampler);
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    int failed = 0;
+    const GLubyte expected[] = {0, 55, 0};
+    for (unsigned i = 0; i < sizeof(expected); ++i) {
+        if (i == 1) fill_level(2, 1, 133);
+        glBindSampler(0, i == 1 ? sampler : 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        GLubyte pixel[4] = {0};
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        GLenum error = glGetError();
+        failed |= error != GL_NO_ERROR || pixel[0] != expected[i] ||
+                  pixel[1] != 0 || pixel[2] != 0 || pixel[3] != 255;
+        fprintf(stderr, "incomplete mip chain sampler override=%u actual=%u expected=%u error=0x%x\n",
+                i == 1, pixel[0], expected[i], error);
+    }
+    glDeleteSamplers(1, &sampler);
+    glDeleteTextures(1, &texture);
+    return failed;
+}
+
+static int check_sparse_mip_framebuffer(void)
+{
+    GLuint texture, framebuffer;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glCreateFramebuffers(1, &framebuffer);
+    glNamedFramebufferTexture(framebuffer, GL_COLOR_ATTACHMENT0, texture, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    GLubyte pixel[4] = {0};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    GLenum error = glGetError();
+    int failed = status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR ||
+                 pixel[0] != 255 || pixel[1] != 0 || pixel[2] != 0 || pixel[3] != 255;
+    fprintf(stderr, "sparse mip FBO status=0x%x red=%u expected=255 error=0x%x\n",
+            status, pixel[0], error);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteTextures(1, &texture);
+    return failed;
+}
+
 static int check_render_target_sampling(GLuint destinationFramebuffer, GLuint vertexShader)
 {
     GLuint texture, framebuffer, sampler, program;
@@ -151,7 +206,9 @@ int main(void)
     failed |= check(1, 1, 213);
     failed |= check(1, 1, 213);
     failed |= check(0, 0, 79);
+    failed |= check_incomplete_sampling();
     failed |= check_render_target_sampling(fbo, vs);
+    failed |= check_sparse_mip_framebuffer();
     glDeleteShader(vs);
     glUseProgram(0);
     glDeleteProgram(program);

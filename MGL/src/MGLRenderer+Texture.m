@@ -3470,7 +3470,12 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     {
         for (int level=0; level<upload_level_count; level++)
         {
-            TextureLevel *uploadLevel = &tex->faces[face].levels[level];
+            const TextureLevel *levels = tex->faces[face].levels;
+            const TextureLevel *uploadLevel = levels ? &levels[level] : NULL;
+            if (!uploadLevel || !uploadLevel->complete) {
+                // Undefined mip levels have no pending upload to retry.
+                continue;
+            }
             if (!mglTextureLevelHasUploadableCPUData(uploadLevel)) {
                 static uint64_t s_skipStaleUploadLogs = 0;
                 uint64_t hit = ++s_skipStaleUploadLogs;

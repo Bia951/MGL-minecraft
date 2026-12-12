@@ -69,6 +69,21 @@ int main(void)
     check_zero_texture_upload();
     GLuint sampler, texture, ms, buffer;
     glGenSamplers(1, &sampler);
+    GLint filter = 0;
+    glGetSamplerParameteriv(sampler, GL_TEXTURE_MIN_FILTER, &filter);
+    check("default sampler min filter", filter == GL_NEAREST_MIPMAP_LINEAR);
+    glGetSamplerParameteriv(sampler, GL_TEXTURE_MAG_FILTER, &filter);
+    check("default sampler mag filter", filter == GL_LINEAR);
+    GLuint rectangle;
+    glCreateTextures(GL_TEXTURE_RECTANGLE, 1, &rectangle);
+    const GLenum wrap_axes[] = {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R};
+    for (unsigned i = 0; i < sizeof(wrap_axes) / sizeof(wrap_axes[0]); ++i) {
+        GLint wrap = 0;
+        glGetTextureParameteriv(rectangle, wrap_axes[i], &wrap);
+        check("rectangle default wrap is clamp-to-edge", wrap == GL_CLAMP_TO_EDGE);
+    }
+    error_is("default sampler and rectangle query", GL_NO_ERROR);
+    glDeleteTextures(1, &rectangle);
     glSamplerParameteri(0x7fffffffu, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     error_is("unknown sampler", GL_INVALID_OPERATION);
     check("unknown sampler not created", !glIsSampler(0x7fffffffu));

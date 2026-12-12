@@ -1679,8 +1679,11 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             MTLTextureType expectedType = [self getProgramExpectedTextureType:arrayStage
                                                                          type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
                                                                         index:(int)resourceIndex];
+            MGLTextureDataKind expectedKind = [self getProgramExpectedTextureDataKind:arrayStage
+                                                                              type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
+                                                                             index:(int)resourceIndex];
             for (GLint element = 1; element < resource->gl_array_size; element++) {
-                GLuint metalSlot = resource->binding + (GLuint)element;
+                GLuint metalSlot = mglMetalResourceSlotForElement(resource, element);
                 if (metalSlot >= TEXTURE_UNITS) {
                     break;
                 }
@@ -1708,9 +1711,13 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                         metalSampler = (__bridge id<MTLSamplerState>)(arrayTexture->params.mtl_data);
                     }
                 }
+                if (arrayTexture) {
+                    metalTexture = mglSampledTextureViewForBaseLevel(arrayTexture, metalTexture);
+                }
                 if (!metalTexture) {
                     metalTexture = [self fallbackSampledTextureForExpectedType:expectedType
-                                                                      dataKind:MGLTextureDataKindFloat];
+                                                                      dataKind:expectedKind];
+                    metalSampler = defaultSampler;
                 }
 
                 if (arrayStage == _VERTEX_SHADER) {
