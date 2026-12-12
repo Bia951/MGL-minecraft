@@ -193,6 +193,10 @@ int main(void)
     pass &= check("instanced cull distance", 0x02, 0);
     glDrawArrays(GL_POINTS, 0, 2);
     pass &= check("cull distance", 0x02, 0);
+    const GLint starts[] = {0, 1};
+    const GLsizei lengths[] = {1, 1};
+    glMultiDrawArrays(GL_POINTS, starts, lengths, 2);
+    pass &= check("multi cull distance", 0x02, 0);
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(cull);
 
