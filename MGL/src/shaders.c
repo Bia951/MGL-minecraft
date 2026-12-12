@@ -20,6 +20,7 @@
 
 #include "mgl_trace_log.h"
 #include <stdbool.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -37,612 +38,162 @@ const glslang_resource_t* glslang_default_resource(void);
 #define MGL_MAX_UBO_BINDINGS 512
 
 typedef struct {
-    char *name;
-    int binding;
-} MGLUBOBindingEntry;
+    unsigned count;
+    char names[MGL_MAX_UBO_BINDINGS][128];
+} MGLBlockBindings;
 
-typedef struct {
-    char name[128];
-    int binding;
-} MGLLocalBindingEntry;
+// UBO names retain their assignment across shader stages. SSBO assignments
+// belong to a single source and use a separate table.
+static MGLBlockBindings uniformBindings;
+static pthread_mutex_t uniformBindingLock = PTHREAD_MUTEX_INITIALIZER;
 
-static MGLUBOBindingEntry s_ubo_binding_entries[MGL_MAX_UBO_BINDINGS];
-static int s_ubo_binding_count = 0;
-/* Single-threaded access only — MGL assumes one GL context per thread.
- * If multi-threaded access is ever needed, add a module-level
- * os_unfair_lock around all reads and writes. */
-
-static int mgl_is_identifier_char(int c);
-
-static int mgl_get_or_assign_ubo_binding(const char *block_name)
+static unsigned blockBinding(MGLBlockBindings *table, const char *name)
 {
-    if (!block_name || !block_name[0]) {
-        return 0;
+    for (unsigned i = 0; i < table->count; ++i) {
+        if (!strcmp(table->names[i], name)) return i;
+    }
+    if (table->count < MGL_MAX_UBO_BINDINGS) {
+        memcpy(table->names[table->count], name, strlen(name) + 1);
+        return table->count++;
     }
 
-    for (int i = 0; i < s_ubo_binding_count; i++) {
-        if (s_ubo_binding_entries[i].name && strcmp(s_ubo_binding_entries[i].name, block_name) == 0) {
-            return s_ubo_binding_entries[i].binding;
-        }
+    unsigned hash = 2166136261u;
+    for (const char *p = name; *p; ++p) {
+        hash ^= (unsigned char)*p;
+        hash *= 16777619u;
     }
-
-    if (s_ubo_binding_count >= MGL_MAX_UBO_BINDINGS) {
-        /* Fallback: deterministic but bounded binding index */
-        unsigned hash = 2166136261u;
-        for (const char *p = block_name; *p; p++) {
-            hash ^= (unsigned char)*p;
-            hash *= 16777619u;
-        }
-        return (int)(hash % 256u);
-    }
-
-    s_ubo_binding_entries[s_ubo_binding_count].name = strdup(block_name);
-    if (!s_ubo_binding_entries[s_ubo_binding_count].name) {
-        /* strdup OOM: fall back to a deterministic hash-based binding so the
-         * program still links.  The entry slot is left unused (count not
-         * incremented) so a later retry can fill it. */
-        unsigned hash = 2166136261u;
-        for (const char *p = block_name; *p; p++) {
-            hash ^= (unsigned char)*p;
-            hash *= 16777619u;
-        }
-        return (int)(hash % 256u);
-    }
-    s_ubo_binding_entries[s_ubo_binding_count].binding = s_ubo_binding_count;
-    s_ubo_binding_count++;
-    return s_ubo_binding_entries[s_ubo_binding_count - 1].binding;
+    return hash % 256u;
 }
 
-static int mgl_get_or_assign_local_binding(MGLLocalBindingEntry *entries,
-                                           int *count,
-                                           const char *block_name)
+// Only rewrite simple layout lists. Keep expressions, comments and macros
+// intact when their contents cannot be split safely at commas.
+static bool blockLayout(char *dst, size_t capacity, const char *start, size_t length,
+                        const char *packing, unsigned binding)
 {
-    if (!entries || !count || !block_name || !block_name[0]) {
-        return 0;
-    }
-
-    for (int i = 0; i < *count; i++) {
-        if (strcmp(entries[i].name, block_name) == 0) {
-            return entries[i].binding;
+    size_t used = 0;
+    bool hasPacking = false, hasBinding = false;
+    const char *end = start + length;
+    while (start < end) {
+        while (start < end && isspace((unsigned char)*start)) ++start;
+        const char *stop = start;
+        while (stop < end && *stop != ',') {
+            if (*stop == '(' || *stop == '/') return false;
+            ++stop;
         }
-    }
-
-    if (*count >= MGL_MAX_UBO_BINDINGS) {
-        unsigned hash = 2166136261u;
-        for (const char *p = block_name; *p; p++) {
-            hash ^= (unsigned char)*p;
-            hash *= 16777619u;
+        const char *next = stop < end ? stop + 1 : end;
+        while (stop > start && isspace((unsigned char)stop[-1])) --stop;
+        size_t n = (size_t)(stop - start);
+        if (n && !(n == 6 && (!memcmp(start, "packed", 6) || !memcmp(start, "shared", 6)))) {
+            if (n == 6 && (!memcmp(start, "std140", 6) || !memcmp(start, "std430", 6)))
+                hasPacking = true;
+            if (n >= 7 && !memcmp(start, "binding", 7) &&
+                (n == 7 || start[7] == '=' || isspace((unsigned char)start[7])))
+                hasBinding = true;
+            if (n + 2 >= capacity - used) return false;
+            if (used) { dst[used++] = ','; dst[used++] = ' '; }
+            memcpy(dst + used, start, n);
+            used += n;
         }
-        return (int)(hash % 256u);
+        start = next;
     }
-
-    int binding = *count;
-    snprintf(entries[*count].name, sizeof(entries[*count].name), "%s", block_name);
-    entries[*count].binding = binding;
-    (*count)++;
-    return binding;
+    if (!hasPacking) {
+        int n = snprintf(dst + used, capacity - used, "%s%s", used ? ", " : "", packing);
+        if (n < 0 || (size_t)n >= capacity - used) return false;
+        used += (size_t)n;
+    }
+    if (!hasBinding) {
+        int n = snprintf(dst + used, capacity - used, ", binding = %u", binding);
+        if (n < 0 || (size_t)n >= capacity - used) return false;
+    } else {
+        dst[used] = 0;
+    }
+    return true;
 }
 
-/* Parse a GLSL layout qualifier list (the content between "layout(" and ")")
- * and normalize it for SPIR-V / Metal compatibility.
- *
- * - Replaces "packed" and "shared" with "std140" (SPIR-V only supports std140 / std430).
- * - Strips leading / trailing whitespace from individual qualifiers.
- * - Returns the number of characters needed to represent the normalized qualifier
- *   list (not including a NUL terminator).
- */
-static size_t mgl_normalize_layout_qualifiers(char *dst, size_t dst_capacity,
-                                               const char *qualifier_src, size_t qualifier_len,
-                                               int binding,
-                                               const char *default_layout)
+static bool patchBlockPass(char *src, size_t capacity, MGLBlockBindings *storage, bool qualified)
 {
-    char work[256];
-    char binding_str[32];
-    int binding_written = 0;
-    int layout_written = 0;
-
-    if (qualifier_len >= sizeof(work)) {
-        return 0;
-    }
-    memcpy(work, qualifier_src, qualifier_len);
-    work[qualifier_len] = '\0';
-
-    /* Build normalized qualifier list in dst. GLSL layout qualifiers are
-     * comma-separated; qualifiers such as "binding = 0" may contain spaces.
-     */
-    size_t out = 0;
-    const char *cursor = work;
-    int first = 1;
-
-    while (*cursor) {
-        /* Skip whitespace and commas between qualifiers. */
-        while (*cursor && (isspace((unsigned char)*cursor) || *cursor == ',')) {
-            cursor++;
-        }
-        if (!*cursor) {
-            break;
-        }
-
-        /* Find the end of this comma-delimited qualifier. */
-        const char *start = cursor;
-        while (*cursor && *cursor != ',') {
-            cursor++;
-        }
-        const char *end = cursor;
-        while (end > start && isspace((unsigned char)end[-1])) {
-            end--;
-        }
-        size_t tok_len = (size_t)(end - start);
-        if (tok_len == 0) {
-            continue;
-        }
-
-        /* Skip "packed" and "shared" — replace them with a supported layout later. */
-        if ((tok_len == 6 && memcmp(start, "packed", 6) == 0) ||
-            (tok_len == 6 && memcmp(start, "shared", 6) == 0)) {
-            continue;
-        }
-        if ((tok_len == 6 && memcmp(start, "std140", 6) == 0) ||
-            (tok_len == 6 && memcmp(start, "std430", 6) == 0)) {
-            layout_written = 1;
-        }
-
-        /* Preserve any existing binding qualifier and its value. */
-        if (tok_len >= 7 && memcmp(start, "binding", 7) == 0) {
-            binding_written = 1;
-            if (!first && out < dst_capacity) {
-                dst[out++] = ',';
-                dst[out++] = ' ';
-            }
-            if (out + tok_len < dst_capacity) {
-                memcpy(dst + out, start, tok_len);
-                out += tok_len;
-            }
-            first = 0;
-            continue;
-        }
-
-        if (!first && out + 2 < dst_capacity) {
-            dst[out++] = ',';
-            dst[out++] = ' ';
-        }
-
-        if (out + tok_len < dst_capacity) {
-            memcpy(dst + out, start, tok_len);
-            out += tok_len;
-        }
-        first = 0;
-    }
-
-    if (!layout_written && default_layout && default_layout[0]) {
-        size_t layout_len = strlen(default_layout);
-        if (!first && out + 2 < dst_capacity) {
-            dst[out++] = ',';
-            dst[out++] = ' ';
-        }
-        if (out + layout_len < dst_capacity) {
-            memcpy(dst + out, default_layout, layout_len);
-            out += layout_len;
-        }
-    }
-
-    /* Append our binding unless the source already had one. */
-    if (!binding_written && binding >= 0) {
-        int needed = snprintf(binding_str, sizeof(binding_str), ", binding = %d", binding);
-        if (needed > 0 && out + (size_t)needed < dst_capacity) {
-            memcpy(dst + out, binding_str, (size_t)needed);
-            out += (size_t)needed;
-        }
-    }
-
-    return out;
-}
-
-/* Scan GLSL source for "layout(...) uniform BlockName" declarations and ensure
- * each one carries a binding = N qualifier required for SPIR-V / Metal.
- * Unsupported packing modes (packed, shared) are normalized to std140.
- * Returns true if any bindings were injected (requiring version upgrade).
- */
-static bool mgl_patch_uniform_block_bindings(char *src, size_t src_capacity)
-{
-    char *cursor = src;
     bool patched = false;
-
-    if (!src || src_capacity == 0) {
-        return false;
-    }
-
-    while (*cursor) {
-        /* 1. Find "layout(". */
-        char *layout = strstr(cursor, "layout(");
-        if (!layout) {
-            break;
-        }
-
-        /* 2. Find matching ")". */
-        char *paren_open = layout + 7; /* skip "layout(" */
-        char *paren_close = strchr(paren_open, ')');
-        if (!paren_close) {
-            cursor = layout + 7;
+    const char *end = src + strlen(src);
+    const char *cursor = src;
+    const char *layout = NULL, *open = NULL, *close = NULL;
+    bool indirectLayout = false;
+    while ((cursor = mglSkipGLSLSpaceAndComments(cursor, end)) < end) {
+        const char *word;
+        size_t len;
+        if (!mglReadGLSLIdentifier(&cursor, end, &word, &len)) {
+            // A macro may expand to a layout before the storage qualifier.
+            indirectLayout = *cursor == ')';
+            layout = NULL;
+            ++cursor;
             continue;
         }
-
-        /* 3. Skip whitespace after ")" and check for "uniform". */
-        char *after_paren = paren_close + 1;
-        while (*after_paren && isspace((unsigned char)*after_paren)) {
-            after_paren++;
-        }
-        if (strncmp(after_paren, "uniform", 7) != 0) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        /* 4. Extract block name. */
-        char *name_start = after_paren + 7; /* skip "uniform" */
-        while (*name_start && isspace((unsigned char)*name_start)) {
-            name_start++;
-        }
-        if (!isalpha((unsigned char)*name_start) && *name_start != '_') {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        char block_name[128];
-        size_t bn = 0;
-        char *p = name_start;
-        while ((*p == '_' || isalnum((unsigned char)*p)) && bn + 1 < sizeof(block_name)) {
-            block_name[bn++] = *p++;
-        }
-        block_name[bn] = '\0';
-        if (bn == 0) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        char *after_name = p;
-        while (*after_name && isspace((unsigned char)*after_name)) {
-            after_name++;
-        }
-        if (*after_name != '{') {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        int binding = mgl_get_or_assign_ubo_binding(block_name);
-
-        /* 5. Normalize the layout qualifier. */
-        char normalized[256];
-        size_t qualifier_len = (size_t)(paren_close - paren_open);
-        size_t norm_len = mgl_normalize_layout_qualifiers(
-            normalized, sizeof(normalized),
-            paren_open, qualifier_len, binding, "std140");
-        if (norm_len == 0 || norm_len >= sizeof(normalized)) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        /* 6. Build the replacement: "layout(NORM) uniform " */
-        char replacement[320];
-        int repl_total = snprintf(replacement, sizeof(replacement),
-                                  "layout(%.*s) uniform ",
-                                  (int)norm_len, normalized);
-        if (repl_total < 0 || (size_t)repl_total >= sizeof(replacement)) {
-            cursor = paren_close + 1;
-            continue;
-        }
-        size_t repl_len = (size_t)repl_total;
-
-        /* 7. Compute old span length and perform the replacement. */
-        size_t old_len = (size_t)(after_paren + 7 - layout); /* "layout(...) uniform " */
-
-        if (repl_len <= old_len) {
-            /* New text is shorter or equal: in-place overwrite + space-pad. */
-            memcpy(layout, replacement, repl_len);
-            if (repl_len < old_len) {
-                memset(layout + repl_len, ' ', old_len - repl_len);
+        if (len == 6 && !memcmp(word, "layout", 6)) {
+            open = mglSkipGLSLSpaceAndComments(cursor, end);
+            if (open == end || *open != '(') continue;
+            // A previous layout may already supply a binding for this block.
+            if (layout) indirectLayout = true;
+            layout = word;
+            unsigned depth = 1;
+            cursor = open + 1;
+            while (depth && (cursor = mglSkipGLSLSpaceAndComments(cursor, end)) < end) {
+                if (*cursor == '(') ++depth;
+                if (*cursor == ')') --depth;
+                ++cursor;
             }
-            cursor = layout + old_len;
-            patched = true;
-        } else {
-            /* New text is longer: shift the tail right. */
-            size_t tail_len = strlen(layout + old_len);
-            size_t used = strlen(src);
-            size_t grow = repl_len - old_len;
-            if (used + grow + 1 >= src_capacity) {
-                /* No room to grow safely; skip this block. */
-                cursor = layout + old_len;
-                continue;
-            }
-            memmove(layout + repl_len, layout + old_len, tail_len + 1);
-            memcpy(layout, replacement, repl_len);
-            cursor = layout + repl_len;
-            patched = true;
-        }
-    }
-
-    cursor = src;
-    while (*cursor) {
-        char *uniform_kw = strstr(cursor, "uniform");
-        if (!uniform_kw) {
-            break;
-        }
-
-        int before = uniform_kw == src ? 0 : uniform_kw[-1];
-        int after = uniform_kw[7];
-        if (mgl_is_identifier_char(before) || mgl_is_identifier_char(after)) {
-            cursor = uniform_kw + 7;
+            if (depth) break;
+            close = cursor - 1;
             continue;
         }
+        bool uniform = len == 7 && !memcmp(word, "uniform", 7);
+        if (!uniform && !(len == 6 && !memcmp(word, "buffer", 6))) continue;
+        const char *prefix = layout;
+        layout = NULL;
+        if (indirectLayout || qualified != (prefix != NULL)) continue;
+        // Leave layouts separated by access qualifiers or macros untouched.
+        if (prefix && mglSkipGLSLSpaceAndComments(close + 1, end) != word) continue;
 
-        char *prev = uniform_kw;
-        while (prev > src && isspace((unsigned char)prev[-1])) {
-            prev--;
-        }
-        if (prev > src && prev[-1] == ')') {
-            cursor = uniform_kw + 7;
-            continue;
-        }
+        const char *name;
+        size_t nameLen;
+        if (!mglReadGLSLIdentifier(&cursor, end, &name, &nameLen) ||
+            nameLen >= sizeof(storage->names[0])) continue;
+        const char *brace = mglSkipGLSLSpaceAndComments(cursor, end);
+        if (brace == end || *brace != '{') continue;
 
-        char *name_start = uniform_kw + 7;
-        while (*name_start && isspace((unsigned char)*name_start)) {
-            name_start++;
-        }
-        if (!isalpha((unsigned char)*name_start) && *name_start != '_') {
-            cursor = uniform_kw + 7;
-            continue;
-        }
+        char block[128];
+        memcpy(block, name, nameLen);
+        block[nameLen] = 0;
+        if (uniform) pthread_mutex_lock(&uniformBindingLock);
+        unsigned binding = blockBinding(uniform ? &uniformBindings : storage, block);
+        if (uniform) pthread_mutex_unlock(&uniformBindingLock);
 
-        char block_name[128];
-        size_t bn = 0;
-        char *p = name_start;
-        while ((*p == '_' || isalnum((unsigned char)*p)) && bn + 1 < sizeof(block_name)) {
-            block_name[bn++] = *p++;
-        }
-        block_name[bn] = '\0';
+        char qualifiers[256], replacement[288];
+        if (!blockLayout(qualifiers, sizeof(qualifiers), prefix ? open + 1 : word,
+                         prefix ? (size_t)(close - open - 1) : 0,
+                         uniform ? "std140" : "std430", binding)) continue;
+        int n = snprintf(replacement, sizeof(replacement), "layout(%s)%s", qualifiers, prefix ? "" : " ");
+        if (n < 0 || (size_t)n >= sizeof(replacement)) continue;
 
-        char *after_name = p;
-        while (*after_name && isspace((unsigned char)*after_name)) {
-            after_name++;
-        }
-        if (*after_name != '{') {
-            cursor = uniform_kw + 7;
-            continue;
-        }
-
-        int binding = mgl_get_or_assign_ubo_binding(block_name);
-        char replacement[256];
-        int repl_total = snprintf(replacement, sizeof(replacement),
-                                  "layout(std140, binding = %d) uniform ",
-                                  binding);
-        if (repl_total < 0 || (size_t)repl_total >= sizeof(replacement)) {
-            cursor = uniform_kw + 7;
-            continue;
-        }
-
-        size_t repl_len = (size_t)repl_total;
-        size_t old_len = (size_t)(name_start - uniform_kw);
-        size_t tail_len = strlen(uniform_kw + old_len);
-        size_t used = strlen(src);
-        size_t grow = repl_len - old_len;
-        if (repl_len < old_len || used + grow + 1 >= src_capacity) {
-            cursor = uniform_kw + old_len;
-            continue;
-        }
-
-        memmove(uniform_kw + repl_len, uniform_kw + old_len, tail_len + 1);
-        memcpy(uniform_kw, replacement, repl_len);
-        cursor = uniform_kw + repl_len;
+        char *dest = src + ((prefix ? prefix : word) - src);
+        const char *tail = prefix ? close + 1 : word;
+        ptrdiff_t delta = n - (tail - dest);
+        if (delta > 0 && (size_t)delta >= capacity - (size_t)(end - src)) continue;
+        if (delta) memmove(dest + n, tail, (size_t)(end - tail) + 1);
+        memcpy(dest, replacement, (size_t)n);
+        cursor = brace + delta;
+        end += delta;
         patched = true;
     }
-
     return patched;
 }
 
-static bool mgl_patch_shader_storage_block_bindings(char *src, size_t src_capacity)
+bool mglPatchBlockBindings(char *src, size_t capacity)
 {
-    char *cursor = src;
-    bool patched = false;
-    MGLLocalBindingEntry local_bindings[MGL_MAX_UBO_BINDINGS] = {0};
-    int local_binding_count = 0;
-
-    if (!src || src_capacity == 0) {
-        return false;
-    }
-
-    while (*cursor) {
-        char *layout = strstr(cursor, "layout(");
-        if (!layout) {
-            break;
-        }
-
-        char *paren_open = layout + 7;
-        char *paren_close = strchr(paren_open, ')');
-        if (!paren_close) {
-            cursor = layout + 7;
-            continue;
-        }
-
-        char *after_paren = paren_close + 1;
-        while (*after_paren && isspace((unsigned char)*after_paren)) {
-            after_paren++;
-        }
-        if (strncmp(after_paren, "buffer", 6) != 0) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        char *name_start = after_paren + 6;
-        while (*name_start && isspace((unsigned char)*name_start)) {
-            name_start++;
-        }
-        if (!isalpha((unsigned char)*name_start) && *name_start != '_') {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        char block_name[128];
-        size_t bn = 0;
-        char *p = name_start;
-        while ((*p == '_' || isalnum((unsigned char)*p)) && bn + 1 < sizeof(block_name)) {
-            block_name[bn++] = *p++;
-        }
-        block_name[bn] = '\0';
-        if (bn == 0) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        char *after_name = p;
-        while (*after_name && isspace((unsigned char)*after_name)) {
-            after_name++;
-        }
-        if (*after_name != '{') {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        int binding = mgl_get_or_assign_local_binding(local_bindings,
-                                                      &local_binding_count,
-                                                      block_name);
-        char normalized[256];
-        size_t qualifier_len = (size_t)(paren_close - paren_open);
-        size_t norm_len = mgl_normalize_layout_qualifiers(
-            normalized, sizeof(normalized),
-            paren_open, qualifier_len, binding, "std430");
-        if (norm_len == 0 || norm_len >= sizeof(normalized)) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        char replacement[320];
-        int repl_total = snprintf(replacement, sizeof(replacement),
-                                  "layout(%.*s) buffer ",
-                                  (int)norm_len, normalized);
-        if (repl_total < 0 || (size_t)repl_total >= sizeof(replacement)) {
-            cursor = paren_close + 1;
-            continue;
-        }
-
-        size_t repl_len = (size_t)repl_total;
-        size_t old_len = (size_t)(after_paren + 6 - layout);
-        if (repl_len <= old_len) {
-            memcpy(layout, replacement, repl_len);
-            if (repl_len < old_len) {
-                memset(layout + repl_len, ' ', old_len - repl_len);
-            }
-            cursor = layout + old_len;
-            patched = true;
-        } else {
-            size_t tail_len = strlen(layout + old_len);
-            size_t used = strlen(src);
-            size_t grow = repl_len - old_len;
-            if (used + grow + 1 >= src_capacity) {
-                cursor = layout + old_len;
-                continue;
-            }
-            memmove(layout + repl_len, layout + old_len, tail_len + 1);
-            memcpy(layout, replacement, repl_len);
-            cursor = layout + repl_len;
-            patched = true;
-        }
-    }
-
-    cursor = src;
-    while (*cursor) {
-        char *buffer_kw = strstr(cursor, "buffer");
-        if (!buffer_kw) {
-            break;
-        }
-
-        int before = buffer_kw == src ? 0 : buffer_kw[-1];
-        int after = buffer_kw[6];
-        if (mgl_is_identifier_char(before) || mgl_is_identifier_char(after)) {
-            cursor = buffer_kw + 6;
-            continue;
-        }
-
-        char *prev = buffer_kw;
-        while (prev > src && isspace((unsigned char)prev[-1])) {
-            prev--;
-        }
-        if (prev > src && prev[-1] == ')') {
-            cursor = buffer_kw + 6;
-            continue;
-        }
-
-        /* Memory qualifiers may be macros before preprocessing (for example
-         * ACCESS restrict buffer). Walk identifier tokens back to the layout
-         * close instead of recognizing only a fixed list of qualifier names.
-         * Injecting another binding here would override the application's
-         * explicit binding differently in each shader stage. */
-        {
-            char *scan = buffer_kw;
-            while (scan > src) {
-                while (scan > src && isspace((unsigned char)scan[-1])) --scan;
-                if (scan == src || !mgl_is_identifier_char(scan[-1])) break;
-                while (scan > src && mgl_is_identifier_char(scan[-1])) --scan;
-            }
-            if (scan > src && scan[-1] == ')') {
-                cursor = buffer_kw + 6;
-                continue;
-            }
-        }
-
-        char *name_start = buffer_kw + 6;
-        while (*name_start && isspace((unsigned char)*name_start)) {
-            name_start++;
-        }
-        if (!isalpha((unsigned char)*name_start) && *name_start != '_') {
-            cursor = buffer_kw + 6;
-            continue;
-        }
-
-        char block_name[128];
-        size_t bn = 0;
-        char *p = name_start;
-        while ((*p == '_' || isalnum((unsigned char)*p)) && bn + 1 < sizeof(block_name)) {
-            block_name[bn++] = *p++;
-        }
-        block_name[bn] = '\0';
-
-        char *after_name = p;
-        while (*after_name && isspace((unsigned char)*after_name)) {
-            after_name++;
-        }
-        if (*after_name != '{') {
-            cursor = buffer_kw + 6;
-            continue;
-        }
-
-        int binding = mgl_get_or_assign_local_binding(local_bindings,
-                                                      &local_binding_count,
-                                                      block_name);
-        char replacement[256];
-        int repl_total = snprintf(replacement, sizeof(replacement),
-                                  "layout(std430, binding = %d) buffer ",
-                                  binding);
-        if (repl_total < 0 || (size_t)repl_total >= sizeof(replacement)) {
-            cursor = buffer_kw + 6;
-            continue;
-        }
-
-        size_t repl_len = (size_t)repl_total;
-        size_t old_len = (size_t)(name_start - buffer_kw);
-        size_t tail_len = strlen(buffer_kw + old_len);
-        size_t used = strlen(src);
-        size_t grow = repl_len - old_len;
-        if (repl_len < old_len || used + grow + 1 >= src_capacity) {
-            cursor = buffer_kw + old_len;
-            continue;
-        }
-
-        memmove(buffer_kw + repl_len, buffer_kw + old_len, tail_len + 1);
-        memcpy(buffer_kw, replacement, repl_len);
-        cursor = buffer_kw + repl_len;
-        patched = true;
-    }
-
-    return patched;
+    if (!src || !capacity || strnlen(src, capacity) == capacity) return false;
+    MGLBlockBindings storage;
+    storage.count = 0;
+    // Preserve the allocation order for programs mixing bare and qualified blocks.
+    bool patched = patchBlockPass(src, capacity, &storage, true);
+    return patchBlockPass(src, capacity, &storage, false) || patched;
 }
 
 static void mgl_ensure_420pack_extension(char *src, size_t src_capacity)
@@ -1333,9 +884,7 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
 
         /* Inject explicit UBO bindings for desktop GLSL sources that omit them.
          * Newer glslang/SPIR-V paths may require these at parse time. */
-        bool ubo_patched = mgl_patch_uniform_block_bindings(modified_src, modified_src_size);
-        bool ssbo_patched = mgl_patch_shader_storage_block_bindings(modified_src, modified_src_size);
-        if (ubo_patched || ssbo_patched) {
+        if (mglPatchBlockBindings(modified_src, modified_src_size)) {
             mgl_upgrade_version_for_bindings(modified_src);
             mgl_ensure_420pack_extension(modified_src, modified_src_size);
         }

@@ -6,6 +6,7 @@
 #include "mgl_spirv_compile.h"
 #include "mgl_spirv_optimize.h"
 #include "mgl_ir_postprocess.h"
+#include "shaders.h"
 
 static void checkLayout(void)
 {
@@ -174,6 +175,35 @@ static void checkBindings(GLMContext ctx)
     STATE(vao) = NULL;
 }
 
+static void checkBlockBindings(void)
+{
+    char source[1024] =
+        "// buffer Ignored { int x; };\n"
+        "/* layout(std140) uniform Ignored { int y; }; */\n"
+        "uniform sampler2D sampler_buffer;\n"
+        "buffer Bare { int a; };\n"
+        "layout (shared) buffer /* gap */ Data { int b; };\n"
+        "layout(std140, binding = 9) uniform Explicit { float c; };\n"
+        "layout(binding = 7) ACCESS restrict buffer Qualified { int d; };\n"
+        "layout(binding = 5) layout(std430) buffer Split { int e; };\n";
+    assert(mglPatchBlockBindings(source, sizeof(source)));
+    assert(strstr(source, "// buffer Ignored { int x; };"));
+    assert(strstr(source, "/* layout(std140) uniform Ignored { int y; }; */"));
+    assert(strstr(source, "\nuniform sampler2D sampler_buffer;"));
+    assert(strstr(source, "layout(std430, binding = 0) buffer /* gap */ Data"));
+    assert(strstr(source, "layout(std430, binding = 1) buffer Bare"));
+    assert(strstr(source, "layout(std140, binding = 9) uniform Explicit"));
+    assert(strstr(source, "layout(binding = 7) ACCESS restrict buffer Qualified"));
+    assert(strstr(source, "layout(binding = 5) layout(std430) buffer Split"));
+    char again[sizeof(source)];
+    strcpy(again, source);
+    mglPatchBlockBindings(again, sizeof(again));
+    assert(!strcmp(source, again));
+    char small[] = "buffer Bare { int x; };";
+    assert(!mglPatchBlockBindings(small, sizeof(small)));
+    assert(!strcmp(small, "buffer Bare { int x; };"));
+}
+
 static void checkInjectedParams(void)
 {
     Program *p = calloc(1, sizeof(*p));
@@ -299,6 +329,7 @@ int main(void)
         if (!ctx || !CppCreateMGLRendererHeadless(ctx)) return 2;
         MGLsetCurrentContext(ctx);
         checkBindings(ctx);
+        checkBlockBindings();
         checkInjectedParams();
         checkReflection(ctx);
         checkStrideRepair(ctx);

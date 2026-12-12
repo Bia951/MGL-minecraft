@@ -24,6 +24,7 @@
 #include "glcorearb.h"
 #include "glm_context.h"
 
+bool mglPatchBlockBindings(char *src, size_t capacity);
 Shader *findShader(GLMContext ctx, GLuint shader);
 void mglFreeShader(GLMContext ctx, Shader *ptr);
 
