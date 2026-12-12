@@ -30,6 +30,12 @@
 #include "shaders.h"
 #include "glm_context.h"
 #include "mgl_metal_ref.h"
+#include "mgl_spirv_compile.h"
+
+static bool mglHasGLSLIdentifier(const char *src, const char *name)
+{
+    return src && mglShaderSourceHasToken(src, src + strlen(src), name);
+}
 
 const glslang_resource_t* glslang_default_resource(void);
 
@@ -800,12 +806,12 @@ static void mgl_replace_cull_distance_limits(GLMContext ctx, char *src, size_t s
 
     char value[32];
     if (ctx->state.var.max_cull_distances > 0 &&
-        strstr(src, "gl_MaxCullDistances")) {
+        mglHasGLSLIdentifier(src, "gl_MaxCullDistances")) {
         snprintf(value, sizeof(value), "%u", ctx->state.var.max_cull_distances);
         mgl_replace_identifier(src, src_capacity, "gl_MaxCullDistances", value);
     }
     if (ctx->state.var.max_combined_clip_and_cull_distances > 0 &&
-        strstr(src, "gl_MaxCombinedClipAndCullDistances")) {
+        mglHasGLSLIdentifier(src, "gl_MaxCombinedClipAndCullDistances")) {
         snprintf(value, sizeof(value), "%u",
                  ctx->state.var.max_combined_clip_and_cull_distances);
         mgl_replace_identifier(src, src_capacity,
@@ -1288,7 +1294,8 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
 
         /* glslang omits the GL state uniform in SPIR-V mode. Preserve its
          * runtime semantics through an internal uniform supplied at binding. */
-        if (strstr(modified_src, "gl_DepthRange")) {
+        if (mglHasGLSLIdentifier(modified_src, "gl_DepthRange") ||
+            mglHasGLSLIdentifier(modified_src, "gl_DepthRangeParameters")) {
             mgl_replace_identifier(modified_src, modified_src_size, "gl_DepthRangeParameters",
                 "mgl_DepthRangeParameters");
             mgl_replace_identifier(modified_src, modified_src_size, "gl_DepthRange",
@@ -1372,8 +1379,8 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
          * In those blocks, gl_CullDistance is a built-in member and cannot
          * be renamed to a user-defined name without causing "block
          * redeclaration has extra members" errors. */
-        if (modified_src && strstr(modified_src, "gl_CullDistance") &&
-            !strstr(modified_src, "gl_PerVertex")) {
+        if (modified_src && mglHasGLSLIdentifier(modified_src, "gl_CullDistance") &&
+            !mglHasGLSLIdentifier(modified_src, "gl_PerVertex")) {
             mgl_replace_identifier(modified_src, modified_src_size, "gl_CullDistance", "mgl_CullDistance");
 
             /* gl_CullDistance is a built-in in GLSL, implicitly declared.
@@ -1381,7 +1388,7 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
              * variable that must be explicitly declared.  If the shader
              * didn't redeclare gl_CullDistance (relying on the implicit
              * built-in declaration), inject the missing declaration. */
-            if (strstr(modified_src, "mgl_CullDistance") &&
+            if (mglHasGLSLIdentifier(modified_src, "mgl_CullDistance") &&
                 !strstr(modified_src, "float mgl_CullDistance[")) {
                 const char *decl = (type == GL_VERTEX_SHADER)
                     ? "out float mgl_CullDistance[8];\n"

@@ -4331,6 +4331,15 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL);
     }
 
+    /* Stream merging renumbers vertices and primitives. Inspect the linked
+     * entry point before Metal lowering introduces its own built-ins. */
+    spvc_compiler_update_active_builtins(compiler_msl);
+    if (spvc_compiler_has_active_builtin(compiler_msl, SpvBuiltInVertexId, SpvStorageClassInput) ||
+        spvc_compiler_has_active_builtin(compiler_msl, SpvBuiltInVertexIndex, SpvStorageClassInput))
+        ptr->uses_vertex_id = GL_TRUE;
+    if (spvc_compiler_has_active_builtin(compiler_msl, SpvBuiltInPrimitiveId, SpvStorageClassInput))
+        ptr->uses_primitive_id = GL_TRUE;
+
     if (stage == _VERTEX_SHADER && !mglAllocateVertexInputLocations(ptr, compiler_msl)) {
         fprintf(stderr,
                 "MGL ERROR: vertex attribute location allocation failed program=%u\n",
@@ -5557,6 +5566,12 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
         spvc_context_destroy(context);
         return NULL;
     }
+    if (stage == _VERTEX_SHADER) {
+        for (GLuint location = 0; location < MAX_ATTRIBS; ++location) {
+            if (spvc_compiler_msl_is_shader_input_used(compiler_msl, location))
+                ptr->vertexAttribUsageMask |= 1u << location;
+        }
+    }
     mglFinalizeArgumentBufferBindings(ptr, stage, compiler_msl);
 
     if (mglTraceEnvFlagEnabled("MGL_DUMP_MSL")) {
@@ -5830,29 +5845,6 @@ void clearStageCompileState(Program *pptr, int stage)
         rl->count = 0;
     }
 }
-GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char *token)
-{
-    size_t token_len;
-
-    if (!start || !end || !token || start > end) {
-        return GL_FALSE;
-    }
-
-    token_len = strlen(token);
-    for (const char *p = start; p + token_len <= end; p++) {
-        if (strncmp(p, token, token_len) != 0) {
-            continue;
-        }
-
-        int before = (p == start) ? 0 : (isalnum((unsigned char)p[-1]) || p[-1] == '_');
-        int after = (p[token_len] == '\0') ? 0 : (isalnum((unsigned char)p[token_len]) || p[token_len] == '_');
-        if (!before && !after) {
-            return GL_TRUE;
-        }
-    }
-
-    return GL_FALSE;
-}
 GLboolean mglProgramPerVertexSignature(Program *program, int stage, unsigned *signature)
 {
     Shader *shader;
@@ -5963,35 +5955,6 @@ typedef struct MGLVertexInputAllocation {
     GLboolean explicit_location;
     GLboolean relocate;
 } MGLVertexInputAllocation;
-
-static const char *mglSkipGLSLSpaceAndComments(const char *p, const char *end)
-{
-    for (;;) {
-        while (p < end && isspace((unsigned char)*p)) p++;
-        if (p + 1 < end && p[0] == '/' && p[1] == '/') {
-            p += 2;
-            while (p < end && *p != '\n') p++;
-        } else if (p + 1 < end && p[0] == '/' && p[1] == '*') {
-            const char *close = p + 2;
-            while (close + 1 < end && !(close[0] == '*' && close[1] == '/')) close++;
-            p = close + 1 < end ? close + 2 : end;
-        } else {
-            return p;
-        }
-    }
-}
-
-static GLboolean mglReadGLSLIdentifier(const char **cursor, const char *end,
-                                       const char **word, size_t *length)
-{
-    const char *p = mglSkipGLSLSpaceAndComments(*cursor, end);
-    if (p == end || !(isalpha((unsigned char)*p) || *p == '_')) return GL_FALSE;
-    *word = p++;
-    while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
-    *length = (size_t)(p - *word);
-    *cursor = p;
-    return GL_TRUE;
-}
 
 static GLboolean mglGLSLInputQualifier(const char *word, size_t length)
 {

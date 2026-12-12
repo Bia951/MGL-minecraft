@@ -884,6 +884,10 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
      * before relinking can replace those lists, including failed relinks. */
     mglClearSamplerUniformCache(pptr);
 
+    pptr->unit_patch_passthrough = GL_FALSE;
+    pptr->tess_control_output_vertices = 0;
+    pptr->tess_gen_point_mode = GL_FALSE;
+    pptr->tess_gen_mode = 0;
     pptr->uses_vertex_id = GL_FALSE;
     pptr->uses_primitive_id = GL_FALSE;
     /* Invalidate MSL query cache; repopulated from the freshly generated MSL
@@ -1023,26 +1027,6 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
         return;
     }
 
-    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++) {
-        GLuint attached_count = mglProgramAttachedShaderCount(pptr, (GLuint)stage);
-        for (GLuint attached = 0u; attached < attached_count; attached++) {
-            Shader *shader = (pptr->attached_shader_counts[stage] > 0u)
-                ? pptr->attached_shader_slots[stage][attached]
-                : pptr->shader_slots[stage];
-            if (!shader || !shader->src) {
-                continue;
-            }
-            if (strstr(shader->src, "gl_VertexID") ||
-                strstr(shader->src, "gl_VertexIndex")) {
-                pptr->uses_vertex_id = GL_TRUE;
-            }
-            if (strstr(shader->src, "gl_PrimitiveID") ||
-                strstr(shader->src, "gl_PrimitiveIndex")) {
-                pptr->uses_primitive_id = GL_TRUE;
-            }
-        }
-    }
-
     applyFragmentOutputLocationIndices(pptr);
     applyMultiDimArrayUniformNames(pptr);
     alignFragmentInputLocationsToVertexOutputs(pptr);
@@ -1174,32 +1158,17 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     glslang_program_delete(glsl_program);
     /* linked_glsl_program is used as a linked-state marker only. */
     pptr->linked_shader_mask = pptr->attached_shader_mask;
+    if (pptr->tess_control_output_vertices)
+        pptr->unit_patch_passthrough = mglUnitPatchPassthrough(pptr);
     pptr->linked_glsl_program = (glslang_program_t *)pptr;
     pptr->dirty_bits |= DIRTY_PROGRAM;
 
-    /* Populate the MSL query result cache from the finalized per-stage MSL.
-     * Scanning once here lets the per-draw paths skip repeated strstr() over
-     * the source strings when MGL_MSL_CACHE=1.  mslCacheValid gates readers;
-     * it is only set after both fields below reflect the current MSL. */
+    /* These parameters are injected after SPIR-V reflection. */
     {
         const char *fs_msl = pptr->spirv[_FRAGMENT_SHADER].msl_str;
         pptr->usesFragCoordParams =
             (fs_msl && strstr(fs_msl, MGL_FRAG_COORD_PARAMS_MSL_NAME))
                 ? GL_TRUE : GL_FALSE;
-
-        const char *vs_msl = pptr->spirv[_VERTEX_SHADER].msl_str;
-        uint32_t attr_mask = 0u;
-        if (vs_msl) {
-            for (GLuint a = 0; a < MAX_ATTRIBS; a++) {
-                char attr_pattern[32];
-                snprintf(attr_pattern, sizeof(attr_pattern),
-                         "[[attribute(%u)]]", a);
-                if (strstr(vs_msl, attr_pattern)) {
-                    attr_mask |= (1u << a);
-                }
-            }
-        }
-        pptr->vertexAttribUsageMask = attr_mask;
 
         uint32_t point_size_stage_mask = 0u;
         for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++) {

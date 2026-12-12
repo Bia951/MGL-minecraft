@@ -59,150 +59,6 @@ static void mglWriteTCSStageInComponent(uint8_t *dst,
     }
 }
 
-static bool mglShaderSourceContainsAny(const char *src, const char *const *needles, size_t count)
-{
-    if (!src) {
-        return false;
-    }
-    for (size_t i = 0; i < count; i++) {
-        if (needles[i] && strstr(src, needles[i])) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool mglTessControlUnitPassthroughForPatchSize(const char *tcs, GLuint patchVertices)
-{
-    const char *outer0[] = {
-        "gl_TessLevelOuter[0] = 1.0",
-        "gl_TessLevelOuter[0]=1.0"
-    };
-    const char *outer1[] = {
-        "gl_TessLevelOuter[1] = 1.0",
-        "gl_TessLevelOuter[1]=1.0"
-    };
-    const char *outer2[] = {
-        "gl_TessLevelOuter[2] = 1.0",
-        "gl_TessLevelOuter[2]=1.0"
-    };
-    const char *outer3[] = {
-        "gl_TessLevelOuter[3] = 1.0",
-        "gl_TessLevelOuter[3]=1.0"
-    };
-    const char *inner0[] = {
-        "gl_TessLevelInner[0] = 1.0",
-        "gl_TessLevelInner[0]=1.0"
-    };
-    const char *inner1[] = {
-        "gl_TessLevelInner[1] = 1.0",
-        "gl_TessLevelInner[1]=1.0"
-    };
-    const char *positionCopy[] = {
-        "gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position",
-        "gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position"
-    };
-
-    if (!tcs ||
-        !mglShaderSourceContainsAny(tcs, outer0, sizeof(outer0) / sizeof(outer0[0])) ||
-        !mglShaderSourceContainsAny(tcs, outer1, sizeof(outer1) / sizeof(outer1[0])) ||
-        !mglShaderSourceContainsAny(tcs, positionCopy, sizeof(positionCopy) / sizeof(positionCopy[0]))) {
-        return false;
-    }
-
-    if (patchVertices >= 3u &&
-        (!mglShaderSourceContainsAny(tcs, inner0, sizeof(inner0) / sizeof(inner0[0])) ||
-         !mglShaderSourceContainsAny(tcs, outer2, sizeof(outer2) / sizeof(outer2[0])))) {
-        return false;
-    }
-    if (patchVertices >= 4u &&
-        (!mglShaderSourceContainsAny(tcs, inner1, sizeof(inner1) / sizeof(inner1[0])) ||
-         !mglShaderSourceContainsAny(tcs, outer3, sizeof(outer3) / sizeof(outer3[0])))) {
-        return false;
-    }
-
-    switch (patchVertices) {
-        case 1u:
-            return strstr(tcs, "layout(vertices = 1) out") ||
-                   strstr(tcs, "layout(vertices=1) out") ||
-                   strstr(tcs, "layout (vertices = 1) out") ||
-                   strstr(tcs, "layout (vertices=1) out");
-        case 2u:
-            return strstr(tcs, "layout(vertices = 2) out") ||
-                   strstr(tcs, "layout(vertices=2) out") ||
-                   strstr(tcs, "layout (vertices = 2) out") ||
-                   strstr(tcs, "layout (vertices=2) out");
-        case 3u:
-            return strstr(tcs, "layout(vertices = 3) out") ||
-                   strstr(tcs, "layout(vertices=3) out") ||
-                   strstr(tcs, "layout (vertices = 3) out") ||
-                   strstr(tcs, "layout (vertices=3) out");
-        default:
-            return false;
-    }
-}
-
-static bool mglTessEvalUnitPassthroughForPatchSize(const char *tes, GLuint patchVertices)
-{
-    if (!tes) {
-        return false;
-    }
-
-    const char *sideEffectNeedles[] = {
-        "imageStore",
-        "atomic",
-        "barrier(",
-        "memoryBarrier",
-        "texture(",
-        "texelFetch",
-        "discard"
-    };
-    if (mglShaderSourceContainsAny(tes, sideEffectNeedles,
-                                   sizeof(sideEffectNeedles) / sizeof(sideEffectNeedles[0]))) {
-        return false;
-    }
-
-    switch (patchVertices) {
-        case 1u:
-            return strstr(tes, "gl_Position = gl_in[0].gl_Position") &&
-                   !strstr(tes, "gl_TessCoord");
-        case 2u:
-            return strstr(tes, "gl_Position = mix(gl_in[0].gl_Position, gl_in[1].gl_Position, gl_TessCoord.x)") ||
-                   strstr(tes, "gl_Position=mix(gl_in[0].gl_Position,gl_in[1].gl_Position,gl_TessCoord.x)") ||
-                   (strstr(tes, "gl_in[0].gl_Position * (1.0 - gl_TessCoord.x)") &&
-                    strstr(tes, "gl_in[1].gl_Position * gl_TessCoord.x"));
-        case 3u:
-            return strstr(tes, "gl_in[0].gl_Position * gl_TessCoord.x") &&
-                   strstr(tes, "gl_in[1].gl_Position * gl_TessCoord.y") &&
-                   strstr(tes, "gl_in[2].gl_Position * gl_TessCoord.z") &&
-                   strstr(tes, "gl_Position =");
-        default:
-            return false;
-    }
-}
-
-static bool mglTessellationShadersArePassthrough(Program *program, GLuint patchVertices)
-{
-    const char *tcs = (program && program->shader_slots[_TESS_CONTROL_SHADER])
-        ? program->shader_slots[_TESS_CONTROL_SHADER]->src
-        : NULL;
-    const char *tes = (program && program->shader_slots[_TESS_EVALUATION_SHADER])
-        ? program->shader_slots[_TESS_EVALUATION_SHADER]->src
-        : NULL;
-    if (!tcs || !tes) {
-        return false;
-    }
-
-    return mglTessControlUnitPassthroughForPatchSize(tcs, patchVertices) &&
-           mglTessEvalUnitPassthroughForPatchSize(tes, patchVertices) &&
-           !strstr(tcs, "gl_PrimitiveID") &&
-           !strstr(tes, "gl_PrimitiveID") &&
-           !strstr(tcs, "gl_Layer") &&
-           !strstr(tes, "gl_Layer") &&
-           !strstr(tcs, "gl_ViewportIndex") &&
-           !strstr(tes, "gl_ViewportIndex");
-}
-
 bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                                                      GLenum *mode,
                                                      const char *label)
@@ -221,12 +77,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     }
 
     Program *tessProgram = mglResolveProgramForStageFromState(drawCtx, _TESS_CONTROL_SHADER);
-    if (!tessProgram) {
-        tessProgram = mglResolveProgramForStageFromState(drawCtx, _TESS_EVALUATION_SHADER);
-    }
-    if (!mglTessellationShadersArePassthrough(tessProgram, patchVertices)) {
+    if (!tessProgram || !tessProgram->unit_patch_passthrough ||
+        tessProgram->tess_control_output_vertices != patchVertices ||
+        tessProgram != mglResolveProgramForStageFromState(drawCtx, _TESS_EVALUATION_SHADER))
         return false;
-    }
 
     static uint64_t s_passthroughTessDrawSkipCount = 0;
     uint64_t hit = ++s_passthroughTessDrawSkipCount;

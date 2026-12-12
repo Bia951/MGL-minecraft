@@ -489,6 +489,14 @@ $(upstream_api_exes) $(build_dir)/packed_uniform_test $(build_dir)/point_size_sa
 
 .PHONY: test-upstream-api
 
+test-renderer-invariants: $(build_dir)/renderer_invariants_test
+	DYLD_LIBRARY_PATH=$(build_dir) $<
+
+$(build_dir)/renderer_invariants_test: test_regression/renderer_invariants_test.m $(mgl_lib)
+	$(APPLE_CLANG) -fobjc-arc -fmodules $(CFLAGS_GL_CORE) -UNDEBUG $< -L$(build_dir) -lmgl -framework Foundation -framework Metal -framework Cocoa -o $@
+
+.PHONY: test-renderer-invariants
+
 test-packed-uniforms: $(build_dir)/packed_uniform_test
 	DYLD_LIBRARY_PATH=$(build_dir) $<
 
