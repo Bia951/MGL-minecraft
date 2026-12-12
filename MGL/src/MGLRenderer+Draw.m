@@ -240,28 +240,8 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
     // Resolve attribute slot reservations first so base/resource bindings do not
     // overwrite shader-required vertex input slots.
     bool attribsEnabledByApp = (vao->enabled_attribs != 0u);
-    GLuint reserveMaxAttribs = MAX_ATTRIBS;
-    // Get the vertex shader MSL source to check which attributes are actually used.
-    const char *vsMslStr = activeProgram ? activeProgram->spirv[_VERTEX_SHADER].msl_str : NULL;
-    for (GLuint attrib = 0; attrib < reserveMaxAttribs; attrib++) {
-        if (!mglRendererProgramUsesVertexAttrib(activeProgram, attrib)) {
-            continue;
-        }
-        // Skip attributes not present in the MSL source (same check as generateVertexDescriptor).
-        if (vsMslStr) {
-            bool attribInMSL;
-            if (_mslCacheEnabled && activeProgram && activeProgram->mslCacheValid) {
-                attribInMSL = ((activeProgram->vertexAttribUsageMask & (1u << attrib)) != 0u);
-            } else {
-                char attrPattern[32];
-                snprintf(attrPattern, sizeof(attrPattern), "[[attribute(%u)]]", attrib);
-                attribInMSL = (strstr(vsMslStr, attrPattern) != NULL);
-            }
-            if (!attribInMSL) {
-                continue;
-            }
-        }
-
+    for (GLuint attrib = 0; attrib < MAX_ATTRIBS; attrib++) {
+        if (!mglRendererUsesMetalVertexAttrib(activeProgram, attrib, _mslCacheEnabled)) continue;
         int mappedIndex = [self getVertexBufferIndexWithAttributeSet:(int)attrib];
         if (mappedIndex < 0 || mappedIndex >= (int)kMGLMaxMetalVertexBufferCount) {
             NSLog(@"MGL ERROR: VBIND reserve attrib=%u unresolved mapping=%d", attrib, mappedIndex);
@@ -660,7 +640,6 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
 
     if (![self bindVertexAttributesFromVAO:vao
                               activeProgram:activeProgram
-                                  vsMslStr:vsMslStr
                         attribsEnabledByApp:attribsEnabledByApp
                         attribBindingIndex:attribBindingIndex
                           anyBindingPresent:anyBindingPresent]) {
@@ -705,39 +684,17 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
     return true;
 }
 
-/* Bind vertex attributes from the VAO.  Extracted from
- * bindVertexBuffersToCurrentRenderEncoder to keep that function under the
- * 500-line limit.  Pure mechanical extraction — no behavior change. */
 - (bool)bindVertexAttributesFromVAO:(VertexArray *)vao
                       activeProgram:(Program *)activeProgram
-                          vsMslStr:(const char *)vsMslStr
                 attribsEnabledByApp:(bool)attribsEnabledByApp
                 attribBindingIndex:(int *)attribBindingIndex
                   anyBindingPresent:(bool *)anyBindingPresent
 {
     NSUInteger bindingIndex;
 
-    // Attribute bindings must use the exact same index mapping as generateVertexDescriptor.
-    // Do this pass directly from the VAO so pipeline creation does not depend on map list timing.
-    GLuint maxAttribs = MAX_ATTRIBS;
-    for (GLuint attrib = 0; attrib < maxAttribs; attrib++) {
-        if (!mglRendererProgramUsesVertexAttrib(activeProgram, attrib)) {
-            continue;
-        }
-        // Skip attributes not present in the MSL source (same check as generateVertexDescriptor).
-        if (vsMslStr) {
-            bool attribInMSL;
-            if (_mslCacheEnabled && activeProgram && activeProgram->mslCacheValid) {
-                attribInMSL = ((activeProgram->vertexAttribUsageMask & (1u << attrib)) != 0u);
-            } else {
-                char attrPattern[32];
-                snprintf(attrPattern, sizeof(attrPattern), "[[attribute(%u)]]", attrib);
-                attribInMSL = (strstr(vsMslStr, attrPattern) != NULL);
-            }
-            if (!attribInMSL) {
-                continue;
-            }
-        }
+    // Only attributes reserved in the first pass have a valid Metal slot.
+    for (GLuint attrib = 0; attrib < MAX_ATTRIBS; attrib++) {
+        if (attribBindingIndex[attrib] < 0) continue;
         BOOL usesCurrentValue = mglRendererVertexAttribUsesCurrentValue(vao, attrib);
         MGLResolvedVertexAttribBinding resolved = {0};
         bool hasAttribBinding = mglRendererResolveVertexAttribBinding(ctx,
@@ -751,13 +708,7 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
             continue;
         }
 
-        int mappedIndex = attribBindingIndex[attrib];
-        if (mappedIndex < 0 || mappedIndex >= (int)kMGLMaxMetalVertexBufferCount) {
-            NSLog(@"MGL ERROR: VBIND attrib=%u unresolved mapping=%d", attrib, mappedIndex);
-            continue;
-        }
-
-        bindingIndex = (NSUInteger)mappedIndex;
+        bindingIndex = (NSUInteger)attribBindingIndex[attrib];
         if (usesCurrentValue) {
             uint8_t attribBytes[16];
             NSUInteger attribStride = mglRendererBuildCurrentVertexAttribBytes(ctx,
@@ -1221,21 +1172,11 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
  * Extracted from bindVertexBuffersToCurrentRenderEncoder. */
 - (void)bindPointSizeParamsIfNeeded:(bool *)anyBindingPresent
 {
-    BOOL needsPointSizeParams = NO;
     int pointSizeStages[] = { _VERTEX_SHADER, _TESS_EVALUATION_SHADER, _GEOMETRY_SHADER };
     for (NSUInteger ps = 0; ps < sizeof(pointSizeStages) / sizeof(pointSizeStages[0]); ps++) {
         int psStage = pointSizeStages[ps];
         Program *pointProgram = mglResolveProgramForStageFromState(ctx, psStage);
-        const char *pointMsl = pointProgram ? pointProgram->spirv[psStage].msl_str : NULL;
-        BOOL usesPointSizeParams;
-        if (_mslCacheEnabled && pointProgram && pointProgram->mslCacheValid) {
-            usesPointSizeParams =
-                (pointProgram->pointSizeStageUsageMask & (1u << psStage)) != 0u;
-        } else {
-            usesPointSizeParams =
-                pointMsl && strstr(pointMsl, "_mgl_point_size_params");
-        }
-        if (usesPointSizeParams) {
+        if (mglStageUsesPointSizeParams(pointProgram, psStage, _mslCacheEnabled)) {
             /* Use the exact slot selected when the MSL was generated. */
             GLuint psSlot = pointProgram->spirv[psStage].point_size_buffer_slot;
             if (psSlot >= kMGLMaxMetalVertexBufferCount) {

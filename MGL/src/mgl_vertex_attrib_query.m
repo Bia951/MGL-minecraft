@@ -4,13 +4,11 @@
  *
  * Implementation of the Vertex Attrib Query Subsystem.
  * See mgl_vertex_attrib_query.h for the API contract.
- *
- * Function bodies are preserved verbatim from MGLRenderer.m; only the
- * "static" storage-class qualifier was removed to make the symbols
- * externally visible.
  */
 
 #import "mgl_vertex_attrib_query.h"
+#include <stdio.h>
+#include <string.h>
 
 #import "spirv_cross_c.h"   /* SPVC_RESOURCE_TYPE_STAGE_INPUT */
 
@@ -108,24 +106,19 @@ static BOOL mglVertexAttribResourceCoversLocation(const SpirvResource *resource,
 
 BOOL mglRendererProgramUsesVertexAttrib(Program *program, GLuint attribute)
 {
-    if (attribute >= MAX_ATTRIBS) {
-        return NO;
-    }
-    if (!program) {
-        return NO;
-    }
+    return mglRendererProgramVertexAttribResource(program, attribute) != NULL;
+}
 
-    SpirvResourceList *inputs =
-        &program->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
-    if (!inputs->list || inputs->count == 0) {
-        return NO;
-    }
-
-    for (GLuint i = 0; i < inputs->count; i++) {
-        if (mglVertexAttribResourceCoversLocation(&inputs->list[i], attribute)) return YES;
-    }
-
-    return NO;
+BOOL mglRendererUsesMetalVertexAttrib(Program *program, GLuint attribute, BOOL useCache)
+{
+    if (!mglRendererProgramUsesVertexAttrib(program, attribute)) return NO;
+    const char *msl = program->spirv[_VERTEX_SHADER].msl_str;
+    if (!msl) return YES;
+    if (useCache && program->mslCacheValid)
+        return (program->vertexAttribUsageMask & (1u << attribute)) != 0;
+    char pattern[32];
+    snprintf(pattern, sizeof(pattern), "[[attribute(%u)]]", attribute);
+    return strstr(msl, pattern) != NULL;
 }
 
 SpirvResource *mglRendererProgramVertexAttribResource(Program *program, GLuint attribute)
