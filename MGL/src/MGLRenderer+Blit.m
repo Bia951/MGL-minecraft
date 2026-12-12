@@ -342,31 +342,34 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
     }
     id<MTLComputeCommandEncoder> encoder = mglProfileCompute(_currentCommandBuffer, __func__, __LINE__);
     if (!encoder) return 0u;
-    [encoder setComputePipelineState:_sampledCopyComputePipeline];
-    NSUInteger columns = _sampledCopyComputePipeline.threadExecutionWidth;
-    NSUInteger rows = MIN((NSUInteger)8u, _sampledCopyComputePipeline.maxTotalThreadsPerThreadgroup / columns);
     uint32_t copiedMask = 0u;
-    for (NSUInteger level = 0; level < mipLevels; level++) {
-        if (!(mask & ((uint32_t)1u << level))) continue;
-        /* Level-zero views also work on Mac GPUs which cannot write a
-         * nonzero mip LOD directly from a compute shader. */
-        id<MTLTexture> srcLevel = source, dstLevel = destination;
-        if (mipLevels > 1u) {
-            srcLevel = [source newTextureViewWithPixelFormat:source.pixelFormat
-                textureType:MTLTextureType2D levels:NSMakeRange(level, 1u) slices:NSMakeRange(0u, 1u)];
-            dstLevel = [destination newTextureViewWithPixelFormat:destination.pixelFormat
-                textureType:MTLTextureType2D levels:NSMakeRange(level, 1u) slices:NSMakeRange(0u, 1u)];
-            if (!srcLevel || !dstLevel) continue;
+    @try {
+        [encoder setComputePipelineState:_sampledCopyComputePipeline];
+        NSUInteger columns = _sampledCopyComputePipeline.threadExecutionWidth;
+        NSUInteger rows = MIN((NSUInteger)8u, _sampledCopyComputePipeline.maxTotalThreadsPerThreadgroup / columns);
+        for (NSUInteger level = 0; level < mipLevels; level++) {
+            if (!(mask & ((uint32_t)1u << level))) continue;
+            /* Level-zero views also work on Mac GPUs which cannot write a
+             * nonzero mip LOD directly from a compute shader. */
+            id<MTLTexture> srcLevel = source, dstLevel = destination;
+            if (mipLevels > 1u) {
+                srcLevel = [source newTextureViewWithPixelFormat:source.pixelFormat
+                    textureType:MTLTextureType2D levels:NSMakeRange(level, 1u) slices:NSMakeRange(0u, 1u)];
+                dstLevel = [destination newTextureViewWithPixelFormat:destination.pixelFormat
+                    textureType:MTLTextureType2D levels:NSMakeRange(level, 1u) slices:NSMakeRange(0u, 1u)];
+                if (!srcLevel || !dstLevel) continue;
+            }
+            NSUInteger width = dstLevel.width, height = dstLevel.height;
+            [encoder setTexture:srcLevel atIndex:0];
+            [encoder setTexture:dstLevel atIndex:1];
+            [encoder dispatchThreadgroups:MTLSizeMake((width + columns - 1u) / columns,
+                                                      (height + rows - 1u) / rows, 1)
+                threadsPerThreadgroup:MTLSizeMake(columns, rows, 1)];
+            copiedMask |= (uint32_t)1u << level;
         }
-        NSUInteger width = dstLevel.width, height = dstLevel.height;
-        [encoder setTexture:srcLevel atIndex:0];
-        [encoder setTexture:dstLevel atIndex:1];
-        [encoder dispatchThreadgroups:MTLSizeMake((width + columns - 1u) / columns,
-                                                  (height + rows - 1u) / rows, 1)
-            threadsPerThreadgroup:MTLSizeMake(columns, rows, 1)];
-        copiedMask |= (uint32_t)1u << level;
+    } @finally {
+        [encoder endEncoding];
     }
-    [encoder endEncoding];
     static uint64_t calls = 0;
     if (mglPerfSummaryEnabled() && (++calls <= 8u || calls % 4096u == 0u)) {
         NSLog(@"MGL PERF: sampled_copy_compute call=%llu fmt=%lu size=%lux%lu levels=%lu mask=0x%x",
@@ -510,13 +513,16 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         if (!verification) return NO;
         id<MTLBlitCommandEncoder> verifyBlit = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
         if (!verifyBlit) return NO;
-        [verifyBlit copyFromTexture:source sourceSlice:0 sourceLevel:sourceLevel
-            sourceOrigin:sourceOrigin sourceSize:size toBuffer:verification
-            destinationOffset:0 destinationBytesPerRow:rowBytes destinationBytesPerImage:bufferBytes];
-        [verifyBlit copyFromTexture:destination sourceSlice:0 sourceLevel:destinationLevel
-            sourceOrigin:destinationOrigin sourceSize:size toBuffer:verification
-            destinationOffset:bufferBytes destinationBytesPerRow:rowBytes destinationBytesPerImage:bufferBytes];
-        [verifyBlit endEncoding];
+        @try {
+            [verifyBlit copyFromTexture:source sourceSlice:0 sourceLevel:sourceLevel
+                sourceOrigin:sourceOrigin sourceSize:size toBuffer:verification
+                destinationOffset:0 destinationBytesPerRow:rowBytes destinationBytesPerImage:bufferBytes];
+            [verifyBlit copyFromTexture:destination sourceSlice:0 sourceLevel:destinationLevel
+                sourceOrigin:destinationOrigin sourceSize:size toBuffer:verification
+                destinationOffset:bufferBytes destinationBytesPerRow:rowBytes destinationBytesPerImage:bufferBytes];
+        } @finally {
+            [verifyBlit endEncoding];
+        }
         [self flushCommandBuffer:YES];
         const uint8_t *bytes = verification.contents;
         for (NSUInteger row = 0; row < size.height; row++) {

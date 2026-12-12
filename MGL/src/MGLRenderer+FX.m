@@ -14,9 +14,8 @@
 
 static BOOL mglFXValidLevelZero(Texture *texture)
 {
-    return texture && texture->target == GL_TEXTURE_2D &&
-           texture->num_levels > 0 && texture->faces[0].levels &&
-           texture->faces[0].levels[0].complete &&
+    TextureLevel *level = mglTextureLevelForFace(texture, 0, 0);
+    return level && level->complete && texture->target == GL_TEXTURE_2D &&
            texture->samples <= 1 && !texture->params.swizzled;
 }
 
@@ -81,8 +80,7 @@ static void mglFXMarkOutput(Texture *texture, id<MTLTexture> backing, BOOL botto
     mglMarkTextureLevelMetalFilled(texture, 0, backing.width * backing.height * pixelSize);
     texture->mtl_render_yflip_authority =
         (texture->mtl_render_target_write_version << 1) | (bottomOrigin ? 1u : 0u);
-    if (texture->num_levels == 1) texture->metal_data_authoritative = GL_TRUE;
-    texture->faces[0].levels[0].metal_data_authoritative = GL_TRUE;
+    mglMarkTextureGPUWritten(texture, 0, 0, 1);
 }
 
 static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
@@ -124,23 +122,35 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
 {
     if (!([self fxCapabilities] & MGL_FX_CAP_TEMPORAL)) return 0;
     METAL_LOCK();
-    if (!_fxTemporalStreams) _fxTemporalStreams = [NSMutableDictionary new];
-    do {
-        ++_fxNextTemporalStream;
-    } while (!_fxNextTemporalStream || _fxTemporalStreams[@(_fxNextTemporalStream)]);
-    uint32_t stream = _fxNextTemporalStream;
-    _fxTemporalStreams[@(stream)] = [MGLFXTemporalStream new];
-    METAL_UNLOCK();
-    return stream;
+    @try {
+        if (!_fxTemporalStreams) _fxTemporalStreams = [NSMutableDictionary new];
+        do {
+            ++_fxNextTemporalStream;
+        } while (!_fxNextTemporalStream || _fxTemporalStreams[@(_fxNextTemporalStream)]);
+        uint32_t stream = _fxNextTemporalStream;
+        _fxTemporalStreams[@(stream)] = [MGLFXTemporalStream new];
+        return stream;
+    } @catch (NSException *exception) {
+        NSLog(@"MGL MetalFX stream: %@", exception.reason);
+        return 0;
+    } @finally {
+        METAL_UNLOCK();
+    }
 }
 
 - (int32_t)destroyFXTemporal:(uint32_t)name
 {
     METAL_LOCK();
-    BOOL found = _fxTemporalStreams[@(name)] != nil;
-    [_fxTemporalStreams removeObjectForKey:@(name)];
-    METAL_UNLOCK();
-    return found ? MGL_FX_OK : MGL_FX_INVALID_CONFIGURATION;
+    @try {
+        BOOL found = _fxTemporalStreams[@(name)] != nil;
+        [_fxTemporalStreams removeObjectForKey:@(name)];
+        return found ? MGL_FX_OK : MGL_FX_INVALID_CONFIGURATION;
+    } @catch (NSException *exception) {
+        NSLog(@"MGL MetalFX stream: %@", exception.reason);
+        return MGL_FX_ENCODING_FAILED;
+    } @finally {
+        METAL_UNLOCK();
+    }
 }
 
 - (BOOL)prepareFXScalerFrom:(id<MTLTexture>)source to:(id<MTLTexture>)destination
@@ -173,8 +183,11 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     id<MTLBlitCommandEncoder> blit = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
     if (!blit) return NO;
 
-    [blit copyFromTexture:source toTexture:destination];
-    [blit endEncoding];
+    @try {
+        [blit copyFromTexture:source toTexture:destination];
+    } @finally {
+        [blit endEncoding];
+    }
     return YES;
 }
 
@@ -224,11 +237,11 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
         if (!fxOutput) return MGL_FX_ENCODING_FAILED;
     }
 
-    _fxSpatialScaler.colorTexture = fxInput;
-    _fxSpatialScaler.outputTexture = fxOutput;
-    _fxSpatialScaler.inputContentWidth = fxInput.width;
-    _fxSpatialScaler.inputContentHeight = fxInput.height;
     @try {
+        _fxSpatialScaler.colorTexture = fxInput;
+        _fxSpatialScaler.outputTexture = fxOutput;
+        _fxSpatialScaler.inputContentWidth = fxInput.width;
+        _fxSpatialScaler.inputContentHeight = fxInput.height;
         [_fxSpatialScaler encodeToCommandBuffer:_currentCommandBuffer];
     } @finally {
         _fxSpatialScaler.colorTexture = nil;
@@ -254,6 +267,7 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     @try {
         return [self upscaleFXSpatialFrom:input to:output colorMode:mode];
     } @catch (NSException *exception) {
+        _fxSpatialScaler = nil;
         NSLog(@"MGL MetalFX: %@", exception.reason);
         return MGL_FX_ENCODING_FAILED;
     } @finally {
@@ -330,7 +344,9 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     id<MTLFXTemporalScaler> scaler = stream->scaler;
     MTLTextureUsage maskUsage = 0;
 #if MGL_FX_HAS_REACTIVE_MASK
-    if (objects[MGLFXMask]) maskUsage = scaler.reactiveTextureUsage;
+    if (@available(macOS 14.4, *)) {
+        if (objects[MGLFXMask]) maskUsage = scaler.reactiveTextureUsage;
+    }
 #endif
     MTLTextureUsage usages[] = {scaler.colorTextureUsage, scaler.depthTextureUsage, scaler.motionTextureUsage,
         maskUsage, scaler.outputTextureUsage};
@@ -374,7 +390,9 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
         scaler.motionTexture = inputs[MGLFXMotion];
         scaler.outputTexture = inputs[MGLFXOutput];
 #if MGL_FX_HAS_REACTIVE_MASK
-        if (objects[MGLFXMask]) scaler.reactiveMaskTexture = inputs[MGLFXMask];
+        if (@available(macOS 14.4, *)) {
+            if (objects[MGLFXMask]) scaler.reactiveMaskTexture = inputs[MGLFXMask];
+        }
 #endif
         [scaler encodeToCommandBuffer:_currentCommandBuffer];
     } @finally {
@@ -383,7 +401,9 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
         scaler.motionTexture = nil;
         scaler.outputTexture = nil;
 #if MGL_FX_HAS_REACTIVE_MASK
-        if (objects[MGLFXMask]) scaler.reactiveMaskTexture = nil;
+        if (@available(macOS 14.4, *)) {
+            if (objects[MGLFXMask]) scaler.reactiveMaskTexture = nil;
+        }
 #endif
     }
 
@@ -405,11 +425,13 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
                      frame:(const MGLFXTemporalFrame *)frame API_AVAILABLE(macos(13.0))
 {
     METAL_LOCK();
-    MGLFXTemporalStream *stream = _fxTemporalStreams[@(name)];
+    MGLFXTemporalStream *stream = nil;
     int32_t status = MGL_FX_INVALID_CONFIGURATION;
     @try {
+        stream = _fxTemporalStreams[@(name)];
         if (stream) status = [self upscaleFXTemporal:stream objects:objects frame:frame];
     } @catch (NSException *exception) {
+        if (stream) stream->scaler = nil;
         NSLog(@"MGL MetalFX temporal: %@", exception.reason);
         status = MGL_FX_ENCODING_FAILED;
     } @finally {
