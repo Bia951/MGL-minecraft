@@ -87,12 +87,6 @@ void mglMetalCopyRows(const uint8_t *src,
                                    tex:(Texture *)tex
                  effectiveMipmapLevels:(GLuint)effectiveMipmapLevels;
 
-// === Texture upload helpers (extracted from createMTLTextureFromGLTexture:,
-// defined in MGLRenderer+Texture.m) ===
-- (void)fillTextureWithSafeInitialContents:(id<MTLTexture>)texture
-                                         tex:(Texture *)tex
-                                 pixelFormat:(MTLPixelFormat)pixelFormat;
-
 @end
 
 #endif /* MGLRenderer_Texture_Private_h */

@@ -5228,11 +5228,8 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return NULL;
     }
 
-    if (hasUploadableCPUData) {
-        if (![self uploadCPUTextureLevels:tex metal:texture]) return nil;
-    } else if (!tex->is_render_target && !mglMetalPixelFormatIsDepthOrStencil(pixelFormat)) {
-        [self fillTextureWithSafeInitialContents:texture tex:tex pixelFormat:pixelFormat];
-    }
+    // Storage allocation alone does not define texels or count as a GPU write.
+    if (hasUploadableCPUData && ![self uploadCPUTextureLevels:tex metal:texture]) return nil;
     tex->dirty_bits = 0;
 
     [self logMTLTextureMipDiagnostics:tex metal:texture effectiveMipLevels:effective_mipmap_levels];
