@@ -1925,27 +1925,6 @@ int mglRendererResolveVertexAttributeBufferIndex(GLMContext ctx,
 - (BOOL)resolveTextureStorage:(Texture *)tex
           effectiveMipmapLevels:(GLuint *)outEffectiveMipmapLevels
               storageMipmapped:(BOOL *)outStorageMipmapped;
-- (void)uploadDirty3DTextureLevels:(Texture *)tex
-                             metal:(id<MTLTexture>)texture
-                       pixelFormat:(MTLPixelFormat)pixelFormat
-                          numFaces:(uint)num_faces
-                  uploadLevelCount:(GLuint)upload_level_count
-                            texType:(MTLTextureType)tex_type
-                texture1DBackedBy2D:(BOOL)texture1DBackedBy2D;
-- (void)uploadDirtyArrayTextureLevels:(Texture *)tex
-                                metal:(id<MTLTexture>)texture
-                          pixelFormat:(MTLPixelFormat)pixelFormat
-                             numFaces:(uint)num_faces
-                     uploadLevelCount:(GLuint)upload_level_count
-                               texType:(MTLTextureType)tex_type
-                   texture1DBackedBy2D:(BOOL)texture1DBackedBy2D
-             texture1DArrayBackedBy2DArray:(BOOL)texture1DArrayBackedBy2DArray;
-- (void)uploadDirty2DTextureLevels:(Texture *)tex
-                             metal:(id<MTLTexture>)texture
-                       pixelFormat:(MTLPixelFormat)pixelFormat
-                          numFaces:(uint)num_faces
-                  uploadLevelCount:(GLuint)upload_level_count
-                texture1DBackedBy2D:(BOOL)texture1DBackedBy2D;
 - (void)logMTLTextureMipDiagnostics:(Texture *)tex
                               metal:(id<MTLTexture>)texture
                effectiveMipLevels:(GLuint)effective_mipmap_levels;
@@ -4886,11 +4865,6 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
     tex_desc.swizzle = MTLTextureSwizzleChannelsMake(channel_r, channel_g, channel_b, channel_a);
 }
 
-/* mglTextureUploadNeedsSingleChannelSwizzle, mglResolveR8SwizzledComponent,
- * and mglCreateSingleChannelSwizzledUpload now live in mgl_texture_compat.m —
- * see mgl_texture_compat.h. */
-
-
 - (id<MTLTexture>) createMTLTextureFromGLTexture:(Texture *) tex
 {
     // PROPER FIX: Enhanced pre-creation validation to prevent AGX driver issues
@@ -4983,7 +4957,7 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
             break;
 
         case GL_TEXTURE_CUBE_MAP_ARRAY:
-            num_faces = 6;
+            // All cube-array layers share one GL level record.
             tex_type = MTLTextureTypeCubeArray;
             is_array = true;
             break;
@@ -5254,90 +5228,12 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return NULL;
     }
 
-    BOOL cpuUploadRequired =
-        ((tex->dirty_bits & DIRTY_TEXTURE_DATA) != 0) && hasUploadableCPUData;
-    BOOL cpuUploadVerified = !cpuUploadRequired;
-    BOOL allLevelsUploaded = YES;
-
-    if (cpuUploadRequired)
-    {
-        if (![self uploadDirtyCPUTextureData:tex
-                                       metal:texture
-                                 pixelFormat:pixelFormat
-                                   numFaces:num_faces
-                           uploadLevelCount:upload_level_count
-                                    isArray:is_array
-                         texture1DBackedBy2D:texture1DBackedBy2D
-                   texture1DArrayBackedBy2DArray:texture1DArrayBackedBy2DArray
-                                    texType:tex_type
-                        outAllLevelsUploaded:&allLevelsUploaded]) {
-            return nil;
-        }
+    if (hasUploadableCPUData) {
+        if (![self uploadCPUTextureLevels:tex metal:texture]) return nil;
+    } else if (!tex->is_render_target && !mglMetalPixelFormatIsDepthOrStencil(pixelFormat)) {
+        [self fillTextureWithSafeInitialContents:texture tex:tex pixelFormat:pixelFormat];
     }
-    else
-    {
-        if (hasUploadableCPUData) {
-            [self reUploadExistingCPUTextureData:tex
-                                            metal:texture
-                                      pixelFormat:pixelFormat
-                                        numFaces:num_faces
-                                uploadLevelCount:upload_level_count
-                                          isArray:is_array
-                               texture1DBackedBy2D:texture1DBackedBy2D
-                         texture1DArrayBackedBy2DArray:texture1DArrayBackedBy2DArray
-                                             texType:tex_type];
-        } else if (tex->is_render_target || mglMetalPixelFormatIsDepthOrStencil(pixelFormat)) {
-            static uint64_t s_skipRenderTargetFillLogs = 0;
-            uint64_t hit = ++s_skipRenderTargetFillLogs;
-            if (hit <= 64ull || (hit % 512ull) == 0ull) {
-                NSLog(@"MGL TEXTURE SKIP implicit fill tex=%u renderTarget=%u format=%lu sourceSafe=0 hit=%llu",
-                      (unsigned)tex->name,
-                      (unsigned)tex->is_render_target,
-                      (unsigned long)pixelFormat,
-                      (unsigned long long)hit);
-            }
-        } else {
-            [self fillTextureWithSafeInitialContents:texture
-                                                 tex:tex
-                                         pixelFormat:pixelFormat];
-        }
-    }
-
-    if (cpuUploadRequired && tex->target == GL_TEXTURE_2D && texture.textureType == MTLTextureType2D) {
-        BOOL fullCPUUploadVerified = [self uploadFullCPUTextureDataIntoTexture:tex
-                                                                           metal:texture
-                                                                          reason:"createMTLTexture.cpuData"];
-        cpuUploadVerified = allLevelsUploaded && fullCPUUploadVerified;
-    } else if (cpuUploadRequired) {
-        /*
-         * Non-2D uploads still use the legacy creation path above. The current GUI
-         * atlas failure is 2D; avoid changing array/cube semantics in this pass.
-         * If any mip level was skipped (invalid layout, NULL data, etc.) keep
-         * DIRTY_TEXTURE_DATA set so the level gets retried on next bind.
-         */
-        cpuUploadVerified = allLevelsUploaded;
-    }
-
-    if (cpuUploadRequired && !cpuUploadVerified) {
-        static uint64_t s_createTextureCPUUploadIncompleteLogs = 0;
-        uint64_t hit = ++s_createTextureCPUUploadIncompleteLogs;
-        if (hit <= 64ull || (hit % 512ull) == 0ull) {
-            TextureLevel *level0 = mglTraceTextureBaseLevel(tex);
-            NSLog(@"MGL TEXTURE CREATE CPU-UPLOAD INCOMPLETE tex=%u target=0x%x dirtyBefore=0x%x level0=%ux%u source=%u upload=%lu hit=%llu",
-                  (unsigned)tex->name,
-                  (unsigned)tex->target,
-                  (unsigned)tex->dirty_bits,
-                  level0 ? (unsigned)level0->width : 0u,
-                  level0 ? (unsigned)level0->height : 0u,
-                  level0 ? (unsigned)level0->last_init_source : 0u,
-                  (unsigned long)(level0 ? level0->last_upload_size : 0u),
-                  (unsigned long long)hit);
-        }
-        tex->dirty_bits &= ~(DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_ACCESS);
-        tex->dirty_bits |= DIRTY_TEXTURE_DATA;
-    } else {
-        tex->dirty_bits = 0;
-    }
+    tex->dirty_bits = 0;
 
     [self logMTLTextureMipDiagnostics:tex metal:texture effectiveMipLevels:effective_mipmap_levels];
 
@@ -10551,7 +10447,7 @@ static id<MTLTexture> mglComputeImageView(id<MTLTexture> texture, const ImageUni
 
 
 /* Map GL internal format to the (format, type) pair that matches the CPU
- * storage layout used by mglCreateRGBA8ExpandedUpload / channel expansion.
+ * storage layout used by mglExpandTextureUpload.
  * Used for format-converting readback in mtlCopyImageSubData when CPU bpp
  * differs from Metal bpp.  Returns GL_FALSE if no mapping is known. */
 GLboolean mglGetCPUFormatTypeForInternalFormat(GLenum internalformat,

@@ -146,15 +146,7 @@ id<MTLTexture> mglSampledTextureViewForBaseLevel(Texture *ptr,
  * case of single-channel R8 swizzle expansion at upload time. */
 NSUInteger mglStoredColorComponentsForTexture(Texture *tex);
 MTLTextureSwizzle mglMTLSwizzleForGLSwizzle(Texture *tex, GLenum swizzle);
-bool mglTextureUploadNeedsSingleChannelSwizzle(Texture *tex);
-uint8_t mglResolveR8SwizzledComponent(Texture *tex, GLenum swizzle, uint8_t red);
-uint8_t *mglCreateSingleChannelSwizzledUpload(Texture *tex,
-                                              const uint8_t *srcData,
-                                              NSUInteger width,
-                                              NSUInteger height,
-                                              NSUInteger srcBytesPerRow,
-                                              NSUInteger *outBytesPerRow,
-                                              NSUInteger *outBytesPerImage);
+bool mglTextureUploadNeedsSingleChannelSwizzle(const Texture *tex);
 
 /* === RGB → RGBA channel expansion ===
  *
@@ -167,26 +159,11 @@ bool mglTextureNeedsChannelExpansion(GLenum internalformat,
                                      MTLPixelFormat pixelFormat);
 uint32_t mglReadPackedUploadLE(const uint8_t *src, NSUInteger bytes);
 uint8_t mglExpandUNormBitsTo8(uint32_t value, uint32_t bits);
-uint8_t *mglCreateChannelExpandedUpload(Texture *tex,
-                                        MTLPixelFormat pixelFormat,
-                                        const uint8_t *srcData,
-                                        NSUInteger width,
-                                        NSUInteger height,
-                                        NSUInteger srcBytesPerRow,
-                                        NSUInteger *outBytesPerRow,
-                                        NSUInteger *outBytesPerImage);
-
-/* Create expanded upload data for legacy packed RGB formats (GL_RGB4/5/10/12,
- * GL_RGBA2/4, GL_RGB5_A1, GL_R3_G3_B2) that are backed by Metal RGBA8.
- * Reads packed pixels from `srcData` and writes RGBA8 to a newly malloc'd
- * buffer.  Returns NULL on failure. */
-uint8_t *mglCreateRGBA8ExpandedUpload(Texture *tex,
-                                      const uint8_t *srcData,
-                                      NSUInteger width,
-                                      NSUInteger height,
-                                      NSUInteger srcBytesPerRow,
-                                      NSUInteger *outBytesPerRow,
-                                      NSUInteger *outBytesPerImage);
+// On success, NULL means the original layout is usable. Free any returned storage.
+bool mglExpandTextureUpload(const Texture *tex, MTLPixelFormat format, const void *source,
+                            NSUInteger available, NSUInteger width, NSUInteger height,
+                            NSUInteger depth, NSUInteger *rowPitch, NSUInteger *imagePitch,
+                            void **expanded);
 
 /* === Layer pixel format / compressed block helpers === */
 
@@ -373,6 +350,7 @@ static inline bool mglTextureHasUploadableCPUData(Texture *tex, int numFaces, GL
         return false;
     }
 
+    levelCount = MIN(levelCount, MIN(tex->num_levels, tex->mipmap_levels));
     for (int face = 0; face < numFaces; face++) {
         if (!tex->faces[face].levels) {
             continue;

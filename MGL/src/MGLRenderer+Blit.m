@@ -4617,45 +4617,19 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                 }
             }
 
-            /* Write the full level back with origin (0,0,0).
-             * For bpp mismatch, expand CPU data to Metal format first. */
+            NSUInteger uploadRow = levelPitch, uploadImage = levelImageBytes;
+            void *expanded = NULL;
+            if (bppMismatch && (!mglExpandTextureUpload(dstTex, dstTexture.pixelFormat,
+                    fullLevelBytes, fullTotalBytes, levelWidth, levelHeight, levelDepth,
+                    &uploadRow, &uploadImage, &expanded) || !expanded)) {
+                free(fullLevelBytes);
+                free(stagingBytes);
+                return NO;
+            }
             @try {
                 MTLRegion fullRegion = MTLRegionMake3D(0, 0, 0, levelWidth, levelHeight, levelDepth);
-                if (bppMismatch) {
-                    NSUInteger expandedBPR = 0, expandedBPI = 0;
-                    void *expandedData = NULL;
-                    if (mglTextureInternalFormatNeedsRGBA8Expansion(
-                            dstTex->internalformat, dstTexture.pixelFormat)) {
-                        expandedData = mglCreateRGBA8ExpandedUpload(
-                            dstTex, (const uint8_t *)fullLevelBytes,
-                            levelWidth, levelHeight * levelDepth,
-                            levelPitch, &expandedBPR, &expandedBPI);
-                    } else if (mglTextureNeedsChannelExpansion(
-                            dstTex->internalformat, dstTexture.pixelFormat)) {
-                        expandedData = mglCreateChannelExpandedUpload(
-                            dstTex, dstTexture.pixelFormat,
-                            (const uint8_t *)fullLevelBytes,
-                            levelWidth, levelHeight * levelDepth,
-                            levelPitch, &expandedBPR, &expandedBPI);
-                    }
-                    if (expandedData) {
-                        [dstTexture replaceRegion:fullRegion
-                                      mipmapLevel:(NSUInteger)dstLevel
-                                        withBytes:expandedData
-                                      bytesPerRow:expandedBPR];
-                        free(expandedData);
-                    } else {
-                        [dstTexture replaceRegion:fullRegion
-                                      mipmapLevel:(NSUInteger)dstLevel
-                                        withBytes:fullLevelBytes
-                                      bytesPerRow:levelPitch];
-                    }
-                } else {
-                    [dstTexture replaceRegion:fullRegion
-                                  mipmapLevel:(NSUInteger)dstLevel
-                                    withBytes:fullLevelBytes
-                                  bytesPerRow:levelPitch];
-                }
+                [dstTexture replaceRegion:fullRegion mipmapLevel:dstLevel slice:0
+                                withBytes:expanded ?: fullLevelBytes bytesPerRow:uploadRow bytesPerImage:uploadImage];
             } @catch (NSException *exception) {
                 free(stagingBytes);
                 free(fullLevelBytes);
@@ -4663,6 +4637,8 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                       exception);
                 mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
                 return YES;
+            } @finally {
+                free(expanded);
             }
 
             /* Update CPU data to reflect the merged result */

@@ -124,7 +124,7 @@ bool mglPackedCPUPixelLayoutForInternalFormat(GLenum internalformat,
      * no unused bits).  The nominal GL bit counts (4+4+4=12 or 5+5+5=15)
      * leave unused bits which cause the generic packed path to reject them.
      * Use the actual 5_6_5 storage layout so CPU conversion matches what
-     * mglCreateRGBA8ExpandedUpload expects.  MSB-first: R[11:15], G[5:10],
+     * mglExpandTextureUpload expects.  MSB-first: R[11:15], G[5:10],
      * B[0:4]. */
     if (internalformat == GL_RGB4 || internalformat == GL_RGB5) {
         if (storage_pixel_size != 2u) {

@@ -264,7 +264,7 @@ MTLTextureSwizzle mglMTLSwizzleForGLSwizzle(Texture *tex, GLenum swizzle)
     }
 }
 
-bool mglTextureUploadNeedsSingleChannelSwizzle(Texture *tex)
+bool mglTextureUploadNeedsSingleChannelSwizzle(const Texture *tex)
 {
     if (!tex || !tex->params.swizzled) {
         return false;
@@ -279,9 +279,8 @@ bool mglTextureUploadNeedsSingleChannelSwizzle(Texture *tex)
     }
 }
 
-uint8_t mglResolveR8SwizzledComponent(Texture *tex, GLenum swizzle, uint8_t red)
+static uint8_t mglResolveR8SwizzledComponent(GLenum swizzle, uint8_t red)
 {
-    (void)tex;
 
     switch (swizzle)
     {
@@ -296,45 +295,9 @@ uint8_t mglResolveR8SwizzledComponent(Texture *tex, GLenum swizzle, uint8_t red)
     }
 }
 
-uint8_t *mglCreateSingleChannelSwizzledUpload(Texture *tex,
-                                              const uint8_t *srcData,
-                                              NSUInteger width,
-                                              NSUInteger height,
-                                              NSUInteger srcBytesPerRow,
-                                              NSUInteger *outBytesPerRow,
-                                              NSUInteger *outBytesPerImage)
+static bool mglExpandR8(const Texture *tex, MTLPixelFormat format)
 {
-    if (!tex || !srcData || width == 0 || height == 0 || !outBytesPerRow || !outBytesPerImage) {
-        return NULL;
-    }
-
-    NSUInteger dstBytesPerRow = width * 4u;
-    NSUInteger dstBytesPerImage = dstBytesPerRow * height;
-    if (dstBytesPerImage == 0 || dstBytesPerImage > (512 * 1024 * 1024)) {
-        return NULL;
-    }
-
-    uint8_t *dst = (uint8_t *)malloc(dstBytesPerImage);
-    if (!dst) {
-        return NULL;
-    }
-
-    for (NSUInteger row = 0; row < height; row++) {
-        uint8_t *dstRow = dst + row * dstBytesPerRow;
-        const uint8_t *srcRow = srcData + row * srcBytesPerRow;
-        for (NSUInteger x = 0; x < width; x++) {
-            uint8_t red = srcRow[x];
-            uint8_t *out = dstRow + (x * 4u);
-            out[0] = mglResolveR8SwizzledComponent(tex, tex->params.swizzle_r, red);
-            out[1] = mglResolveR8SwizzledComponent(tex, tex->params.swizzle_g, red);
-            out[2] = mglResolveR8SwizzledComponent(tex, tex->params.swizzle_b, red);
-            out[3] = mglResolveR8SwizzledComponent(tex, tex->params.swizzle_a, red);
-        }
-    }
-
-    *outBytesPerRow = dstBytesPerRow;
-    *outBytesPerImage = dstBytesPerImage;
-    return dst;
+    return format == MTLPixelFormatRGBA8Unorm && mglTextureUploadNeedsSingleChannelSwizzle(tex);
 }
 
 bool mglTextureInternalFormatNeedsRGBA8Expansion(GLenum internalformat,
@@ -440,139 +403,15 @@ bool mglTextureRequiresUploadExpansion(const Texture *tex)
 {
     id<MTLTexture> backing = (__bridge id<MTLTexture>)tex->mtl_data;
     MTLPixelFormat format = backing.pixelFormat;
-    return mglTextureInternalFormatNeedsRGBA8Expansion(tex->internalformat, format) ||
+    return mglExpandR8(tex, format) ||
+           mglTextureInternalFormatNeedsRGBA8Expansion(tex->internalformat, format) ||
            mglTextureNeedsChannelExpansion(tex->internalformat, format);
 }
 
-uint8_t *mglCreateChannelExpandedUpload(Texture *tex,
-                                        MTLPixelFormat pixelFormat,
-                                        const uint8_t *srcData,
-                                        NSUInteger width,
-                                        NSUInteger height,
-                                        NSUInteger srcBytesPerRow,
-                                        NSUInteger *outBytesPerRow,
-                                        NSUInteger *outBytesPerImage)
+static NSUInteger rgba8SourceSize(GLenum internal)
 {
-    if (!tex || !srcData || width == 0 || height == 0 ||
-        srcBytesPerRow == 0 || !outBytesPerRow || !outBytesPerImage) {
-        return NULL;
-    }
-
-    /* Determine source and destination parameters */
-    NSUInteger srcCompBytes = 0;  /* bytes per component in source */
-    NSUInteger dstCompBytes = 0;  /* bytes per component in destination */
-    NSUInteger srcPixelBytes = 0; /* bytes per pixel in source (3 channels) */
-    NSUInteger dstPixelBytes = 0; /* bytes per pixel in destination (4 channels) */
-
-    /* Alpha default value as uint64_t to handle all sizes */
-    uint64_t alphaDefault = 0;
-
-    switch (pixelFormat) {
-        case MTLPixelFormatRGBA16Unorm:
-            srcCompBytes = 2; dstCompBytes = 2;
-            srcPixelBytes = 6; dstPixelBytes = 8;
-            alphaDefault = 65535; /* 1.0 in unorm16 */
-            break;
-        case MTLPixelFormatRGBA16Snorm:
-            srcCompBytes = 2; dstCompBytes = 2;
-            srcPixelBytes = 6; dstPixelBytes = 8;
-            alphaDefault = 32767; /* 1.0 in snorm16 */
-            break;
-        case MTLPixelFormatRGBA16Float:
-            srcCompBytes = 2; dstCompBytes = 2;
-            srcPixelBytes = 6; dstPixelBytes = 8;
-            alphaDefault = 0x3C00; /* 1.0 in half float */
-            break;
-        case MTLPixelFormatRGBA16Sint:
-            srcCompBytes = 2; dstCompBytes = 2;
-            srcPixelBytes = 6; dstPixelBytes = 8;
-            alphaDefault = 1;
-            break;
-        case MTLPixelFormatRGBA16Uint:
-            srcCompBytes = 2; dstCompBytes = 2;
-            srcPixelBytes = 6; dstPixelBytes = 8;
-            alphaDefault = 1;
-            break;
-        case MTLPixelFormatRGBA32Float:
-            srcCompBytes = 4; dstCompBytes = 4;
-            srcPixelBytes = 12; dstPixelBytes = 16;
-            { float f = 1.0f; memcpy(&alphaDefault, &f, sizeof(f)); }
-            break;
-        case MTLPixelFormatRGBA32Sint:
-            srcCompBytes = 4; dstCompBytes = 4;
-            srcPixelBytes = 12; dstPixelBytes = 16;
-            alphaDefault = 1;
-            break;
-        case MTLPixelFormatRGBA32Uint:
-            srcCompBytes = 4; dstCompBytes = 4;
-            srcPixelBytes = 12; dstPixelBytes = 16;
-            alphaDefault = 1;
-            break;
-        default:
-            return NULL;
-    }
-
-    /* Verify source pixel bytes match internal format */
-    size_t expectedSrcBytes = sizeForInternalFormat(tex->internalformat, 0, 0);
-    if (expectedSrcBytes > 0 && expectedSrcBytes != srcPixelBytes) {
-        /* For GL_RGB12, sizeForInternalFormat might return a different value.
-         * Use the expected value if it's reasonable. */
-        if (tex->internalformat == GL_RGB12 && expectedSrcBytes == 6) {
-            /* OK - RGB12 is stored as 3x16-bit = 6 bytes */
-        } else if (expectedSrcBytes != srcPixelBytes) {
-            return NULL;
-        }
-    }
-
-    if (srcBytesPerRow < width * srcPixelBytes) {
-        return NULL;
-    }
-
-    NSUInteger dstBytesPerRow = width * dstPixelBytes;
-    NSUInteger dstBytesPerImage = dstBytesPerRow * height;
-    if (dstBytesPerImage == 0 || dstBytesPerImage > (512 * 1024 * 1024)) {
-        return NULL;
-    }
-
-    uint8_t *dst = (uint8_t *)malloc(dstBytesPerImage);
-    if (!dst) {
-        return NULL;
-    }
-
-    for (NSUInteger row = 0; row < height; row++) {
-        const uint8_t *srcRow = srcData + row * srcBytesPerRow;
-        uint8_t *dstRow = dst + row * dstBytesPerRow;
-        for (NSUInteger x = 0; x < width; x++) {
-            const uint8_t *srcPixel = srcRow + x * srcPixelBytes;
-            uint8_t *dstPixel = dstRow + x * dstPixelBytes;
-            /* Copy 3 channels (R, G, B) from source to destination */
-            memcpy(dstPixel, srcPixel, srcPixelBytes);
-            /* Set alpha channel to default value */
-            memcpy(dstPixel + srcPixelBytes, &alphaDefault, dstCompBytes);
-        }
-    }
-
-    *outBytesPerRow = dstBytesPerRow;
-    *outBytesPerImage = dstBytesPerImage;
-    return dst;
-}
-
-uint8_t *mglCreateRGBA8ExpandedUpload(Texture *tex,
-                                      const uint8_t *srcData,
-                                      NSUInteger width,
-                                      NSUInteger height,
-                                      NSUInteger srcBytesPerRow,
-                                      NSUInteger *outBytesPerRow,
-                                      NSUInteger *outBytesPerImage)
-{
-    if (!tex || !srcData || width == 0 || height == 0 ||
-        srcBytesPerRow == 0 || !outBytesPerRow || !outBytesPerImage ||
-        !mglTextureInternalFormatNeedsRGBA8Expansion(tex->internalformat, MTLPixelFormatRGBA8Unorm)) {
-        return NULL;
-    }
-
     NSUInteger srcPixelBytes = 0u;
-    switch (tex->internalformat) {
+    switch (internal) {
         case GL_R3_G3_B2:
             srcPixelBytes = 1u;
             break;
@@ -595,113 +434,163 @@ uint8_t *mglCreateRGBA8ExpandedUpload(Texture *tex,
             srcPixelBytes = 3u;
             break;
         default:
-            return NULL;
+            return 0;
     }
-    if (srcBytesPerRow < width * srcPixelBytes) {
-        return NULL;
+    return srcPixelBytes;
+}
+
+static void expandRGBA8Row(GLenum internal, const uint8_t *srcRow, uint8_t *dstRow,
+                           NSUInteger width, NSUInteger srcPixelBytes)
+{
+    for (NSUInteger x = 0; x < width; x++) {
+        const uint8_t *srcPixel = srcRow + x * srcPixelBytes;
+        uint32_t packed = mglReadPackedUploadLE(srcPixel, srcPixelBytes);
+        uint8_t r = 0u;
+        uint8_t g = 0u;
+        uint8_t b = 0u;
+        uint8_t a = 0xffu;
+
+        switch (internal) {
+            case GL_RGB8:
+            case GL_SRGB8:
+            case GL_RGB:
+                r = srcPixel[0];
+                g = srcPixel[1];
+                b = srcPixel[2];
+                a = 0xffu;
+                break;
+            case GL_RGB8_SNORM:
+                r = srcPixel[0];
+                g = srcPixel[1];
+                b = srcPixel[2];
+                a = 0x7fu;  /* 1.0 in snorm */
+                break;
+            case GL_RGB8I:
+            case GL_RGB8UI:
+                r = srcPixel[0];
+                g = srcPixel[1];
+                b = srcPixel[2];
+                a = 1u;  /* 1 in integer */
+                break;
+            case GL_R3_G3_B2:
+                r = mglExpandUNormBitsTo8((packed >> 5u) & 0x7u, 3u);
+                g = mglExpandUNormBitsTo8((packed >> 2u) & 0x7u, 3u);
+                b = mglExpandUNormBitsTo8(packed & 0x3u, 2u);
+                break;
+            case GL_RGB4:
+            case GL_RGB5:
+                /* CPU data is raw GL_UNSIGNED_SHORT_5_6_5 (unpackTexture
+                 * memcpy fallback when mglBuildCPUPixelLayout fails).
+                 * R at bits 11-15, G at bits 5-10, B at bits 0-4. */
+                r = mglExpandUNormBitsTo8((packed >> 11u) & 0x1fu, 5u);
+                g = mglExpandUNormBitsTo8((packed >> 5u) & 0x3fu, 6u);
+                b = mglExpandUNormBitsTo8(packed & 0x1fu, 5u);
+                break;
+            case GL_RGB10:
+                r = mglExpandUNormBitsTo8(packed & 0x3ffu, 10u);
+                g = mglExpandUNormBitsTo8((packed >> 10u) & 0x3ffu, 10u);
+                b = mglExpandUNormBitsTo8((packed >> 20u) & 0x3ffu, 10u);
+                break;
+            case GL_RGB12:
+                r = mglExpandUNormBitsTo8(packed & 0xfffu, 12u);
+                g = mglExpandUNormBitsTo8((packed >> 12u) & 0xfffu, 12u);
+                b = mglExpandUNormBitsTo8((packed >> 24u) & 0xfffu, 12u);
+                break;
+            case GL_RGBA2:
+                /* GL_RGBA2 stored as 4 bits/component (same as GL_RGBA4)
+                 * to preserve precision when CTS uses 4_4_4_4 type.
+                 * CPU layout stores R at bit_offset 12, G at 8, B at 4, A at 0. */
+            case GL_RGBA4:
+                /* CPU layout stores R at bit_offset 12, G at 8, B at 4, A at 0. */
+                r = mglExpandUNormBitsTo8((packed >> 12u) & 0xfu, 4u);
+                g = mglExpandUNormBitsTo8((packed >> 8u) & 0xfu, 4u);
+                b = mglExpandUNormBitsTo8((packed >> 4u) & 0xfu, 4u);
+                a = mglExpandUNormBitsTo8(packed & 0xfu, 4u);
+                break;
+            case GL_RGB5_A1:
+                /* CPU layout stores R at bit_offset 11, G at 6, B at 1, A at 0. */
+                r = mglExpandUNormBitsTo8((packed >> 11u) & 0x1fu, 5u);
+                g = mglExpandUNormBitsTo8((packed >> 6u) & 0x1fu, 5u);
+                b = mglExpandUNormBitsTo8((packed >> 1u) & 0x1fu, 5u);
+                a = (packed & 0x1u) ? 0xffu : 0x00u;
+                break;
+            default:
+                break;
+        }
+
+        uint8_t *out = dstRow + x * 4u;
+        out[0] = r;
+        out[1] = g;
+        out[2] = b;
+        out[3] = a;
     }
+}
 
-    NSUInteger dstBytesPerRow = width * 4u;
-    NSUInteger dstBytesPerImage = dstBytesPerRow * height;
-    if (dstBytesPerImage == 0 || dstBytesPerImage > (512 * 1024 * 1024)) {
-        return NULL;
-    }
+bool mglExpandTextureUpload(const Texture *tex, MTLPixelFormat format, const void *source,
+                            NSUInteger available, NSUInteger width, NSUInteger height,
+                            NSUInteger depth, NSUInteger *rowPitch, NSUInteger *imagePitch,
+                            void **expanded)
+{
+    *expanded = NULL;
+    GLenum internal = tex->internalformat;
+    bool swizzle = mglExpandR8(tex, format);
+    bool rgba8 = mglTextureInternalFormatNeedsRGBA8Expansion(internal, format);
+    if (!swizzle && !rgba8 && !mglTextureNeedsChannelExpansion(internal, format)) return true;
 
-    uint8_t *dst = (uint8_t *)malloc(dstBytesPerImage);
-    if (!dst) {
-        return NULL;
-    }
-
-    for (NSUInteger row = 0; row < height; row++) {
-        const uint8_t *srcRow = srcData + row * srcBytesPerRow;
-        uint8_t *dstRow = dst + row * dstBytesPerRow;
-        for (NSUInteger x = 0; x < width; x++) {
-            const uint8_t *srcPixel = srcRow + x * srcPixelBytes;
-            uint32_t packed = mglReadPackedUploadLE(srcPixel, srcPixelBytes);
-            uint8_t r = 0u;
-            uint8_t g = 0u;
-            uint8_t b = 0u;
-            uint8_t a = 0xffu;
-
-            switch (tex->internalformat) {
-                case GL_RGB8:
-                case GL_SRGB8:
-                case GL_RGB:
-                    r = srcPixel[0];
-                    g = srcPixel[1];
-                    b = srcPixel[2];
-                    a = 0xffu;
-                    break;
-                case GL_RGB8_SNORM:
-                    r = srcPixel[0];
-                    g = srcPixel[1];
-                    b = srcPixel[2];
-                    a = 0x7fu;  /* 1.0 in snorm */
-                    break;
-                case GL_RGB8I:
-                case GL_RGB8UI:
-                    r = srcPixel[0];
-                    g = srcPixel[1];
-                    b = srcPixel[2];
-                    a = 1u;  /* 1 in integer */
-                    break;
-                case GL_R3_G3_B2:
-                    r = mglExpandUNormBitsTo8((packed >> 5u) & 0x7u, 3u);
-                    g = mglExpandUNormBitsTo8((packed >> 2u) & 0x7u, 3u);
-                    b = mglExpandUNormBitsTo8(packed & 0x3u, 2u);
-                    break;
-                case GL_RGB4:
-                case GL_RGB5:
-                    /* CPU data is raw GL_UNSIGNED_SHORT_5_6_5 (unpackTexture
-                     * memcpy fallback when mglBuildCPUPixelLayout fails).
-                     * R at bits 11-15, G at bits 5-10, B at bits 0-4. */
-                    r = mglExpandUNormBitsTo8((packed >> 11u) & 0x1fu, 5u);
-                    g = mglExpandUNormBitsTo8((packed >> 5u) & 0x3fu, 6u);
-                    b = mglExpandUNormBitsTo8(packed & 0x1fu, 5u);
-                    break;
-                case GL_RGB10:
-                    r = mglExpandUNormBitsTo8(packed & 0x3ffu, 10u);
-                    g = mglExpandUNormBitsTo8((packed >> 10u) & 0x3ffu, 10u);
-                    b = mglExpandUNormBitsTo8((packed >> 20u) & 0x3ffu, 10u);
-                    break;
-                case GL_RGB12:
-                    r = mglExpandUNormBitsTo8(packed & 0xfffu, 12u);
-                    g = mglExpandUNormBitsTo8((packed >> 12u) & 0xfffu, 12u);
-                    b = mglExpandUNormBitsTo8((packed >> 24u) & 0xfffu, 12u);
-                    break;
-                case GL_RGBA2:
-                    /* GL_RGBA2 stored as 4 bits/component (same as GL_RGBA4)
-                     * to preserve precision when CTS uses 4_4_4_4 type.
-                     * CPU layout stores R at bit_offset 12, G at 8, B at 4, A at 0. */
-                case GL_RGBA4:
-                    /* CPU layout stores R at bit_offset 12, G at 8, B at 4, A at 0. */
-                    r = mglExpandUNormBitsTo8((packed >> 12u) & 0xfu, 4u);
-                    g = mglExpandUNormBitsTo8((packed >> 8u) & 0xfu, 4u);
-                    b = mglExpandUNormBitsTo8((packed >> 4u) & 0xfu, 4u);
-                    a = mglExpandUNormBitsTo8(packed & 0xfu, 4u);
-                    break;
-                case GL_RGB5_A1:
-                    /* CPU layout stores R at bit_offset 11, G at 6, B at 1, A at 0. */
-                    r = mglExpandUNormBitsTo8((packed >> 11u) & 0x1fu, 5u);
-                    g = mglExpandUNormBitsTo8((packed >> 6u) & 0x1fu, 5u);
-                    b = mglExpandUNormBitsTo8((packed >> 1u) & 0x1fu, 5u);
-                    a = (packed & 0x1u) ? 0xffu : 0x00u;
-                    break;
-                default:
-                    break;
-            }
-
-            uint8_t *out = dstRow + x * 4u;
-            out[0] = r;
-            out[1] = g;
-            out[2] = b;
-            out[3] = a;
+    NSUInteger component = 1;
+    uint32_t alpha = 1;
+    if (!rgba8 && !swizzle) {
+        switch (format) {
+            case MTLPixelFormatRGBA16Unorm: component = 2; alpha = 65535; break;
+            case MTLPixelFormatRGBA16Snorm: component = 2; alpha = 32767; break;
+            case MTLPixelFormatRGBA16Float: component = 2; alpha = 0x3c00; break;
+            case MTLPixelFormatRGBA16Sint:
+            case MTLPixelFormatRGBA16Uint: component = 2; break;
+            case MTLPixelFormatRGBA32Float: component = 4; alpha = 0x3f800000; break;
+            case MTLPixelFormatRGBA32Sint:
+            case MTLPixelFormatRGBA32Uint: component = 4; break;
+            default: return false;
         }
     }
+    NSUInteger srcPixel = swizzle ? 1 : (rgba8 ? rgba8SourceSize(internal) : 3 * component);
+    NSUInteger dstPixel = 4 * component;
+    if (!source || !width || !height || !depth || !srcPixel || width > *rowPitch / srcPixel ||
+        height - 1 > NSUIntegerMax / *rowPitch) return false;
+    NSUInteger lastRow = (height - 1) * *rowPitch;
+    if (lastRow > available || width * srcPixel > available - lastRow) return false;
+    NSUInteger span = lastRow + width * srcPixel;
+    if (depth > 1 && (*imagePitch < span || depth - 1 > (available - span) / *imagePitch))
+        return false;
 
-    *outBytesPerRow = dstBytesPerRow;
-    *outBytesPerImage = dstBytesPerImage;
-    return dst;
+    if (width > (512UL * 1024 * 1024) / dstPixel / height / depth) return false;
+    NSUInteger row = width * dstPixel, image = row * height;
+    uint8_t *result = malloc(image * depth);
+    if (!result) return false;
+    for (NSUInteger z = 0; z < depth; ++z) {
+        for (NSUInteger y = 0; y < height; ++y) {
+            const uint8_t *src = (const uint8_t *)source + z * *imagePitch + y * *rowPitch;
+            uint8_t *dst = result + z * image + y * row;
+            if (swizzle) {
+                for (NSUInteger x = 0; x < width; ++x) {
+                    dst[4*x]   = mglResolveR8SwizzledComponent(tex->params.swizzle_r, src[x]);
+                    dst[4*x+1] = mglResolveR8SwizzledComponent(tex->params.swizzle_g, src[x]);
+                    dst[4*x+2] = mglResolveR8SwizzledComponent(tex->params.swizzle_b, src[x]);
+                    dst[4*x+3] = mglResolveR8SwizzledComponent(tex->params.swizzle_a, src[x]);
+                }
+            } else if (rgba8) {
+                expandRGBA8Row(internal, src, dst, width, srcPixel);
+            } else {
+                for (NSUInteger x = 0; x < width; ++x) {
+                    memcpy(dst + x * dstPixel, src + x * srcPixel, srcPixel);
+                    memcpy(dst + x * dstPixel + srcPixel, &alpha, component);
+                }
+            }
+        }
+    }
+    *expanded = result;
+    *rowPitch = row;
+    *imagePitch = image;
+    return true;
 }
 
 /* === Layer pixel format helpers === */

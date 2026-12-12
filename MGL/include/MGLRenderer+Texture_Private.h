@@ -59,9 +59,7 @@ void mglMetalCopyRows(const uint8_t *src,
                             depth:(NSUInteger)depth
                             level:(NSUInteger)level
                             slice:(NSUInteger)slice;
-- (bool)uploadFullCPUTextureDataIntoTexture:(Texture *)tex
-                                      metal:(id<MTLTexture>)texture
-                                     reason:(const char *)reason;
+- (bool)uploadCPUTextureLevels:(Texture *)tex metal:(id<MTLTexture>)texture;
 
 // === Texture readback ===
 - (void)mtlReadDrawable:(GLMContext)glm_ctx
@@ -91,30 +89,9 @@ void mglMetalCopyRows(const uint8_t *src,
 
 // === Texture upload helpers (extracted from createMTLTextureFromGLTexture:,
 // defined in MGLRenderer+Texture.m) ===
-- (void)reUploadExistingCPUTextureData:(Texture *)tex
-                                metal:(id<MTLTexture>)texture
-                          pixelFormat:(MTLPixelFormat)pixelFormat
-                            numFaces:(uint)num_faces
-                    uploadLevelCount:(GLuint)upload_level_count
-                              isArray:(BOOL)is_array
-                   texture1DBackedBy2D:(BOOL)texture1DBackedBy2D
-             texture1DArrayBackedBy2DArray:(BOOL)texture1DArrayBackedBy2DArray
-                             texType:(MTLTextureType)tex_type;
-
 - (void)fillTextureWithSafeInitialContents:(id<MTLTexture>)texture
                                          tex:(Texture *)tex
                                  pixelFormat:(MTLPixelFormat)pixelFormat;
-
-- (BOOL)uploadDirtyCPUTextureData:(Texture *)tex
-                            metal:(id<MTLTexture>)texture
-                      pixelFormat:(MTLPixelFormat)pixelFormat
-                        numFaces:(uint)num_faces
-                uploadLevelCount:(GLuint)upload_level_count
-                         isArray:(BOOL)is_array
-              texture1DBackedBy2D:(BOOL)texture1DBackedBy2D
-        texture1DArrayBackedBy2DArray:(BOOL)texture1DArrayBackedBy2DArray
-                         texType:(MTLTextureType)tex_type
-            outAllLevelsUploaded:(BOOL *)outAllLevelsUploaded;
 
 @end
 

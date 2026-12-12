@@ -136,6 +136,32 @@ static void check_unpack_conversion(void)
         failures += !ok;
         glDeleteTextures(1, &src);
     }
+    // R8 swizzles use RGBA backing. Check initial data and an in-place update.
+    GLuint red;
+    glCreateTextures(GL_TEXTURE_2D, 1, &red);
+    glBindTextureUnit(0, red);
+    glTextureParameteri(red, GL_TEXTURE_SWIZZLE_G, GL_RED);
+    glTextureParameteri(red, GL_TEXTURE_SWIZZLE_B, GL_ONE);
+    glTextureStorage2D(red, 1, GL_R8, 3, 2);
+    const GLubyte rows[2][4] = {{5, 6, 7, 0}, {8, 9, 10, 0}};
+    glTextureSubImage2D(red, 0, 0, 0, 3, 2, GL_RED, GL_UNSIGNED_BYTE, rows);
+    for (int pass = 0; pass < 2; ++pass) {
+        const GLubyte patch = 77;
+        if (pass) glTextureSubImage2D(red, 0, 1, 1, 1, 1, GL_RED, GL_UNSIGNED_BYTE, &patch);
+        glDispatchCompute(3, 2, 1);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        GLubyte pixels[6][4] = {0};
+        glGetTextureImage(dst, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+        int ok = glGetError() == GL_NO_ERROR;
+        for (int j = 0; j < 6; ++j) {
+            GLubyte v = pass && j == 4 ? patch : 5 + j;
+            ok &= !memcmp(pixels[j], (GLubyte[]){v, v, 255, 255}, 4);
+        }
+        fprintf(stderr, "[%s] R8 swizzle pass=%d center=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL",
+                pass, pixels[4][0], pixels[4][1], pixels[4][2], pixels[4][3]);
+        failures += !ok;
+    }
+    glDeleteTextures(1, &red);
     glUseProgram(0);
     glDeleteProgram(program);
     glDeleteTextures(1, &dst);
@@ -146,6 +172,59 @@ static void check_unpack_conversion(void)
     glNamedBufferData(pbo, 32, NULL, GL_STATIC_DRAW);
     failures += glGetError() != GL_INVALID_OPERATION;
     glDeleteBuffers(1, &pbo);
+}
+
+static void check_rgb_layers(GLenum target)
+{
+    char shader[512];
+    const char *kind = target == GL_TEXTURE_3D ? "sampler3D" : "sampler2DArray";
+    snprintf(shader, sizeof(shader),
+        "#version 450 core\n"
+        "layout(local_size_x=1, local_size_y=1) in;\n"
+        "layout(binding=0) uniform %s src;\n"
+        "layout(rgba8,binding=1) uniform writeonly image2D dst;\n"
+        "void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);"
+        "imageStore(dst,p,texelFetch(src,ivec3(p.x,p.y%%3,p.y/3),0));}\n", kind);
+    GLuint program = link_compute(shader);
+    if (!program) { ++failures; return; }
+    glUseProgram(program);
+    GLenum formats[] = {GL_RGB8, GL_RGB16F, GL_RGB32F};
+    for (int i = 0; i < 3; ++i) {
+        GLuint src, dst;
+        glCreateTextures(target, 1, &src);
+        glBindTexture(target, src);
+        glTextureParameteri(src, GL_TEXTURE_MAX_LEVEL, 0);
+        glCreateTextures(GL_TEXTURE_2D, 1, &dst);
+        glTextureStorage2D(dst, 1, GL_RGBA8, 4, 9);
+        glBindTextureUnit(0, src);
+        glBindImageTexture(1, dst, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+        GLubyte data[9][4][4], pixels[9][4][4] = {0};
+        for (int y = 0; y < 9; ++y)
+            for (int x = 0; x < 4; ++x)
+                memcpy(data[y][x], (GLubyte[]){20*y, 51*x, 153, 255}, 4);
+        glTexImage3D(target, 0, formats[i], 4, 3, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        glDispatchCompute(4, 9, 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glGetTextureImage(dst, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+        int initial = glGetError() == GL_NO_ERROR && !memcmp(data, pixels, sizeof(data));
+        fprintf(stderr, "[%s] %s 0x%x initial layers\n", initial ? "PASS" : "FAIL", kind, formats[i]);
+        failures += !initial;
+        GLubyte patch[2][4] = {{3, 5, 7, 255}, {13, 15, 17, 255}};
+        glTextureSubImage3D(src, 0, 1, 1, 1, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, patch);
+        memcpy(data[4][1], patch[0], 4);
+        memcpy(data[7][1], patch[1], 4);
+        glDispatchCompute(4, 9, 1);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glGetTextureImage(dst, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+        int ok = glGetError() == GL_NO_ERROR && !memcmp(data, pixels, sizeof(data));
+        fprintf(stderr, "[%s] %s 0x%x patched layers %u,%u\n",
+                ok ? "PASS" : "FAIL", kind, formats[i], pixels[4][1][0], pixels[7][1][0]);
+        failures += !ok;
+        glDeleteTextures(1, &src);
+        glDeleteTextures(1, &dst);
+    }
+    glUseProgram(0);
+    glDeleteProgram(program);
 }
 
 static int check_cube_array_mip_gpu_copy(void)
@@ -247,6 +326,8 @@ int main(void) {
     check_pixels("derived mip after GPU generation",pixels,4);
     failures += check_partial_framebuffer_copy(fbo);
     check_unpack_conversion();
+    check_rgb_layers(GL_TEXTURE_3D);
+    check_rgb_layers(GL_TEXTURE_2D_ARRAY);
     failures += check_cube_array_mip_gpu_copy();
     glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, textures[0], 0);
     /* Resize sequence: delete an attached color texture, then replace depth

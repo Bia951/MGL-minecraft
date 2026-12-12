@@ -806,10 +806,10 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
             !storageShapeChanged &&
             (tex->dirty_bits & DIRTY_TEXTURE_DATA) != 0) {
             id<MTLTexture> existingTexture = (__bridge id<MTLTexture>)(tex->mtl_data);
-            if (existingTexture &&
-                [self uploadFullCPUTextureDataIntoTexture:tex
-                                                     metal:existingTexture
-                                                    reason:"bindMTLTexture.dirtyData"]) {
+            if (tex->target == GL_TEXTURE_2D && existingTexture.textureType == MTLTextureType2D &&
+                [self uploadCPUTextureLevels:tex metal:existingTexture]) {
+                tex->dirty_bits &= ~DIRTY_TEXTURE_DATA;
+                [self recordGPUSuccess];
                 textureNeedsRebuild =
                     (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_ACCESS)) != 0;
                 samplerNeedsRebuild =
