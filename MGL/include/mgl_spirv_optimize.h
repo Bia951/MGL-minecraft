@@ -16,6 +16,9 @@ extern "C" {
  * unchanged. */
 bool mglOptimizeSPIRVForPerformance(unsigned **words, size_t *word_count);
 
+/* Lower a glslang vertex module for Metal, with the same ownership contract. */
+bool mglLowerInstanceID(unsigned **words, size_t *word_count);
+
 #ifdef __cplusplus
 }
 #endif
