@@ -4,6 +4,7 @@
 #import "mgl_msl_compat.h"
 #include <assert.h>
 #include "mgl_spirv_compile.h"
+#include "mgl_ir_postprocess.h"
 
 static void checkLayout(void)
 {
@@ -109,6 +110,50 @@ static void checkReflection(GLMContext ctx)
     glDeleteShader(fs);
 }
 
+static void checkStrideRepair(GLMContext ctx)
+{
+    const char *src = "#version 450 core\nlayout(local_size_x=1) in;"
+        "layout(std140,binding=0) buffer S { float marker[2]; ivec2 values[2]; } data;"
+        "void main(){data.values[0]=data.values[1]+ivec2(data.marker[1]);}";
+    GLuint program = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &src);
+    Program *p = searchHashTable(&STATE(program_table), program);
+    assert(p && p->spirv[_COMPUTE_SHADER].ir);
+    Spirv *stage = &p->spirv[_COMPUTE_SHADER];
+    spvc_context context;
+    spvc_parsed_ir ir;
+    spvc_compiler compiler;
+    assert(spvc_context_create(&context) == SPVC_SUCCESS);
+    assert(spvc_context_parse_spirv(context, stage->ir, stage->size, &ir) == SPVC_SUCCESS);
+    assert(spvc_context_create_compiler(context, SPVC_BACKEND_MSL, ir,
+        SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &compiler) == SPVC_SUCCESS);
+
+    spvc_resources resources;
+    const spvc_reflected_resource *ssbo;
+    size_t count;
+    assert(spvc_compiler_create_shader_resources(compiler, &resources) == SPVC_SUCCESS);
+    assert(spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
+        &ssbo, &count) == SPVC_SUCCESS && count == 1);
+    spvc_type block = spvc_compiler_get_type_handle(compiler, ssbo->base_type_id);
+    unsigned values = spvc_type_get_member_type(block, 1);
+
+    // Force a reserved slot collision and reproduce the old glslang ivec2 stride.
+    Program *probe = calloc(1, sizeof(*probe));
+    SpirvResource buffer = {._id = ssbo->id, .name = "data"};
+    probe->spirv[_COMPUTE_SHADER].argument_buffer_set_mask = 1;
+    probe->spirv_resources_list[_COMPUTE_SHADER][SPVC_RESOURCE_TYPE_STORAGE_BUFFER] =
+        (SpirvResourceList){.count = 1, .list = &buffer};
+    for (int disabled = 1; disabled >= 0; --disabled) {
+        setenv("MGL_DISABLE_IR_REMAP", disabled ? "1" : "0", 1);
+        spvc_compiler_set_decoration(compiler, values, SpvDecorationArrayStride, 8);
+        mglRunIRPostprocessPipeline(ctx, probe, _COMPUTE_SHADER, compiler);
+        assert((buffer.binding == 0) == disabled);
+        assert(spvc_compiler_get_decoration(compiler, values, SpvDecorationArrayStride) == 16);
+    }
+    free(probe);
+    spvc_context_destroy(context);
+    glDeleteProgram(program);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -119,6 +164,7 @@ int main(void)
         MGLsetCurrentContext(ctx);
         checkBindings(ctx);
         checkReflection(ctx);
+        checkStrideRepair(ctx);
         assert(glGetError() == GL_NO_ERROR);
         destroyGLMContext(ctx);
         puts("renderer invariants: PASS");

@@ -80,10 +80,9 @@ typedef struct MGLIRPatchContext {
     spvc_resources resources;
 
     /* Counters for diagnostics. */
+    GLboolean debug_remap;
     int remapped_count;
 } MGLIRPatchContext;
-
-typedef GLboolean (*MGLIRPatchFn)(MGLIRPatchContext *ctx);
 
 /* Unified buffer-slot conflict detection.
  *
