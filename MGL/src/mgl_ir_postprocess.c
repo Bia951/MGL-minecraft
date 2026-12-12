@@ -21,49 +21,15 @@
 
 #include "mgl_ir_postprocess.h"
 #include "mgl_buffer_slots.h"
+#include "mgl_environment.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
-/* === Env var gates (evaluated once and cached) ===
- *
- * Thread-safety: these caches use non-atomic int reads/writes.  This is
- * consistent with the rest of the MGL codebase, which assumes a single-
- * threaded GL context (the GL context itself is not thread-safe, and
- * shader compilation happens on the context thread).  If MGL ever supports
- * multi-threaded shader compilation, these need atomic guards (e.g.
- * stdatomic / OSAtomic compare-and-swap on the cached value) or a
- * dispatch_once for the one-shot env-var init, so the lazy `if (x < 0)`
- * read-modify-write cannot race between threads. */
-
-static int g_ir_remap_debug = -1;
-static int g_ir_remap_disabled = -1;
-static int g_assert_no_msl_rewrite = -1;
-
-static GLboolean mglIRRemapDebugEnabled(void)
-{
-    if (g_ir_remap_debug < 0) {
-        g_ir_remap_debug = getenv("MGL_DEBUG_IR_REMAP") != NULL ? 1 : 0;
-    }
-    return g_ir_remap_debug ? GL_TRUE : GL_FALSE;
-}
-
-static GLboolean mglIRRemapDisabled(void)
-{
-    if (g_ir_remap_disabled < 0) {
-        g_ir_remap_disabled = getenv("MGL_DISABLE_IR_REMAP") != NULL ? 1 : 0;
-    }
-    return g_ir_remap_disabled ? GL_TRUE : GL_FALSE;
-}
-
 GLboolean mglAssertNoMSLBindingRewriteEnabled(void)
 {
-    if (g_assert_no_msl_rewrite < 0) {
-        g_assert_no_msl_rewrite =
-            getenv("MGL_ASSERT_NO_MSL_BINDING_REWRITE") != NULL ? 1 : 0;
-    }
-    return g_assert_no_msl_rewrite ? GL_TRUE : GL_FALSE;
+    return mglEnvFlagEnabled("MGL_ASSERT_NO_MSL_BINDING_REWRITE");
 }
 
 /* === Path-detection helpers ===
@@ -274,12 +240,11 @@ static GLboolean is_glslang_bug_affected(spvc_basetype bt, unsigned vecsize,
  *     individual user-buffer slots to decide which need remapping.
  * Caching the flags here means those passes avoid re-scanning SPIRV-Cross
  * reflection and GLSL source on every conflict check. */
-static GLboolean ir_reflect_active_builtins(MGLIRPatchContext *ctx)
+static void ir_reflect_active_builtins(MGLIRPatchContext *ctx)
 {
     ctx->has_tessellation = mglProgramHasTessellation(ctx->program);
     ctx->vs_uses_cull_distance = mglVSUsesCullDistance(ctx->program);
     ctx->fs_uses_frag_coord = mglFSUsesFragCoord(ctx->program);
-    return GL_TRUE;
 }
 
 static GLboolean irBufferSlotConflictsForContext(const MGLIRPatchContext *ctx,
@@ -326,7 +291,7 @@ static GLboolean irBufferSlotConflictsForContext(const MGLIRPatchContext *ctx,
 
 /* Pass 2: Build the reserved-slot bitmap for this program/stage.
  * No IR mutation — populates ctx->reserved_slot_mask. */
-static GLboolean ir_reserve_internal_slots(MGLIRPatchContext *ctx)
+static void ir_reserve_internal_slots(MGLIRPatchContext *ctx)
 {
     ctx->reserved_slot_mask = 0;
     for (GLuint s = 0; s < kMGLMaxMetalVertexBufferCount; s++) {
@@ -335,7 +300,7 @@ static GLboolean ir_reserve_internal_slots(MGLIRPatchContext *ctx)
         }
     }
 
-    if (mglIRRemapDebugEnabled()) {
+    if (ctx->debug_remap) {
         fprintf(stderr,
                 "MGL IR DEBUG: program=%u stage=%d reserved slots:",
                 ctx->program->name, ctx->stage);
@@ -348,7 +313,6 @@ static GLboolean ir_reserve_internal_slots(MGLIRPatchContext *ctx)
                 ctx->has_tessellation, ctx->vs_uses_cull_distance,
                 ctx->fs_uses_frag_coord);
     }
-    return GL_TRUE;
 }
 
 /* Helper: classify a resource as buffer-backed (eligible for IR remap).
@@ -373,7 +337,7 @@ static GLboolean irResourceIsBufferBacked(SpirvResource *res, int res_type)
 
 /* Pass 3: Pre-map conflicting buffer bindings to free Metal slots.
  * Destructive IR edit — calls spvc_compiler_set_decoration. */
-static GLboolean ir_pre_map_buffer_bindings(MGLIRPatchContext *ctx)
+static void ir_pre_map_buffer_bindings(MGLIRPatchContext *ctx)
 {
     Program *pptr = ctx->program;
     int stage = ctx->stage;
@@ -508,7 +472,7 @@ static GLboolean ir_pre_map_buffer_bindings(MGLIRPatchContext *ctx)
 
             ctx->remapped_count++;
 
-            if (mglIRRemapDebugEnabled()) {
+            if (ctx->debug_remap) {
                 fprintf(stderr,
                         "MGL IR PRE-REMAP: program=%u stage=%d %s buffer '%s' "
                         "(id=%u) gl_binding=%u remapped slot %u -> %u\n",
@@ -525,13 +489,11 @@ static GLboolean ir_pre_map_buffer_bindings(MGLIRPatchContext *ctx)
             }
         }
     }
-
-    return GL_TRUE;
 }
 
 /* Pass 4: Validate that no two user buffers share a Metal slot after
  * remapping.  Diagnostic only — no IR mutation. */
-static GLboolean ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
+static void ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
 {
     Program *pptr = ctx->program;
     int stage = ctx->stage;
@@ -545,7 +507,6 @@ static GLboolean ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
 
     /* Track which resource name occupies each slot. */
     const char *slot_owner[kMGLMaxMetalVertexBufferCount] = {0};
-    GLboolean ok = GL_TRUE;
 
     for (size_t t = 0; t < sizeof(buffer_resource_types) / sizeof(buffer_resource_types[0]); t++) {
         int res_type = buffer_resource_types[t];
@@ -565,7 +526,6 @@ static GLboolean ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
                         "shared by '%s' and '%s'\n",
                         pptr->name, stage, slot,
                         slot_owner[slot], res->name ? res->name : "(null)");
-                ok = GL_FALSE;
             } else {
                 slot_owner[slot] = res->name ? res->name : "(null)";
             }
@@ -579,11 +539,8 @@ static GLboolean ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
                     "MGL IR VALIDATE: program=%u stage=%d user buffer '%s' "
                     "still on reserved slot %u after remap\n",
                     pptr->name, stage, slot_owner[s], s);
-            ok = GL_FALSE;
         }
     }
-
-    return ok;
 }
 
 /* Pass 5: Fix std140 ArrayStride for SSBO members affected by a glslang bug.
@@ -613,18 +570,18 @@ static GLboolean ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
  * we use spvc_compiler_set_decoration on the member's type ID.
  *
  * Destructive IR edit — calls spvc_compiler_set_decoration. */
-static GLboolean ir_fix_std140_array_strides(MGLIRPatchContext *ctx)
+static void ir_fix_std140_array_strides(MGLIRPatchContext *ctx)
 {
     spvc_compiler compiler = ctx->compiler;
     Program *pptr = ctx->program;
 
     /* Use the resources snapshot cached on the context by
      * mglRunIRPostprocessPipeline.  NULL means reflection failed at
-     * pipeline start — treat as "no resources" and return GL_TRUE so a
+     * pipeline start — treat as "no resources" so a
      * reflection failure does not block compilation. */
     spvc_resources resources = ctx->resources;
     if (!resources) {
-        return GL_TRUE; /* no resources — nothing to fix */
+        return; /* no resources — nothing to fix */
     }
 
     const spvc_reflected_resource *ssbo_list = NULL;
@@ -633,7 +590,7 @@ static GLboolean ir_fix_std140_array_strides(MGLIRPatchContext *ctx)
                                                SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
                                                &ssbo_list, &ssbo_count);
     if (ssbo_count == 0) {
-        return GL_TRUE;
+        return;
     }
 
     /* Pass 1: Check if the shader has any "definite std140" indicator. */
@@ -689,7 +646,7 @@ static GLboolean ir_fix_std140_array_strides(MGLIRPatchContext *ctx)
     }
 
     if (!shader_has_std140) {
-        return GL_TRUE;
+        return;
     }
 
     /* Pass 2: Fix strides in std140 blocks. */
@@ -807,7 +764,7 @@ static GLboolean ir_fix_std140_array_strides(MGLIRPatchContext *ctx)
                                              std140_stride);
                 fixed_count++;
 
-                if (mglIRRemapDebugEnabled()) {
+                if (ctx->debug_remap) {
                     fprintf(stderr,
                             "MGL IR STD140: program=%u stage=%d SSBO '%s' "
                             "member %u stride %u -> %u\n",
@@ -819,13 +776,11 @@ static GLboolean ir_fix_std140_array_strides(MGLIRPatchContext *ctx)
         }
     }
 
-    if (fixed_count > 0 && mglIRRemapDebugEnabled()) {
+    if (fixed_count > 0 && ctx->debug_remap) {
         fprintf(stderr,
                 "MGL IR STD140: program=%u stage=%d fixed %d member strides\n",
                 pptr->name, ctx->stage, fixed_count);
     }
-
-    return GL_TRUE;
 }
 
 /* === Pipeline runner === */
@@ -849,7 +804,7 @@ GLboolean mglRunIRPostprocessPipeline(GLMContext ctx, Program *pptr, int stage,
      * only pass that needs it today; caching avoids a redundant
      * spvc_compiler_create_shader_resources call per pipeline run.  On
      * failure we leave ictx.resources NULL — passes treat NULL as "no
-     * resources" and return GL_TRUE, so a reflection failure here does not
+     * resources", so a reflection failure here does not
      * block compilation.  (Note: this snapshot is taken before any
      * destructive decoration edits; passes must query decoration values
      * live on the compiler rather than trusting the snapshot.) */
@@ -861,60 +816,24 @@ GLboolean mglRunIRPostprocessPipeline(GLMContext ctx, Program *pptr, int stage,
         ictx.resources = cached;
     }
 
-    /* MGL_DISABLE_IR_REMAP gates ONLY the binding pre-mapping pass (pass 3).
-     * The std140 ArrayStride fix (pass 5) runs unconditionally because it
-     * repairs a glslang codegen bug that has nothing to do with MGL's
-     * reserved-slot remapping — disabling it would silently break std140
-     * SSBO access.  The reflection/reserve/validation passes (1, 2, 4) are
-     * non-destructive diagnostics and always run. */
-    const GLboolean remap_disabled = mglIRRemapDisabled();
-    if (remap_disabled && mglIRRemapDebugEnabled()) {
+    ictx.debug_remap = mglEnvFlagEnabled("MGL_DEBUG_IR_REMAP");
+    ir_reflect_active_builtins(&ictx);
+    ir_reserve_internal_slots(&ictx);
+    if (!mglEnvFlagEnabled("MGL_DISABLE_IR_REMAP")) {
+        ir_pre_map_buffer_bindings(&ictx);
+    } else if (ictx.debug_remap) {
         fprintf(stderr,
                 "MGL IR DEBUG: program=%u stage=%d binding remap DISABLED via env "
                 "(std140 fix still runs)\n",
                 pptr->name, stage);
     }
 
-    /* Pass ordering is documented in mgl_ir_postprocess.h.  Each pass is
-     * independent and idempotent within a single pipeline run.  SPIRV-Cross
-     * decoration edits (passes 3 and 5) are not trivially reversible, so
-     * validation passes (1, 2, 4) run before/after destructive edits to
-     * catch issues early. */
-    MGLIRPatchFn passes[] = {
-        ir_reflect_active_builtins,
-        ir_reserve_internal_slots,
-        ir_pre_map_buffer_bindings,
-        ir_validate_binding_uniqueness,
-        ir_fix_std140_array_strides
-    };
-    const char *pass_names[] = {
-        "ir_reflect_active_builtins",
-        "ir_reserve_internal_slots",
-        "ir_pre_map_buffer_bindings",
-        "ir_validate_binding_uniqueness",
-        "ir_fix_std140_array_strides"
-    };
-    /* Pass 2 (index 2) is ir_pre_map_buffer_bindings — the only pass gated
-     * by MGL_DISABLE_IR_REMAP. */
-    const size_t remap_pass_index = 2;
-    const size_t pass_count = sizeof(passes) / sizeof(passes[0]);
+    /* Binding conflicts can fall back to MSL rewriting. They must never
+     * suppress the independent SSBO layout repair. */
+    ir_validate_binding_uniqueness(&ictx);
+    ir_fix_std140_array_strides(&ictx);
 
-    for (size_t p = 0; p < pass_count; p++) {
-        if (p == remap_pass_index && remap_disabled) {
-            continue;
-        }
-        GLboolean ok = passes[p](&ictx);
-        if (!ok) {
-            fprintf(stderr,
-                    "MGL IR PIPELINE: program=%u stage=%d pass '%s' failed\n",
-                    pptr->name, stage, pass_names[p]);
-            /* A validation failure is diagnostic — do not block compilation.
-             * The string-level fallback can still repair issues. */
-            break;
-        }
-    }
-
-    if (mglIRRemapDebugEnabled()) {
+    if (ictx.debug_remap) {
         fprintf(stderr,
                 "MGL IR PIPELINE: program=%u stage=%d complete, %d bindings remapped\n",
                 pptr->name, stage, ictx.remapped_count);
