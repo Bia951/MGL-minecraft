@@ -76,7 +76,6 @@ typedef struct VertexArray_t {
     VertexAttrib attrib[MAX_ATTRIBS];
     VertexElementArray element_array;
     void *mtl_data;
-    GLboolean transient_batch_vao;
 } VertexArray;
 
 #endif /* mgl_types_vertex_h */

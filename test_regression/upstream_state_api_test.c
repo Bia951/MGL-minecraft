@@ -68,6 +68,47 @@ static void limits_and_lists(void)
     error(GL_NO_ERROR, "limits and format lists");
 }
 
+static void vao_lifetime(void)
+{
+    GLuint vao[2], buffers[2], fbo;
+    glCreateVertexArrays(2, vao);
+    glCreateBuffers(2, buffers);
+    glCreateFramebuffers(1, &fbo);
+    GLint limit, value;
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIB_BINDINGS, &limit);
+    glBindVertexArray(vao[0]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[0]);
+    glBindVertexBuffer(limit - 1, buffers[1], 32, 16);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &value);
+    check(value == (GLint)vao[0], "framebuffer change preserves VAO");
+    glGetVertexArrayIndexediv(vao[0], limit - 1, GL_VERTEX_BINDING_BUFFER, &value);
+    check(value == (GLint)buffers[1], "highest vertex buffer binding");
+    GLint64 offset = 0;
+    glGetVertexArrayIndexed64iv(vao[0], limit - 1, GL_VERTEX_BINDING_OFFSET, &offset);
+    check(offset == 32, "highest vertex buffer offset");
+    glBindVertexArray(vao[1]);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &value);
+    check(value == 0, "distinct VAOs have distinct element buffers");
+    glBindVertexArray(vao[0]);
+    glDeleteVertexArrays(1, &vao[1]);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &value);
+    check(value == (GLint)buffers[0], "unrelated VAO deletion leaves element buffer bound");
+    error(GL_NO_ERROR, "VAO binding sequence");
+    GLdouble result = -1;
+    glGetVertexAttribdv(~0u, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &result);
+    error(GL_INVALID_VALUE, "out-of-range double attribute query");
+    check(result == -1, "invalid query preserves result");
+    glDeleteBuffers(2, buffers);
+    glGetVertexArrayIndexediv(vao[0], limit - 1, GL_VERTEX_BINDING_BUFFER, &value);
+    check(value == 0, "deleted vertex buffer detached");
+    glDeleteVertexArrays(1, vao);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &value);
+    check(value == 0, "deleting current VAO clears binding");
+    glDeleteFramebuffers(1, &fbo);
+    error(GL_NO_ERROR, "VAO deletion");
+}
+
 static void buffers(void)
 {
     GLuint names[2];
@@ -179,7 +220,7 @@ int main(void)
     if (!ctx || !CppCreateMGLRendererHeadless(ctx)) return 2;
     MGLsetCurrentContext(ctx);
     while (glGetError() != GL_NO_ERROR) {}
-    limits_and_lists();
+    limits_and_lists(); vao_lifetime();
     buffers(); stages(); framebuffers();
     printf("upstream_state_api_test: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

@@ -543,41 +543,27 @@ static void mglClearGenericBufferBindingName(GLMContext ctx, GLuint name)
         STATE_VAR(shader_storage_buffer_binding) = 0u;
 }
 
+static void mglBindElementBuffer(GLMContext ctx, Buffer *buffer)
+{
+    VertexArray *vao = mglCurrentVAO(ctx, __func__);
+    if (!vao && (STATE(vao) || STATE_VAR(vertex_array_binding))) return;
+
+    if (vao && vao->element_array.buffer != buffer) {
+        mglFlushPendingDrawsForVertexArray(ctx, vao);
+        vao->element_array.buffer = buffer;
+        vao->dirty_bits |= DIRTY_VAO_BUFFER_BASE;
+        STATE(dirty_bits) |= DIRTY_VAO;
+    }
+    if (!vao || vao == ctx->default_vao)
+        STATE(default_vao_element_array_buffer) = buffer;
+    STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = buffer;
+    STATE_VAR(element_array_buffer_binding) = buffer ? buffer->name : 0;
+}
+
 static void mglBindNullBufferForTarget(GLMContext ctx, GLenum target, GLint index)
 {
-    if (target == GL_ELEMENT_ARRAY_BUFFER)
-    {
-        VertexArray *bound_vao = ctx->state.vao;
-        int vao_is_valid =
-            bound_vao &&
-            mglObjectPointerLooksPlausible(bound_vao) &&
-            mglHashTableContainsData(&STATE(vao_table), bound_vao) &&
-            mglPointerRangeIsReadable(bound_vao, sizeof(*bound_vao)) &&
-            bound_vao->magic == MGL_VAO_MAGIC;
-
-        if (bound_vao && !vao_is_valid)
-        {
-            fprintf(stderr, "MGL WARNING: dropping invalid current VAO pointer %p during EBO unbind\n",
-                    (void *)bound_vao);
-            ctx->state.vao = NULL;
-            bound_vao = NULL;
-        }
-
-        if (bound_vao)
-        {
-            mglFlushPendingDrawsForVertexArray(ctx, bound_vao);
-            bound_vao->element_array.buffer = NULL;
-            bound_vao->dirty_bits |= DIRTY_VAO_BUFFER_BASE;
-            STATE(dirty_bits) |= DIRTY_VAO;
-        }
-        else
-        {
-            // Compatibility path: emulate VAO 0 element binding behavior.
-            STATE(default_vao_element_array_buffer) = NULL;
-        }
-
-        STATE(buffers[index]) = NULL;
-        STATE_VAR(element_array_buffer_binding) = 0;
+    if (target == GL_ELEMENT_ARRAY_BUFFER) {
+        mglBindElementBuffer(ctx, NULL);
         return;
     }
 
@@ -721,86 +707,20 @@ static inline void mglClearBufferMapReferences(BufferMapList *list, Buffer *ptr,
     }
 }
 
-static inline void mglClearVAOBufferReferences(GLMContext ctx, Buffer *ptr, GLuint name)
+static void mglDetachVAOBuffer(GLuint name, void *data, void *user)
 {
-    HashTable *table;
-
-    (void)name;
-
-    if (!ctx)
-        return;
-
-    table = &STATE(vao_table);
-    if (!mglHashTableValidateStorage(table, "clearVAOBufferReferences") ||
-        !table->keys || !table->states || table->size == 0)
-        return;
-
-    for (size_t slot = 0; slot < table->size; slot++)
-    {
-        if (table->states[slot] != 1u || !table->keys[slot].data)
-            continue;
-
-        VertexArray *vao = (VertexArray *)table->keys[slot].data;
-        if (!mglObjectPointerLooksPlausible(vao) ||
-            !mglPointerRangeIsReadable(vao, sizeof(*vao)) ||
-            vao->magic != MGL_VAO_MAGIC)
-            continue;
-
-        if (vao->element_array.buffer == ptr ||
-            (vao->element_array.buffer && (uintptr_t)vao->element_array.buffer < 0x10000u))
-        {
-            vao->element_array.buffer = NULL;
-        }
-
-        for (GLuint i = 0; i < MAX_ATTRIBS; i++)
-        {
-            if (vao->attrib[i].buffer == ptr ||
-                (vao->attrib[i].buffer && (uintptr_t)vao->attrib[i].buffer < 0x10000u))
-            {
-                vao->attrib[i].buffer = NULL;
-            }
-        }
+    VertexArray *vao = data;
+    Buffer *buffer = user;
+    if (vao->element_array.buffer == buffer)
+        vao->element_array.buffer = NULL;
+    for (GLuint i = 0; i < MAX_ATTRIBS; ++i) {
+        if (vao->attrib[i].buffer == buffer)
+            vao->attrib[i].buffer = NULL;
     }
-}
-
-static VertexArray *mglGetSafeCurrentVAO(GLMContext ctx)
-{
-    VertexArray *vao;
-
-    if (!ctx)
-        return NULL;
-
-    vao = ctx->state.vao;
-    if (!vao)
-        return NULL;
-
-    if (!mglObjectPointerLooksPlausible(vao) ||
-        !mglHashTableContainsData(&STATE(vao_table), vao) ||
-        !mglPointerRangeIsReadable(vao, sizeof(*vao)))
-    {
-        fprintf(stderr, "MGL WARNING: current VAO pointer %p is not in a sane VAO table; resetting to VAO 0\n", (void *)vao);
-        ctx->state.vao = NULL;
-        STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = STATE(default_vao_element_array_buffer);
-        STATE_VAR(element_array_buffer_binding) =
-            STATE(default_vao_element_array_buffer) ? STATE(default_vao_element_array_buffer)->name : 0;
-        STATE(dirty_bits) |= DIRTY_VAO;
-        return NULL;
+    for (GLuint i = 0; i < MGL_MAX_VERTEX_ATTRIB_BINDINGS; ++i) {
+        if (vao->bindings[i].buffer == buffer)
+            vao->bindings[i].buffer = NULL;
     }
-
-    if (vao->magic != MGL_VAO_MAGIC)
-    {
-        fprintf(stderr, "MGL WARNING: current VAO pointer %p has invalid magic 0x%x; resetting to VAO 0\n",
-                (void *)vao,
-                vao->magic);
-        ctx->state.vao = NULL;
-        STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = STATE(default_vao_element_array_buffer);
-        STATE_VAR(element_array_buffer_binding) =
-            STATE(default_vao_element_array_buffer) ? STATE(default_vao_element_array_buffer)->name : 0;
-        STATE(dirty_bits) |= DIRTY_VAO;
-        return NULL;
-    }
-
-    return vao;
 }
 
 static Buffer *mglGetBoundBufferForTarget(GLMContext ctx, GLenum target)
@@ -814,7 +734,8 @@ static Buffer *mglGetBoundBufferForTarget(GLMContext ctx, GLenum target)
 
     if (target == GL_ELEMENT_ARRAY_BUFFER)
     {
-        VertexArray *vao = mglGetSafeCurrentVAO(ctx);
+        VertexArray *vao = mglCurrentVAO(ctx, __func__);
+        if (!vao && (STATE(vao) || STATE_VAR(vertex_array_binding))) return NULL;
         if (vao)
             return vao->element_array.buffer;
         return STATE(default_vao_element_array_buffer);
@@ -1314,7 +1235,9 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
             mglClearGenericBufferBindingName(ctx, buffer);
 
             // remove dangling VAO references (attribute buffers + element buffer)
-            mglClearVAOBufferReferences(ctx, ptr, buffer);
+            mglHashTableForEach(&STATE(vao_table), mglDetachVAOBuffer, ptr);
+            if (ctx->default_vao)
+                mglDetachVAOBuffer(0, ctx->default_vao, ptr);
             if (STATE(default_vao_element_array_buffer) == ptr ||
                 (STATE(default_vao_element_array_buffer) &&
                  (uintptr_t)STATE(default_vao_element_array_buffer) < 0x10000u))
@@ -1436,29 +1359,8 @@ void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
         return;
     }
 
-    // GL_ELEMENT_ARRAY_BUFFER binding is part of VAO state, not global state.
-    // Keep VAO + compatibility state in sync so indexed draws can find EBO reliably.
-    if (target == GL_ELEMENT_ARRAY_BUFFER)
-    {
-        VertexArray *vao = mglGetSafeCurrentVAO(ctx);
-        if (vao)
-        {
-            if (vao->element_array.buffer != ptr)
-            {
-                mglFlushPendingDrawsForVertexArray(ctx, vao);
-                vao->element_array.buffer = ptr;
-                vao->dirty_bits |= DIRTY_VAO_BUFFER_BASE;
-                STATE(dirty_bits) |= DIRTY_VAO;
-            }
-        }
-        else
-        {
-            // Compatibility path: treat VAO 0 as a default VAO bucket.
-            STATE(default_vao_element_array_buffer) = ptr;
-        }
-
-        STATE(buffers[index]) = ptr;
-        STATE_VAR(element_array_buffer_binding) = ptr ? ptr->name : 0;
+    if (target == GL_ELEMENT_ARRAY_BUFFER) {
+        mglBindElementBuffer(ctx, ptr);
         return;
     }
 

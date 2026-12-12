@@ -4005,7 +4005,7 @@ create_new_command_buffer:
         NSLog(@"MGL VERTEX ERROR: failed to allocate MTLVertexDescriptor");
         return nil;
     }
-    VertexArray *vao = mglRendererGetValidatedVAO(ctx, __FUNCTION__);
+    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
     Program *activeProgram = mglResolveProgramForStageFromState(ctx, _VERTEX_SHADER);
     GLuint activeProgramName = activeProgram ? activeProgram->name : (ctx ? mglCurrentRenderProgramKey(ctx) : 0);
     GLuint maxAttribs;

@@ -225,6 +225,10 @@ typedef struct GLMContextRec_t {
     /* Non-NULL only while ctx->state.vao points at a live, owned replay
      * snapshot. Used as an identity fast path before pointer validation. */
     VertexArray    *trusted_replay_vao;
+    VertexArray    *default_vao;
+    /* A table removal or replacement invalidates this non-owning cache. */
+    VertexArray    *validated_vao;
+    uint64_t        validated_vao_generation;
     struct MGLPlainUniformVersion_t *trusted_replay_uniform_versions[2];
     bool            draw_defer_enabled;
     bool            sync_strict;
@@ -239,6 +243,9 @@ typedef struct GLMContextRec_t {
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
 } GLMContextRec;
 
+
+VertexArray *mglCurrentVAO(GLMContext ctx, const char *caller);
+VertexArray *mglGetOrCreateDefaultVAO(GLMContext ctx);
 
 GLMContext createGLMContext(GLenum format, GLenum type,
                             GLenum depth_format, GLenum depth_type,

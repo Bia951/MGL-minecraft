@@ -1555,91 +1555,6 @@ BOOL mglRendererPointerInHashTable(HashTable *table, const void *ptr)
            mglHashTableContainsData(table, ptr);
 }
 
-static void mglRendererDropCurrentVAO(GLMContext ctx)
-{
-    if (!ctx) {
-        return;
-    }
-
-    ctx->state.vao = NULL;
-    ctx->state.buffers[_ELEMENT_ARRAY_BUFFER] = ctx->state.default_vao_element_array_buffer;
-    ctx->state.var.element_array_buffer_binding =
-        ctx->state.default_vao_element_array_buffer ? ctx->state.default_vao_element_array_buffer->name : 0;
-    ctx->state.dirty_bits |= DIRTY_VAO;
-}
-
-VertexArray *mglRendererGetValidatedVAO(GLMContext ctx, const char *where)
-{
-    if (!ctx) {
-        return NULL;
-    }
-
-    VertexArray *vao = ctx->state.vao;
-    if (!vao) {
-        return NULL;
-    }
-
-    /* Replay snapshots are allocated and owned by the active command batch.
-     * Equality is checked before touching the candidate; only this exact
-     * context-owned pointer may bypass table and VM-range validation. */
-    if (vao == ctx->trusted_replay_vao) {
-        if (vao->magic != MGL_VAO_MAGIC) {
-            NSLog(@"MGL VAO INVALID in %s: trusted replay vao=%p magic=0x%x",
-                  where ? where : "unknown", vao, vao->magic);
-            ctx->trusted_replay_vao = NULL;
-            mglRendererDropCurrentVAO(ctx);
-            return NULL;
-        }
-        return vao;
-    }
-
-    if (!mglRendererObjectPointerLikelyValid(vao)) {
-        NSLog(@"MGL VAO INVALID in %s: vao=%p (suspicious pseudo-pointer)",
-              where ? where : "unknown", vao);
-        mglRendererDropCurrentVAO(ctx);
-        return NULL;
-    }
-
-    /* Fast path: hashtable membership implies the table holds a live
-     * reference, so the memory is valid and we can safely read fields
-     * without the expensive vm_region_64 syscall.  The generation cache
-     * in mglHashTableContainsData makes this O(1) in the common case. */
-    if (mglRendererPointerInHashTable(&ctx->state.vao_table, vao)) {
-        if (vao->magic != MGL_VAO_MAGIC) {
-            NSLog(@"MGL VAO INVALID in %s: vao=%p magic=0x%x",
-                  where ? where : "unknown", vao, vao->magic);
-            mglRendererDropCurrentVAO(ctx);
-            return NULL;
-        }
-        return vao;
-    }
-
-    /* Slow path: not in table — could be a transient_batch_vao or a
-     * dangling pointer.  Use the syscall to determine which. */
-    if (!mglPointerRangeIsReadable(vao, sizeof(*vao))) {
-        NSLog(@"MGL VAO INVALID in %s: vao=%p (unreadable object memory)",
-              where ? where : "unknown", vao);
-        mglRendererDropCurrentVAO(ctx);
-        return NULL;
-    }
-
-    if (vao->magic != MGL_VAO_MAGIC) {
-        NSLog(@"MGL VAO INVALID in %s: vao=%p magic=0x%x",
-              where ? where : "unknown", vao, vao->magic);
-        mglRendererDropCurrentVAO(ctx);
-        return NULL;
-    }
-
-    if (vao->transient_batch_vao) {
-        return vao;
-    }
-
-    NSLog(@"MGL VAO INVALID in %s: vao=%p (not found in sane vao_table)",
-          where ? where : "unknown", vao);
-    mglRendererDropCurrentVAO(ctx);
-    return NULL;
-}
-
 Buffer *mglRendererGetValidatedBuffer(GLMContext ctx, Buffer *candidate, const char *where, NSUInteger slot)
 {
     if (!candidate) {
@@ -3031,7 +2946,7 @@ void mglTraceReplayCommandVertexAttribSamples(GLMContext traceCtx,
         return;
     }
 
-    VertexArray *vao = mglRendererGetValidatedVAO(traceCtx, "replay.attrib.trace");
+    VertexArray *vao = mglCurrentVAO(traceCtx, "replay.attrib.trace");
     if (!vao) {
         mglTraceLog("VATTR_REPLAY_BEGIN flush=%llu batch=%u cmd=%u program=%u type=%s count=%d indexType=0x%x indexOffset=%u baseVertex=%d ebo=%u reason=no_vao",
                     (unsigned long long)flushId,
@@ -3937,7 +3852,7 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
     if (stage == _VERTEX_SHADER)
     {
         int count = [self getProgramBindingCount: stage type: SPVC_RESOURCE_TYPE_STAGE_INPUT];
-        VertexArray *vao = mglRendererGetValidatedVAO(ctx, "mapGLBuffersToMTLBufferMap");
+        VertexArray *vao = mglCurrentVAO(ctx, "mapGLBuffersToMTLBufferMap");
         if (![self mapVertexAttributeBuffersToBufferMap:buffer_map vao:vao stageInputCount:count stage:stage]) {
             return false;
         }
@@ -5223,7 +5138,7 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
         return -1;
     }
 
-    VertexArray *vao = mglRendererGetValidatedVAO(ctx, __FUNCTION__);
+    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
     if (vao) {
         int resolved = mglRendererResolveVertexAttributeBufferIndex(ctx, vao, (GLuint)attribute, __FUNCTION__);
         if (resolved >= 0) {
@@ -11291,7 +11206,7 @@ MTLIndexType getMTLIndexType(GLenum type)
 
 Buffer *getElementBuffer(GLMContext ctx)
 {
-    VertexArray *vao = mglRendererGetValidatedVAO(ctx, __FUNCTION__);
+    VertexArray *vao = mglCurrentVAO(ctx, __FUNCTION__);
     Buffer *gl_element_buffer = vao ? vao->element_array.buffer : NULL;
 
     return gl_element_buffer;
@@ -11504,7 +11419,7 @@ Buffer *getIndirectBuffer(GLMContext ctx)
         return nil;
     }
 
-    VertexArray *vao = mglRendererGetValidatedVAO(drawCtx, "tcs.stage_in");
+    VertexArray *vao = mglCurrentVAO(drawCtx, "tcs.stage_in");
     if (!vao) {
         return nil;
     }

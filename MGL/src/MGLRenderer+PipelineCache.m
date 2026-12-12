@@ -36,7 +36,7 @@ typedef struct {
         (vs->dirty_bits & DIRTY_PROGRAM) || (fs && (fs->dirty_bits & DIRTY_PROGRAM)) ||
         vs != mglResolveProgramForStageFromState(ctx, _VERTEX_SHADER) ||
         fs != mglResolveProgramForStageFromState(ctx, _FRAGMENT_SHADER) ||
-        vao != mglRendererGetValidatedVAO(ctx, __FUNCTION__)) {
+        vao != mglCurrentVAO(ctx, __FUNCTION__)) {
         return nil;
     }
 

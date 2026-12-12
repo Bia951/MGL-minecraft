@@ -862,37 +862,11 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
 
     /*
      * Rebinding the object already installed for every affected target is a
-     * GL no-op.  Return before unrelated VAO validation, draw-buffer
+     * GL no-op.  Return before draw-buffer
      * normalization, render-pass invalidation, and dirty-bit propagation.
      */
     if (!drawTargetChanged && !readTargetChanged) {
         return;
-    }
-
-    VertexArray *currentVAO = ctx->state.vao;
-    if (currentVAO &&
-        (!mglObjectPointerLooksPlausible(currentVAO) ||
-         !mglHashTableContainsData(&ctx->state.vao_table, currentVAO)))
-    {
-        fprintf(stderr, "MGL WARNING: VAO pointer polluted before BindFramebuffer: vao=%p not in sane VAO table, resetting\n",
-                (void *)currentVAO);
-        ctx->state.vao = NULL;
-        ctx->state.buffers[_ELEMENT_ARRAY_BUFFER] = ctx->state.default_vao_element_array_buffer;
-        ctx->state.var.element_array_buffer_binding =
-            ctx->state.default_vao_element_array_buffer ? ctx->state.default_vao_element_array_buffer->name : 0;
-        ctx->state.dirty_bits |= DIRTY_VAO;
-        currentVAO = NULL;
-    }
-    else if (currentVAO && currentVAO->magic != MGL_VAO_MAGIC)
-    {
-        fprintf(stderr, "MGL WARNING: VAO pointer polluted before BindFramebuffer: vao=%p magic=0x%x, resetting\n",
-                (void *)currentVAO,
-                currentVAO->magic);
-        ctx->state.vao = NULL;
-        ctx->state.buffers[_ELEMENT_ARRAY_BUFFER] = ctx->state.default_vao_element_array_buffer;
-        ctx->state.var.element_array_buffer_binding =
-            ctx->state.default_vao_element_array_buffer ? ctx->state.default_vao_element_array_buffer->name : 0;
-        ctx->state.dirty_bits |= DIRTY_VAO;
     }
 
     if (drawTargetChanged) {
