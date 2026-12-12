@@ -226,6 +226,7 @@ bool processVAO(GLMContext ctx)
 
     vao = mglCurrentVAO(ctx, __FUNCTION__);
     if (!vao) {
+        if (STATE(vao) || STATE_VAR(vertex_array_binding)) return false;
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
     }
 
