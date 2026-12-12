@@ -5455,7 +5455,7 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
     descriptor.usage = MTLTextureUsageShaderRead;
     descriptor.storageMode = backing.storageMode;
     id<MTLTexture> result = [backing newTextureWithDescriptor:descriptor offset:viewOffset bytesPerRow:rowBytes];
-    if (result && mglEnvFlagEnabled("MGL_TEXBUFFER_DIAGNOSTICS")) {
+    if (result && mglDiagnostics()->textureBufferDiagnostics) {
         static unsigned logCount;
         if (logCount++ < 24u) NSLog(@"MGL NATIVE TEXBUFFER tex=%u buffer=%u format=%lu texels=%lu offset=%lu direct=%d expand=%d",
             tex->name,tex->texture_buffer->name,(unsigned long)format,(unsigned long)count,
@@ -5723,7 +5723,7 @@ static BOOL mglSnapshotSharedBufferRange(id<MTLDevice> device,
 
     [texelBufferCache setObject:bufferTexture forKey:cacheKey cost:packedBytes + cacheKey.length];
 
-    if (getenv("MGL_TEXBUFFER_DIAGNOSTICS")) {
+    if (mglDiagnostics()->textureBufferDiagnostics) {
         uint64_t sourceHash = mglTraceHashBytes(sourceBytes, cacheHeader.length);
         uint64_t uploadHash = mglTraceHashBytes(uploadBytes, packedBytes);
         NSMutableData *readbackData = [NSMutableData dataWithLength:packedBytes];
