@@ -134,7 +134,6 @@ typedef struct Texture_t {
     GLuint target;
     GLuint index;
     GLuint mipmapped;
-    GLboolean genmipmaps;
     GLboolean mtl_requires_private_storage; // depth, multi sample
     TextureParameter params;
 

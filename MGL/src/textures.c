@@ -1422,73 +1422,61 @@ void mglBindTextureUnit(GLMContext ctx, GLuint unit, GLuint texture)
     mglTraceTextureUnitState(ctx, "BindTextureUnit", unit, ptr->target, texture, ptr);
 }
 
+// Array layers stay fixed across the mip chain. Only volumes shrink along Z.
+static GLuint textureMipCount(GLenum target, GLuint width, GLuint height, GLuint depth)
+{
+    if (target == GL_TEXTURE_RECTANGLE) return 1u;
+    return maxLevels(width, target == GL_TEXTURE_1D_ARRAY ? 1u : height,
+                     target == GL_TEXTURE_3D ? depth : 1u);
+}
+
+static void nextMipSize(GLenum target, GLuint *width, GLuint *height, GLuint *depth)
+{
+    *width = MAX(*width >> 1, 1u);
+    if (target != GL_TEXTURE_1D_ARRAY) *height = MAX(*height >> 1, 1u);
+    if (target == GL_TEXTURE_3D) *depth = MAX(*depth >> 1, 1u);
+}
+
 void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
 {
-    Texture *ptr;
-    GLboolean needs_storage_update;
-    GLuint base_width;
-    GLuint base_height;
-    GLuint base_depth;
-    GLuint level_count;
-    GLuint face_count;
-    size_t pixel_size;
+    Texture *ptr = getTex(ctx, texture, target);
+    TextureLevel *base = mglTextureLevelForFace(ptr, 0, 0);
+    ERROR_CHECK_RETURN(base && base->complete, GL_INVALID_OPERATION);
 
-    ptr = getTex(ctx, texture, target);
-
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
-
-    // level 0 needs to be filled out for mipmap geneation
-    ERROR_CHECK_RETURN(ptr->faces[0].levels[0].complete, GL_INVALID_OPERATION);
-
+    GLuint face_count = ptr->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
     if (ptr->target == GL_TEXTURE_CUBE_MAP || ptr->target == GL_TEXTURE_CUBE_MAP_ARRAY) {
-        GLuint cube_width = ptr->faces[0].levels[0].width;
-        GLuint cube_height = ptr->faces[0].levels[0].height;
-        if (cube_width != cube_height) {
-            STATE(error) = GL_INVALID_OPERATION;
-            return;
-        }
-        for (GLuint face = 0; face < _CUBE_MAP_MAX_FACE; face++) {
-            if (!ptr->faces[face].levels ||
-                !ptr->faces[face].levels[0].complete ||
-                ptr->faces[face].levels[0].width != cube_width ||
-                ptr->faces[face].levels[0].height != cube_height) {
-                STATE(error) = GL_INVALID_OPERATION;
-                return;
-            }
+        ERROR_CHECK_RETURN(base->width == base->height, GL_INVALID_OPERATION);
+        for (GLuint face = 1; face < face_count; ++face) {
+            TextureLevel *image = mglTextureLevelForFace(ptr, face, 0);
+            ERROR_CHECK_RETURN(image && image->complete && image->width == base->width &&
+                               image->height == base->height, GL_INVALID_OPERATION);
         }
     }
 
     mglFlushPendingDraws(ctx);
+    // Immutable storage already defines every image, including truncated chains.
+    if (ptr->immutable_storage) {
+        if (ptr->num_levels > 1) ctx->mtl_funcs.mtlGenerateMipmaps(ctx, ptr);
+        return;
+    }
 
-    base_width = MAX(ptr->faces[0].levels[0].width, 1u);
-    base_height = MAX(ptr->faces[0].levels[0].height, 1u);
-    base_depth = MAX(ptr->faces[0].levels[0].depth, 1u);
-    level_count = ilog2(MAX(MAX(base_width, base_height), base_depth)) + 1u;
-    face_count = (ptr->target == GL_TEXTURE_CUBE_MAP ||
-                  ptr->target == GL_TEXTURE_CUBE_MAP_ARRAY) ? _CUBE_MAP_MAX_FACE : 1u;
-    pixel_size = (ptr->faces[0].levels[0].width > 0u)
-        ? (ptr->faces[0].levels[0].pitch / ptr->faces[0].levels[0].width)
-        : 0u;
+    GLuint level_count = textureMipCount(ptr->target, base->width, base->height, base->depth);
+    if (level_count <= 1) return;
+    size_t pixel_size = base->width ? base->pitch / base->width : 0;
     if (pixel_size == 0u)
         pixel_size = sizeForFormatType(GL_RGBA, GL_UNSIGNED_BYTE);
 
     ERROR_CHECK_RETURN(ensureTextureLevelCapacity(ctx, ptr, level_count), GL_OUT_OF_MEMORY);
 
     for (GLuint face = 0; face < face_count; face++) {
-        if (!ptr->faces[face].levels)
-            continue;
+        TextureLevel *images = ptr->faces[face].levels;
+        GLuint w = images[0].width, h = images[0].height, d = images[0].depth;
         for (GLuint level = 1; level < level_count; level++) {
-            TextureLevel *lvl = &ptr->faces[face].levels[level];
-            GLuint w = MAX(base_width >> level, 1u);
-            GLuint h = MAX(base_height >> level, 1u);
-            GLuint d = MAX(base_depth >> level, 1u);
-
+            TextureLevel *lvl = &images[level];
+            nextMipSize(ptr->target, &w, &h, &d);
             lvl->width = w;
-            lvl->height = (ptr->target == GL_TEXTURE_1D) ? 1u : h;
-            lvl->depth = (ptr->target == GL_TEXTURE_1D ||
-                          ptr->target == GL_TEXTURE_2D ||
-                          ptr->target == GL_TEXTURE_RECTANGLE ||
-                          ptr->target == GL_TEXTURE_CUBE_MAP) ? 1u : d;
+            lvl->height = h;
+            lvl->depth = d;
             lvl->pitch = pixel_size * lvl->width;
             lvl->mtl_format = ptr->faces[face].levels[0].mtl_format;
             lvl->internalformat = ptr->faces[face].levels[0].internalformat;
@@ -1504,18 +1492,11 @@ void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
         }
     }
 
-    ptr->num_levels = MAX(ptr->num_levels, level_count);
-    ptr->mipmap_levels = MAX(ptr->mipmap_levels, level_count);
-
-    needs_storage_update = (!ptr->mtl_data || !ptr->mipmapped || !ptr->genmipmaps);
-
-    ptr->mipmapped = true;
-    ptr->genmipmaps = true;
-
-    if (needs_storage_update) {
+    if (!ptr->mtl_data || ptr->num_levels < level_count || !ptr->mipmapped) {
         ptr->dirty_bits |= DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA;
     }
-
+    ptr->num_levels = MAX(ptr->num_levels, level_count);
+    ptr->mipmapped = true;
     ctx->mtl_funcs.mtlGenerateMipmaps(ctx, ptr);
 }
 
@@ -1685,7 +1666,6 @@ void invalidateTexture(GLMContext ctx, Texture *tex)
     tex->is_render_target = GL_FALSE;
     tex->immutable_storage = GL_FALSE;
     tex->mipmapped = 0;
-    tex->genmipmaps = GL_FALSE;
     tex->mtl_requires_private_storage = GL_FALSE;
     tex->internalformat = 0;
     tex->compressed_internalformat = 0;
@@ -1717,7 +1697,7 @@ void invalidateTexture(GLMContext ctx, Texture *tex)
 void initBaseTexLevel(GLMContext ctx, Texture *tex, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth)
 {
     tex->mipmapped = 0;
-    tex->mipmap_levels = ilog2(MAX(width, height)) + 1;
+    tex->mipmap_levels = textureMipCount(tex->target, width, height, depth);
 
     for(int face=0; face<_CUBE_MAP_MAX_FACE; face++)
     {
@@ -4398,41 +4378,25 @@ void mglTextureSubImage3D(GLMContext ctx, GLuint texture, GLint level, GLint xof
 
 #pragma mark TexStorage
 
-void texStorage(GLMContext ctx, Texture *tex, GLuint faces, GLsizei levels, GLboolean is_array, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean proxy)
+static void texStorage(GLMContext ctx, Texture *tex, GLsizei levels, GLenum internalformat,
+                       GLsizei width, GLsizei height, GLsizei depth)
 {
+    ERROR_CHECK_RETURN(tex && !tex->immutable_storage, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN((GLuint)levels <= textureMipCount(tex->target, width, height, depth),
+                       GL_INVALID_OPERATION);
+    GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
+    GLboolean is_array = tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_TEXTURE_2D_ARRAY ||
+                         tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
     tex->access = GL_READ_ONLY;
-
-    for(int face=0; face<faces; face++)
-    {
-        GLuint level_width, level_height;
-
-        level_width = width;
-        level_height = height;
-
-        for(int level=0; level<levels; level++)
-        {
-            createTextureLevel(ctx, tex, face, level, is_array, internalformat, level_width, level_height, depth, 0, 0, NULL, proxy);
-
-            level_width >>= 1;
-            level_height >>= 1;
-            
-            // Mipmap dimensions must be at least 1
-            if (level_width == 0) level_width = 1;
-            if (level_height == 0) level_height = 1;
+    for (GLuint face = 0; face < faces; ++face) {
+        GLuint w = width, h = height, d = depth;
+        for (GLint level = 0; level < levels; ++level) {
+            if (!createTextureLevel(ctx, tex, face, level, is_array, internalformat,
+                                    w, h, d, 0, 0, NULL, false)) return;
+            nextMipSize(tex->target, &w, &h, &d);
         }
     }
-
-    /*
-     * TexStorage declares the exact immutable mip count. initBaseTexLevel()
-     * derives a full chain from the base size, which is correct for legacy
-     * TexImage completeness but too strict for Minecraft atlases such as
-     * 2048x2048x4. Keep the allocated level arrays, but make completeness and
-     * the Metal descriptor use the GL-declared storage level count.
-     */
-    if (levels > 0) {
-        tex->mipmap_levels = (GLuint)levels;
-        tex->num_levels = MAX(tex->num_levels, (GLuint)levels);
-    }
+    tex->mipmap_levels = tex->num_levels = (GLuint)levels;
 
     // mark it immutable
     tex->immutable_storage = BUFFER_IMMUTABLE_STORAGE_FLAG;
@@ -4479,7 +4443,7 @@ void mglTexStorage1D(GLMContext ctx, GLenum target, GLsizei levels, GLenum inter
 
     ERROR_CHECK_RETURN(tex != NULL, GL_INVALID_OPERATION);
 
-    texStorage(ctx, tex, 1, levels, false, internalformat, width, 1, 1, proxy);
+    texStorage(ctx, tex, levels, internalformat, width, 1, 1);
 }
 
 void mglTextureStorage1D(GLMContext ctx, GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width)
@@ -4497,57 +4461,31 @@ void mglTextureStorage1D(GLMContext ctx, GLuint texture, GLsizei levels, GLenum 
     tex = getTex(ctx, texture, 0);
     ERROR_CHECK_RETURN(tex != NULL, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(tex->target == GL_TEXTURE_1D, GL_INVALID_OPERATION);
-    ERROR_CHECK_RETURN(!tex->immutable_storage, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION);
 
-    texStorage(ctx, tex, 1, levels, false, internalformat, width, 1, 1, false);
+    texStorage(ctx, tex, levels, internalformat, width, 1, 1);
 }
 
 void mglTexStorage2D(GLMContext ctx, GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height)
 {
     Texture *tex;
-    GLboolean is_array;
-    GLboolean proxy;
-    GLuint num_faces;
-
-    is_array = false;
-    proxy = false;
-    num_faces = 1;
-
-    switch(target)
-    {
+    GLboolean proxy = false;
+    switch (target) {
         case GL_TEXTURE_2D:
         case GL_TEXTURE_RECTANGLE:
+        case GL_TEXTURE_CUBE_MAP:
+        case GL_TEXTURE_1D_ARRAY:
             break;
-
         case GL_PROXY_TEXTURE_2D:
         case GL_PROXY_TEXTURE_RECTANGLE:
-            proxy = true;
-            break;
-
-        case GL_TEXTURE_CUBE_MAP:
-            num_faces = 6;
-            proxy = false;
-            break;
-
         case GL_PROXY_TEXTURE_CUBE_MAP:
-            num_faces = 6;
-            proxy = true;
-            break;
-
-        case GL_TEXTURE_1D_ARRAY:
-            is_array = true;
-            break;
-
         case GL_PROXY_TEXTURE_1D_ARRAY:
-            is_array = true;
             proxy = true;
             break;
-
         default:
             ERROR_RETURN(GL_INVALID_ENUM);
+            return;
     }
-
     ERROR_CHECK_RETURN(levels > 0, GL_INVALID_VALUE);
 
     ERROR_CHECK_RETURN(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION);
@@ -4562,21 +4500,13 @@ void mglTexStorage2D(GLMContext ctx, GLenum target, GLsizei levels, GLenum inter
     }
 
     tex = getTex(ctx, 0, target);
-    
-    fprintf(stderr, "MGL: mglTexStorage2D target=0x%x levels=%d internalformat=0x%x %dx%d tex=%p\n",
-            target, levels, internalformat, width, height, tex);
-    fflush(stderr);
-
-    texStorage(ctx, tex, num_faces, levels, is_array, internalformat, width, height, 1, proxy);
-    ctx->state.error = GL_NO_ERROR;
+    texStorage(ctx, tex, levels, internalformat, width, height, 1);
 }
 
 
 void mglTextureStorage2D(GLMContext ctx, GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height)
 {
     Texture *tex;
-    GLboolean is_array = GL_FALSE;
-    GLuint faces = 1u;
 
     if (!mglTexStorageInternalFormatValid(internalformat)) {
         ERROR_RETURN(GL_INVALID_ENUM);
@@ -4588,28 +4518,13 @@ void mglTextureStorage2D(GLMContext ctx, GLuint texture, GLsizei levels, GLenum 
 
     tex = getTex(ctx, texture, 0);
     ERROR_CHECK_RETURN(tex != NULL, GL_INVALID_OPERATION);
-    switch (tex->target) {
-        case GL_TEXTURE_2D:
-        case GL_TEXTURE_RECTANGLE:
-            break;
-        case GL_TEXTURE_CUBE_MAP:
-            faces = 6u;
-            break;
-        case GL_TEXTURE_1D_ARRAY:
-            is_array = GL_TRUE;
-            ERROR_CHECK_RETURN(checkMaxLevels(levels, width, 1, 1), GL_INVALID_OPERATION);
-            break;
-        default:
-            ERROR_RETURN(GL_INVALID_OPERATION);
-            return;
-    }
-    if (tex->target != GL_TEXTURE_1D_ARRAY) {
-        ERROR_CHECK_RETURN(checkMaxLevels(levels, width, height, 1), GL_INVALID_OPERATION);
-    }
-    ERROR_CHECK_RETURN(!tex->immutable_storage, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(tex->target == GL_TEXTURE_2D ||
+                       tex->target == GL_TEXTURE_RECTANGLE ||
+                       tex->target == GL_TEXTURE_CUBE_MAP ||
+                       tex->target == GL_TEXTURE_1D_ARRAY, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION);
 
-    texStorage(ctx, tex, faces, levels, is_array, internalformat, width, height, 1, false);
+    texStorage(ctx, tex, levels, internalformat, width, height, 1);
 }
 
 void mglTextureStorage2DMultisample(GLMContext ctx, GLuint texture, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations)
@@ -4654,37 +4569,21 @@ void mglTextureStorage2DMultisample(GLMContext ctx, GLuint texture, GLsizei samp
 void mglTexStorage3D(GLMContext ctx, GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth)
 {
     Texture *tex;
-    GLboolean is_array;
-    GLboolean proxy;
-
-    is_array = false;
-    proxy = false;
-
-    switch(target)
-    {
+    GLboolean proxy = false;
+    switch (target) {
         case GL_TEXTURE_3D:
-            break;
-
-        case GL_PROXY_TEXTURE_3D:
-            proxy = true;
-            break;
-
         case GL_TEXTURE_2D_ARRAY:
         case GL_TEXTURE_CUBE_MAP_ARRAY:
-            is_array = true;
             break;
-
+        case GL_PROXY_TEXTURE_3D:
         case GL_PROXY_TEXTURE_2D_ARRAY:
-        case GL_PROXY_TEXTURE_CUBE_MAP_ARRAY: // keep proxy case explicit (no duplicate GL_TEXTURE_CUBE_MAP_ARRAY here)
-            is_array = true;
+        case GL_PROXY_TEXTURE_CUBE_MAP_ARRAY:
             proxy = true;
             break;
-
         default:
             ERROR_RETURN(GL_INVALID_ENUM);
+            return;
     }
-
-    ERROR_CHECK_RETURN(checkMaxLevels(levels, width, height, depth), GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(levels > 0, GL_INVALID_VALUE);
 
     ERROR_CHECK_RETURN(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION);
@@ -4695,6 +4594,7 @@ void mglTexStorage3D(GLMContext ctx, GLenum target, GLsizei levels, GLenum inter
 
     if (proxy)
     {
+        ERROR_CHECK_RETURN(checkMaxLevels(levels, width, height, target == GL_PROXY_TEXTURE_3D ? depth : 1), GL_INVALID_OPERATION);
         mglHandleProxyTexImageQuery(ctx, target, 0, internalformat, width, height, depth, 0);
         return;
     }
@@ -4703,13 +4603,12 @@ void mglTexStorage3D(GLMContext ctx, GLenum target, GLsizei levels, GLenum inter
 
     ERROR_CHECK_RETURN(tex, GL_INVALID_OPERATION);
 
-    texStorage(ctx, tex, 1, levels, is_array, internalformat, width, height, depth, proxy);
+    texStorage(ctx, tex, levels, internalformat, width, height, depth);
 }
 
 void mglTextureStorage3D(GLMContext ctx, GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth)
 {
     Texture *tex;
-    GLboolean is_array = GL_FALSE;
 
     if (!mglTexStorageInternalFormatValid(internalformat)) {
         ERROR_RETURN(GL_INVALID_ENUM);
@@ -4722,23 +4621,12 @@ void mglTextureStorage3D(GLMContext ctx, GLuint texture, GLsizei levels, GLenum 
 
     tex = getTex(ctx, texture, 0);
     ERROR_CHECK_RETURN(tex != NULL, GL_INVALID_OPERATION);
-    switch (tex->target) {
-        case GL_TEXTURE_3D:
-            ERROR_CHECK_RETURN(checkMaxLevels(levels, width, height, depth), GL_INVALID_OPERATION);
-            break;
-        case GL_TEXTURE_2D_ARRAY:
-        case GL_TEXTURE_CUBE_MAP_ARRAY:
-            is_array = GL_TRUE;
-            ERROR_CHECK_RETURN(checkMaxLevels(levels, width, height, 1), GL_INVALID_OPERATION);
-            break;
-        default:
-            ERROR_RETURN(GL_INVALID_OPERATION);
-            return;
-    }
-    ERROR_CHECK_RETURN(!tex->immutable_storage, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(tex->target == GL_TEXTURE_3D ||
+                       tex->target == GL_TEXTURE_2D_ARRAY ||
+                       tex->target == GL_TEXTURE_CUBE_MAP_ARRAY, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION);
 
-    texStorage(ctx, tex, 1, levels, is_array, internalformat, width, height, depth, false);
+    texStorage(ctx, tex, levels, internalformat, width, height, depth);
 }
 
 void mglTextureStorage3DMultisample(GLMContext ctx, GLuint texture, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations)
@@ -5810,7 +5698,6 @@ void mglGetTextureImage(GLMContext ctx, GLuint texture, GLint level, GLenum form
 
 void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLsizei bufSize, void *pixels)
 {
-    fprintf(stderr, "MGL: glGetTextureSubImage called - texture=%u\n", texture);
     if (bufSize < 0 || level < 0 || xoffset < 0 || yoffset < 0 || zoffset < 0 ||
         width < 0 || height < 0 || depth < 0) {
         ERROR_RETURN(GL_INVALID_VALUE);

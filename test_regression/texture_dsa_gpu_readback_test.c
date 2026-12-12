@@ -302,6 +302,78 @@ static int check_cube_array_mip_gpu_copy(void)
     return failed;
 }
 
+static void check_mip_dimensions(void)
+{
+    const struct { GLenum target; GLint height, depth, mipHeight, mipDepth; } cases[] = {
+        {GL_TEXTURE_1D_ARRAY, 7, 1, 7, 1},
+        {GL_TEXTURE_2D_ARRAY, 8, 5, 4, 5},
+        {GL_TEXTURE_CUBE_MAP_ARRAY, 8, 12, 4, 12},
+        {GL_TEXTURE_3D, 8, 6, 4, 3},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        GLuint tex;
+        glCreateTextures(cases[i].target, 1, &tex);
+        if (cases[i].target == GL_TEXTURE_1D_ARRAY)
+            glTextureStorage2D(tex, 2, GL_RGBA8, 8, cases[i].height);
+        else
+            glTextureStorage3D(tex, 2, GL_RGBA8, 8, cases[i].height, cases[i].depth);
+        if (cases[i].depth > 1) {
+            GLubyte data[12][8][8][4];
+            for (int z = 0; z < cases[i].depth; ++z)
+                memset(data[z], 10 + z * 20, sizeof(data[z]));
+            glTextureSubImage3D(tex, 0, 0, 0, 0, 8, 8, cases[i].depth, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) glGenerateTextureMipmap(tex);
+            GLint w = 0, h = 0, d = 0, levels = 0;
+            glGetTextureParameteriv(tex, GL_TEXTURE_IMMUTABLE_LEVELS, &levels);
+            glGetTextureLevelParameteriv(tex, 1, GL_TEXTURE_WIDTH, &w);
+            glGetTextureLevelParameteriv(tex, 1, GL_TEXTURE_HEIGHT, &h);
+            glGetTextureLevelParameteriv(tex, 1, GL_TEXTURE_DEPTH, &d);
+            GLenum error = glGetError();
+            int ok = !error && levels == 2 && w == 4 && h == cases[i].mipHeight && d == cases[i].mipDepth;
+            fprintf(stderr, "[%s] mip target=%x generated=%d levels=%d size=%dx%dx%d error=%x\n",
+                    ok ? "PASS" : "FAIL", cases[i].target, pass, levels, w, h, d, error);
+            failures += !ok;
+        }
+        if (cases[i].depth > 1) {
+            // Arrays keep the last layer intact. Volumes average the last two planes.
+            GLubyte pixels[4 * 4 * 4] = {0};
+            GLuint copy;
+            glCreateTextures(GL_TEXTURE_2D, 1, &copy);
+            glTextureStorage2D(copy, 1, GL_RGBA8, 4, 4);
+            glCopyImageSubData(tex, cases[i].target, 1, 0, 0, cases[i].mipDepth - 1,
+                               copy, GL_TEXTURE_2D, 0, 0, 0, 0, 4, 4, 1);
+            glGetTextureImage(copy, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+            int expected = cases[i].target == GL_TEXTURE_3D ? 100 : 10 + 20 * (cases[i].depth - 1);
+            int ok = glGetError() == GL_NO_ERROR;
+            for (size_t j = 0; j < sizeof(pixels); ++j) ok &= pixels[j] == expected;
+            fprintf(stderr, "[%s] generated mip target=%x last plane=%u expected=%d\n",
+                    ok ? "PASS" : "FAIL", cases[i].target, pixels[0], expected);
+            failures += !ok;
+            glDeleteTextures(1, &copy);
+        }
+        glDeleteTextures(1, &tex);
+    }
+
+    GLuint single;
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &single);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, single);
+    // Eight layers do not give a 2x2 texture a third mip.
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 3, GL_RGBA8, 2, 2, 8);
+    int ok = glGetError() == GL_INVALID_OPERATION;
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 2, 2, 8);
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    GLint count = 0;
+    glGetTextureParameteriv(single, GL_TEXTURE_IMMUTABLE_LEVELS, &count);
+    ok &= glGetError() == GL_NO_ERROR && count == 1;
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, GL_RGBA8, 2, 2, 8);
+    ok &= glGetError() == GL_INVALID_OPERATION;
+    fprintf(stderr, "[%s] bound array mip limit and immutable storage\n", ok ? "PASS" : "FAIL");
+    failures += !ok;
+    glDeleteTextures(1, &single);
+}
+
 int main(void) {
     GLMContext ctx=createGLMContext(GL_BGRA,GL_UNSIGNED_INT_8_8_8_8_REV,GL_DEPTH_COMPONENT,GL_FLOAT,0,0);
     if(!ctx || !CppCreateMGLRendererHeadless(ctx)) return 1;
@@ -325,6 +397,7 @@ int main(void) {
     glGetTextureImage(textures[0],1,GL_RGBA,GL_UNSIGNED_BYTE,16,pixels);
     check_pixels("derived mip after GPU generation",pixels,4);
     failures += check_partial_framebuffer_copy(fbo);
+    check_mip_dimensions();
     check_unpack_conversion();
     check_rgb_layers(GL_TEXTURE_3D);
     check_rgb_layers(GL_TEXTURE_2D_ARRAY);

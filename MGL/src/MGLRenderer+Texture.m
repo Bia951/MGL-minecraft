@@ -1995,12 +1995,14 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
         /* Generation writes every derived mip after endRenderEncoding may
          * already have refreshed the sampled copy of the base-level draw.
          * Invalidate those levels too, preserving the source orientation. */
-        NSUInteger faceCount = (tex->target == GL_TEXTURE_CUBE_MAP ||
-                                tex->target == GL_TEXTURE_CUBE_MAP_ARRAY) ? 6u : 1u;
-        for (NSUInteger level = 1u; level < texture.mipmapLevelCount; ++level) {
-            mglInvalidateSampledCopiesForTextureLevel(tex, (GLuint)level);
-            for (NSUInteger face = 0u; face < faceCount; ++face) {
-                TextureLevel *generated = &tex->faces[face].levels[level];
+        GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
+        NSUInteger levels = MIN(texture.mipmapLevelCount, MIN(tex->num_levels, tex->mipmap_levels));
+        for (GLuint level = 1; level < levels; ++level) {
+            mglInvalidateSampledCopiesForTextureLevel(tex, level);
+            for (GLuint face = 0; face < faces; ++face) {
+                TextureLevel *generated = mglTextureLevelForFace(tex, face, level);
+                if (!generated) continue;
+                generated->last_init_source = kTexMetalFill;
                 generated->ever_written = GL_TRUE;
                 generated->has_initialized_data = GL_TRUE;
                 generated->metal_data_authoritative = GL_TRUE;
