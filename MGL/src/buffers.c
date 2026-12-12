@@ -165,7 +165,7 @@ static void mglBufferMarkWrite(Buffer *ptr,
         return;
     }
 
-    if (getenv("MGL_CAPTURE_SWAP_FRAMES") && ptr->size > (1 << 20)) {
+    if (ptr->size > (1 << 20) && mglDiagnostics()->captureFrames) {
         static uint64_t largeWrites = 0;
         uint64_t call = ++largeWrites;
         if (call <= 8ull || (call % 4096ull) == 0ull) {

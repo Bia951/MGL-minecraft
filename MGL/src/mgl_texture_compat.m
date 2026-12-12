@@ -33,7 +33,7 @@
 #import "mgl_trace_log.h"
 #import "mgl_frame_activity.h"
 
-extern BOOL mglEnvFlagEnabled(const char *name);
+#import "mgl_environment.h"
 
 /* GL format introspection helpers implemented in pixel_utils.c.  Declared
  * here so this module does not need to include the full MGLRenderer private

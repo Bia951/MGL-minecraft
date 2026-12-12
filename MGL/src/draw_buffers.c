@@ -1605,7 +1605,6 @@ static void mglDrawDispatch(GLMContext ctx, const MGLDrawCommand *cmd)
                         (int)cmd->count, (int)cmd->instanceCount, (int)cmd->baseVertex,
                         (unsigned)cmd->baseInstance,
                         (unsigned)mglTraceDrawProgram(ctx));
-    if (getenv("MGL_CULL_DBG")) fprintf(stderr, "MGL_CULL_DBG: mglDrawDispatch immediate\n");
 
     switch (cmd->type) {
         case MGL_CMD_DRAW_ARRAYS:

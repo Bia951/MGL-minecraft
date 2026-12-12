@@ -115,12 +115,7 @@ typedef struct {
 /* Referenced by the _metalLockHoldStartStack ivar and the METAL_LOCK macro. */
 #define MGL_LOCK_TIMING_STACK_CAPACITY 64
 
-/* Shared helpers — declared here because inline functions in per-category
- * private headers (e.g. mglTraceRTYFlipDiagnosticsEnabled) call them.
- * mglEnvFlagEnabled: unset → OFF.
- * mglEnvFlagEnabledDefaultOn: unset → ON; =0/false/no/off → OFF. */
-BOOL mglEnvFlagEnabled(const char *name);
-BOOL mglEnvFlagEnabledDefaultOn(const char *name);
+#import "mgl_environment.h"
 
 /* === Lock infrastructure ===
  * These macros reference MGLRenderer ivars directly and therefore can only

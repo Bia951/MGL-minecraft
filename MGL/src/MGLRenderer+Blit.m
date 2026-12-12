@@ -3245,26 +3245,13 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
     // Read back the source of the final framebuffer blit alongside the
     // drawable capture, so a frozen source can be distinguished from a bad copy.
     static uint64_t s_captureDefaultBlit = 0;
-    static uint64_t s_captureSwapFrameTarget = 0;
-    static dispatch_once_t s_captureSwapFrameTargetOnce;
     BOOL captureSwapSourceThisCall = NO;
     BOOL logDefaultBlitThisCall = NO;
-    if (getenv("MGL_CAPTURE_SWAP_FRAMES") && drawfbo == NULL) {
+    if (mglDiagnostics()->captureFrames && drawfbo == NULL) {
         uint64_t captureCall = ++s_captureDefaultBlit;
-        dispatch_once(&s_captureSwapFrameTargetOnce, ^{
-            const char *targetText = getenv("MGL_CAPTURE_SWAP_FRAME");
-            if (targetText && targetText[0] != '-') {
-                char *end = NULL;
-                errno = 0;
-                unsigned long long parsed = strtoull(targetText, &end, 10);
-                if (errno == 0 && end != targetText && *end == '\0' && parsed > 0ull) {
-                    s_captureSwapFrameTarget = (uint64_t)parsed;
-                }
-            }
-        });
-
-        if (s_captureSwapFrameTarget > 0ull) {
-            captureSwapSourceThisCall = (captureCall == s_captureSwapFrameTarget);
+        uint64_t target = mglDiagnostics()->captureFrame;
+        if (target > 0ull) {
+            captureSwapSourceThisCall = (captureCall == target);
             logDefaultBlitThisCall = captureSwapSourceThisCall;
         } else {
             captureSwapSourceThisCall = (captureCall % 300ull) == 0ull && captureCall <= 9000ull;

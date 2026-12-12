@@ -13,33 +13,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* MGL_VERIFY_VBO_STALE: draw-time EBO stale verification (flower/cross-quad
- * corruption triage). Compares the CPU shadow against the Metal contents for
- * persistent/client-storage element buffers; bounded log budget. */
-static void mglVerifyElementBufferStale(Buffer *glElementBuffer,
-                                        id<MTLBuffer> metalElementBuffer)
+#import "mgl_environment.h"
+
+void mglVerifyBufferStale(Buffer *glBuffer,
+                                 id<MTLBuffer> metalBuffer,
+                                 const char *kind)
 {
     static uint32_t mismatchBudget = 96;
-    static int enabled = -1;
-    if (enabled < 0) {
-        enabled = getenv("MGL_VERIFY_VBO_STALE") ? 1 : 0;
-    }
-    if (!enabled || mismatchBudget == 0 ||
-        !glElementBuffer || !metalElementBuffer || !metalElementBuffer.contents) {
-        return;
-    }
-    if (!(glElementBuffer->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT))) {
+    if (!mglDiagnostics()->verifyBufferContents || mismatchBudget == 0 ||
+        !glBuffer || !metalBuffer || !metalBuffer.contents) {
         return;
     }
 
-    const uint8_t *cpuBase = (const uint8_t *)(uintptr_t)glElementBuffer->data.buffer_data;
-    const uint8_t *mtlBase = (const uint8_t *)metalElementBuffer.contents;
-    size_t cmpLen = (size_t)metalElementBuffer.length;
-    if (glElementBuffer->size > 0 && (size_t)glElementBuffer->size < cmpLen) {
-        cmpLen = (size_t)glElementBuffer->size;
+    const uint8_t *cpuBase = (const uint8_t *)(uintptr_t)glBuffer->data.buffer_data;
+    const uint8_t *mtlBase = (const uint8_t *)metalBuffer.contents;
+    size_t cmpLen = (size_t)metalBuffer.length;
+    if (glBuffer->size > 0 && (size_t)glBuffer->size < cmpLen) {
+        cmpLen = (size_t)glBuffer->size;
     }
-    if (glElementBuffer->data.buffer_size > 0 && (size_t)glElementBuffer->data.buffer_size < cmpLen) {
-        cmpLen = (size_t)glElementBuffer->data.buffer_size;
+    if (glBuffer->data.buffer_size > 0 && (size_t)glBuffer->data.buffer_size < cmpLen) {
+        cmpLen = (size_t)glBuffer->data.buffer_size;
+    }
+    if (kind[0] == 'V' && cmpLen > (4u * 1024u * 1024u)) {
+        cmpLen = 4u * 1024u * 1024u;
     }
     if (!cpuBase || (uintptr_t)cpuBase < 0x1000u || cmpLen == 0 || cpuBase == mtlBase) {
         return;
@@ -60,22 +56,23 @@ static void mglVerifyElementBufferStale(Buffer *glElementBuffer,
                 firstDiff = i;
             }
             diffCount++;
-            if (diffCount >= 16) {
+            if (diffCount >= 16 && firstDiff != (size_t)-1) {
                 break;
             }
         }
     }
 
-    NSLog(@"MGL VERIFY EBO-STALE buffer=%u size=%ld cmpLen=%zu firstDiff=%zu diffCount16+=%zu cpuHash=0x%016llx mtlHash=0x%016llx storage=0x%x dirty=0x%x",
-          glElementBuffer->name,
-          (long)glElementBuffer->size,
+    NSLog(@"MGL VERIFY %s-STALE buffer=%u size=%ld cmpLen=%zu firstDiff=%zu diffCount16+=%zu cpuHash=0x%016llx mtlHash=0x%016llx storage=0x%x dirty=0x%x",
+          kind,
+          glBuffer->name,
+          (long)glBuffer->size,
           cmpLen,
           firstDiff,
           diffCount,
           (unsigned long long)cpuHash,
           (unsigned long long)mtlHash,
-          glElementBuffer->storage_flags,
-          glElementBuffer->data.dirty_bits);
+          glBuffer->storage_flags,
+          glBuffer->data.dirty_bits);
 }
 
 id<MTLBuffer> mglNewTriangleFanArrayIndexBuffer(id<MTLDevice> device,
@@ -684,7 +681,8 @@ id<MTLBuffer> mglPreparedElementIndexBuffer(id<MTLDevice> device,
     }
     if (glIndexType != GL_UNSIGNED_BYTE) {
         /* MGL_VERIFY_VBO_STALE: verify the element buffer GPU contents before draw */
-        mglVerifyElementBufferStale(glElementBuffer, metalElementBuffer);
+        if (glElementBuffer && (glElementBuffer->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)))
+            mglVerifyBufferStale(glElementBuffer, metalElementBuffer, "EBO");
         return metalElementBuffer;
     }
 

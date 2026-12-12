@@ -376,40 +376,6 @@ NSRange mglRendererFindMSLEntryParameterClose(NSString *msl, const char *entryPo
 // a skipped draw instead.
 /* kMGLValidateDrawArraysVboRange, kMGLValidateDrawElementsVboRange moved to MGLRenderer_Private.h */
 
-BOOL mglEnvFlagEnabled(const char *name)
-{
-    mglLoadEnvFileNextToDylibOnce();
-    const char *value = name ? getenv(name) : NULL;
-    if (!value || value[0] == '\0') {
-        return NO;
-    }
-    if (strcmp(value, "0") == 0 ||
-        strcasecmp(value, "false") == 0 ||
-        strcasecmp(value, "no") == 0 ||
-        strcasecmp(value, "off") == 0) {
-        return NO;
-    }
-    return YES;
-}
-
-/* Unset/empty → YES (default ON); "0"/"false"/"no"/"off" → NO; other non-empty → YES.
- * Use for kill-switchable optimizations that should ship enabled. */
-BOOL mglEnvFlagEnabledDefaultOn(const char *name)
-{
-    mglLoadEnvFileNextToDylibOnce();
-    const char *value = name ? getenv(name) : NULL;
-    if (!value || value[0] == '\0') {
-        return YES;
-    }
-    if (strcmp(value, "0") == 0 ||
-        strcasecmp(value, "false") == 0 ||
-        strcasecmp(value, "no") == 0 ||
-        strcasecmp(value, "off") == 0) {
-        return NO;
-    }
-    return YES;
-}
-
 /* Bounded presentation diagnostics. No waits or counter attachments are added.
  * CACurrentMediaTime, Metal GPU times and drawable.presentedTime use host seconds.
  * An optional trigger file keeps initialization/warmup outside the capture. */
@@ -2649,7 +2615,7 @@ static BOOL mglPrepareDepthReadView(Texture *object, unsigned orientation,
     [encoder endEncoding];
     unsigned captureOrientation = (requestedMask & 1u) ? 0u : 1u;
     id<MTLTexture> sampled = (__bridge id<MTLTexture>)object->mtl_depth_read_data[captureOrientation];
-    const char *captureDirectory = getenv("MGL_CAPTURE_ATTACHMENTS_DIR");
+    const char *captureDirectory = mglDiagnostics()->attachmentDirectory;
     BOOL captureFrame = captureDirectory && _dontCareFrameGeneration >= 180u && _dontCareFrameGeneration <= 181u;
     if (sampled && source.textureType == MTLTextureType2D &&
         mglEnvFlagEnabled("MGL_CAPTURE_DEPTH_READ") && source.pixelFormat == MTLPixelFormatDepth32Float &&
@@ -4079,7 +4045,7 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                 }
 
                 if (spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
-                    getenv("MGL_DEBUG_STRUCT_PACK")) {
+                    mglDiagnostics()->debugStructPack) {
                     NSLog(@"MGL STRUCTCHECK program=%u stage=%d name=%s ubo_members=%p count=%u req_size=%lu samplerLike=%d unifLoc=%d",
                           (unsigned)program->name, stage,
                           resource->name ? resource->name : "(null)",
@@ -4256,7 +4222,7 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                             }
                         }
 
-                        if (getenv("MGL_DEBUG_STRUCT_PACK")) {
+                        if (mglDiagnostics()->debugStructPack) {
                             const float *fv = (const float *)packed;
                             NSLog(@"MGL STRUCTDUMP prog=%u stage=%d res=%s elem=%u loc=%d metal=%u size=%lu",
                                   (unsigned)program->name, stage,
@@ -4306,7 +4272,7 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                         entry->size = (GLsizeiptr)struct_size;
                         buffer_map->count++;
 
-                        if (getenv("MGL_DEBUG_STRUCT_PACK")) {
+                        if (mglDiagnostics()->debugStructPack) {
                             NSLog(@"MGL STRUCTPACK program=%u stage=%d resource=%s element=%u/%u loc=%d metal=%u size=%lu offset=%lld",
                                   (unsigned)program->name,
                                   stage,
@@ -4881,7 +4847,7 @@ static BOOL mglSnapshotSharedDirtyBuffer(id<MTLDevice> device,
         return YES;
     }
 
-    if (getenv("MGL_CAPTURE_SWAP_FRAMES")) {
+    if (mglDiagnostics()->captureFrames) {
         static uint64_t snapshotCalls = 0;
         uint64_t call = ++snapshotCalls;
         if (call <= 8ull || (call % 4096ull) == 0ull) {
@@ -9805,7 +9771,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
 
         id<MTLTexture> rpColor0 = _renderPassDescriptor ? _renderPassDescriptor.colorAttachments[0].texture : nil;
         id<MTLTexture> drawableTexture = _drawable ? _drawable.texture : nil;
-        if (getenv("MGL_CAPTURE_SWAP_FRAMES") &&
+        if (mglDiagnostics()->captureFrames &&
             (swapCall <= 5ull || swapCall % 300ull <= 2ull)) {
             NSLog(@"MGL swap targets call=%llu self=%p drawable=%p texture=%p renderPassColor=%p defaultWritten=%d commandBuffer=%p",
                   (unsigned long long)swapCall, self, _drawable, drawableTexture,
@@ -9817,14 +9783,8 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         [self scheduleSwapTextureSampleDiagnostics:rpColor0 drawableTexture:drawableTexture swapCall:swapCall];
 
         // Opt-in capture of the actual presented pixels for visual debugging.
-        static BOOL captureSwapFrames = NO;
-        static uint64_t captureSwapFrame = 0;
-        static dispatch_once_t captureSwapFramesOnce;
-        dispatch_once(&captureSwapFramesOnce, ^{
-            captureSwapFrames = getenv("MGL_CAPTURE_SWAP_FRAMES") != NULL;
-            const char *singleFrame = getenv("MGL_CAPTURE_SWAP_FRAME");
-            if (singleFrame) captureSwapFrame = strtoull(singleFrame, NULL, 10);
-        });
+        BOOL captureSwapFrames = mglDiagnostics()->captureFrames;
+        uint64_t captureSwapFrame = mglDiagnostics()->captureFrame;
         if (captureSwapFrames && swapCall <= 3ull) {
             NSLog(@"MGL capture swap call=%llu format=%lu drawable=%p size=%lux%lu",
                   (unsigned long long)swapCall, (unsigned long)drawableTexture.pixelFormat,
@@ -10071,7 +10031,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
             (rpColor0.pixelFormat == drawableTexture.pixelFormat ||
              (rpColor0.pixelFormat == MTLPixelFormatRGBA8Unorm && drawableTexture.pixelFormat == MTLPixelFormatBGRA8Unorm) ||
              (rpColor0.pixelFormat == MTLPixelFormatBGRA8Unorm && drawableTexture.pixelFormat == MTLPixelFormatRGBA8Unorm));
-        if (getenv("MGL_CAPTURE_SWAP_FRAMES") &&
+        if (mglDiagnostics()->captureFrames &&
             (swapCall <= 3ull || swapCall % 300ull == 0ull)) {
             NSLog(@"MGL copy to drawable call=%llu src=%p fmt=%lu usage=%lu size=%lux%lu dst=%p fmt=%lu size=%lux%lu canCopy=%d",
                   (unsigned long long)swapCall, rpColor0,
