@@ -37,6 +37,10 @@ extern "C" {
  * matching `attribIndex`. */
 BOOL mglRendererProgramUsesVertexAttrib(Program *program, GLuint attribute);
 
+/* Descriptor creation, pipeline lookup and binding must agree when
+ * SPIRV-Cross drops a declared but unused input from the Metal signature. */
+BOOL mglRendererUsesMetalVertexAttrib(Program *program, GLuint attribute, BOOL useCache);
+
 /* Returns the SpirvResource for `attribIndex` in `program`'s vertex stage,
  * or NULL if not found. */
 SpirvResource *mglRendererProgramVertexAttribResource(Program *program,

@@ -44,8 +44,9 @@
 extern "C" {
 #endif
 
-/* === Shader stage naming === */
+/* === Shader stage queries === */
 const char *mglShaderStageName(int stage);
+bool mglStageUsesPointSizeParams(const Program *program, int stage, bool useCache);
 
 /* === MSL struct size & member layout computation === */
 

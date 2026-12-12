@@ -177,7 +177,6 @@ typedef struct {
         }
     }
 
-    const char *msl = vs->spirv[_VERTEX_SHADER].msl_str;
     uint32_t descriptorAttributeMask = 0u;
     for (GLuint i = 0; i < MAX_ATTRIBS; i++) {
         uint64_t *attribute = key.attributes[i];
@@ -196,16 +195,8 @@ typedef struct {
         KEY_SET(attribute, kEarlyAttrEnabled, enabled);
         KEY_SET(attribute, kEarlyAttrCurrent, !enabled);
 
-        if (!mglRendererProgramUsesVertexAttrib(vs, i)) continue;
-        BOOL mslUsesAttribute = YES;
-        if (msl && _mslCacheEnabled && vs->mslCacheValid) {
-            mslUsesAttribute = (vs->vertexAttribUsageMask & (1u << i)) != 0u;
-        } else if (msl) {
-            char pattern[32];
-            snprintf(pattern, sizeof(pattern), "[[attribute(%u)]]", i);
-            mslUsesAttribute = strstr(msl, pattern) != NULL;
-        }
-        if (mslUsesAttribute) descriptorAttributeMask |= 1u << i;
+        if (mglRendererUsesMetalVertexAttrib(vs, i, _mslCacheEnabled))
+            descriptorAttributeMask |= 1u << i;
     }
     KEY_SET(key.programs, 12, descriptorAttributeMask);
 

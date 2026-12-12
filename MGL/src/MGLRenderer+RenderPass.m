@@ -4025,37 +4025,10 @@ create_new_command_buffer:
     _vertexDescriptorLayoutMask = 0u;
     maxAttribs = MAX_ATTRIBS;
 
-    // Get the vertex shader MSL source to check which attributes are actually used.
-    // SPIRV-Cross may report attributes in the reflection that are not used in the MSL
-    // (e.g., when the GLSL declares an attribute but doesn't use it in the shader body).
-    const char *vsMslStr = NULL;
-    if (activeProgram) {
-        vsMslStr = activeProgram->spirv[_VERTEX_SHADER].msl_str;
-    }
-
-    // we can bind a new vertex descriptor without creating a new renderbuffer
     bool attribsEnabledByApp = (vao->enabled_attribs != 0u);
     for (GLuint i = 0; i < maxAttribs; i++)
     {
-        if (!mglRendererProgramUsesVertexAttrib(activeProgram, i)) {
-            continue;
-        }
-        // Skip attributes that are in the reflection but not in the MSL source.
-        // SPIRV-Cross optimizes away unused attributes from the MSL input struct,
-        // but still reports them in the reflection. Configuring a vertex descriptor
-        // entry for an attribute the shader doesn't use can cause Metal to silently
-        // produce no rasterization output.
-        if (vsMslStr && _mslCacheEnabled && activeProgram && activeProgram->mslCacheValid) {
-            if ((activeProgram->vertexAttribUsageMask & (1u << i)) == 0u) {
-                continue;
-            }
-        } else if (vsMslStr) {
-            char attrPattern[32];
-            snprintf(attrPattern, sizeof(attrPattern), "[[attribute(%u)]]", i);
-            if (!strstr(vsMslStr, attrPattern)) {
-                continue;
-            }
-        }
+        if (!mglRendererUsesMetalVertexAttrib(activeProgram, i, _mslCacheEnabled)) continue;
         BOOL usesCurrentValue = mglRendererVertexAttribUsesCurrentValue(vao, i);
         MGLResolvedVertexAttribBinding resolved = {0};
         bool hasAttribBinding = mglRendererResolveVertexAttribBinding(ctx,
