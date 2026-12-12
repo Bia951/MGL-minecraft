@@ -6800,339 +6800,17 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
               instances:1 baseInstance:0 label:"multiDrawElementsBaseVertex"];
 }
 
--(void) mtlDrawArraysIndirect: (GLMContext) glm_ctx mode:(GLenum) mode indirect: (const void *) indirect
+// GL entry points validate command ranges before dispatch. A single indirect
+// draw uses the same Metal submission and primitive expansion as a one-item list.
+- (void)mtlDrawArraysIndirect:(GLMContext)context mode:(GLenum)mode indirect:(const void *)indirect
 {
-    MTLPrimitiveType primitiveType;
-
-    mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_ENTRY mode=0x%x indirect=%p program=%u",
-                (unsigned)mode, indirect,
-                (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-
-    mglResolvePassthroughPatchModeForContext(glm_ctx, &mode, "drawArraysIndirect");
-
-    if (![self processGLState: true]) {
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=process_gl_state program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-    if ([self currentDrawRasterizationIsEmpty]) {
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=rasterization_empty program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=fully_culled mode=0x%x program=%u",
-                    (unsigned)mode,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-    [self applyDrawStateForMode:mode indexed:NO];
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    if (polygonModePoint && mode != GL_QUADS &&
-        mglSkipIndirectDrawWhenPolygonPointEmulationNeeded(ctx, mode, "drawArraysIndirect")) {
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=polygon_point_indirect mode=0x%x program=%u",
-                    (unsigned)mode,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    Buffer *gl_indirect_buffer = NULL;
-    id<MTLBuffer> indirectBuffer = nil;
-    if (![self resolveIndirectBufferForDraw:"drawArraysIndirect" context:ctx glBuffer:&gl_indirect_buffer mtlBuffer:&indirectBuffer]) {
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=resolve_indirect_buffer program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    if (mode == GL_QUADS || mode == GL_LINE_LOOP) {
-        if (![self prepareEmulatedIndirectCPURead:ctx label:"drawArraysIndirect.quads"]) {
-            return;
-        }
-
-        DrawArraysIndirectCommand cmd = {0};
-        NSUInteger indirectOffset = (NSUInteger)(uintptr_t)indirect;
-        if (!mglReadBufferBytes(gl_indirect_buffer,
-                                indirectBuffer,
-                                indirectOffset,
-                                &cmd,
-                                sizeof(cmd),
-                                mode == GL_LINE_LOOP ? "drawArraysIndirect.lineLoop" : "drawArraysIndirect.quads")) {
-            return;
-        }
-        if (cmd.count == 0u || cmd.instanceCount == 0u) {
-            return;
-        }
-        if (cmd.count > (unsigned int)INT_MAX || cmd.first > (unsigned int)INT_MAX) {
-            NSLog(@"MGL WARNING: drawArraysIndirect emulated command exceeds range mode=0x%x count=%u first=%u",
-                  (unsigned)mode,
-                  cmd.count,
-                  cmd.first);
-            return;
-        }
-
-        BOOL ok = NO;
-        if (mode == GL_LINE_LOOP) {
-            ok = mglEncodeArrayLineLoop(_currentRenderEncoder,
-                                        glm_ctx,
-                                        _device,
-                                        (GLsizei)cmd.count,
-                                        (GLint)cmd.first,
-                                        (NSUInteger)cmd.instanceCount,
-                                        (NSUInteger)cmd.baseInstance,
-                                        "drawArraysIndirect");
-        } else if (polygonModePoint) {
-            ok = mglEncodeArrayPolygonPoint(_currentRenderEncoder,
-                                            _device,
-                                            mode,
-                                            (GLint)cmd.first,
-                                            (GLsizei)cmd.count,
-                                            (NSUInteger)cmd.instanceCount,
-                                            (NSUInteger)cmd.baseInstance,
-                                            "drawArraysIndirect");
-        } else {
-            ok = mglEncodeArrayQuads(_currentRenderEncoder,
-                                     _device,
-                                     (GLsizei)cmd.count,
-                                     (GLint)cmd.first,
-                                     (NSUInteger)cmd.instanceCount,
-                                     (NSUInteger)cmd.baseInstance,
-                                     mglPolygonModeLineForDrawMode(ctx, mode),
-                                     "drawArraysIndirect");
-        }
-        if (ok) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)cmd.count * (uint64_t)cmd.instanceCount];
-            mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SUBMIT path=emulated mode=0x%x count=%u instances=%u first=%u baseInstance=%u program=%u",
-                        (unsigned)mode, cmd.count, cmd.instanceCount, cmd.first, cmd.baseInstance,
-                        (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        }
-        return;
-    }
-
-    if (mode == GL_PATCHES) {
-        /* Indirect patch draws would require command decoding before TCS/TES
-         * dispatch. Keep them explicit until a real caller needs this path. */
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=patches_not_emulated program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        NSLog(@"MGL WARNING: drawArraysIndirect GL_PATCHES is not emulated yet; skipping draw");
-        return;
-    }
-
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : getMTLPrimitiveType(mode);
-    if ((GLuint)primitiveType == 0xFFFFFFFF) {
-        mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SKIP reason=unsupported_mode mode=0x%x program=%u",
-                    (unsigned)mode,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode);
-        return;
-    }
-
-    [_currentRenderEncoder drawPrimitives:primitiveType
-                           indirectBuffer:indirectBuffer
-                     indirectBufferOffset:(NSUInteger)(uintptr_t)indirect];
-    [self recordArrayDrawSubmittedMode:mode vertexCount:0u];
-    mglTraceLog("DRAW_ARRAYS_INDIRECT_MTL_SUBMIT path=native mode=0x%x indirect=%p offset=%lu program=%u",
-                (unsigned)mode, indirect, (unsigned long)(NSUInteger)(uintptr_t)indirect,
-                (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
+    [self mtlMultiDrawArraysIndirect:context mode:mode indirect:indirect drawcount:1 stride:0];
 }
 
--(void) mtlDrawElementsIndirect: (GLMContext) glm_ctx mode:(GLenum) mode type:(GLenum) type indirect: (const void *) indirect
+- (void)mtlDrawElementsIndirect:(GLMContext)context mode:(GLenum)mode
+                           type:(GLenum)type indirect:(const void *)indirect
 {
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_ENTRY mode=0x%x type=0x%x indirect=%p program=%u",
-                (unsigned)mode, (unsigned)type, indirect,
-                (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-
-    mglResolvePassthroughPatchModeForContext(glm_ctx, &mode, "drawElementsIndirect");
-
-    if (![self processGLState: true]) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=process_gl_state program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-    if ([self currentDrawRasterizationIsEmpty]) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=rasterization_empty program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=fully_culled mode=0x%x program=%u",
-                    (unsigned)mode,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-    [self applyDrawStateForMode:mode indexed:YES];
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    if (polygonModePoint && mode != GL_QUADS &&
-        mglSkipIndirectDrawWhenPolygonPointEmulationNeeded(ctx, mode, "drawElementsIndirect")) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=polygon_point_indirect mode=0x%x program=%u",
-                    (unsigned)mode,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    // get element buffer
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=unsupported_index_type type=0x%x program=%u",
-                    (unsigned)type,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type);
-        return;
-    }
-    if (mglSkipIndirectElementDrawWhenPrimitiveRestartEnabled(ctx, type, "drawElementsIndirect")) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=primitive_restart program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawElementsIndirect" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer]) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=resolve_element_buffer program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    // get indirect buffer
-    Buffer *gl_indirect_buffer = NULL;
-    id<MTLBuffer> indirectBuffer = nil;
-    if (![self resolveIndirectBufferForDraw:"drawElementsIndirect" context:ctx glBuffer:&gl_indirect_buffer mtlBuffer:&indirectBuffer]) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=resolve_indirect_buffer program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    if (mode == GL_QUADS || mode == GL_LINE_LOOP) {
-        if (![self prepareEmulatedIndirectCPURead:ctx label:"drawElementsIndirect.quads"]) {
-            return;
-        }
-
-        DrawElementsIndirectCommand cmd = {0};
-        NSUInteger indirectOffset = (NSUInteger)(uintptr_t)indirect;
-        if (!mglReadBufferBytes(gl_indirect_buffer,
-                                indirectBuffer,
-                                indirectOffset,
-                                &cmd,
-                                sizeof(cmd),
-                                mode == GL_LINE_LOOP ? "drawElementsIndirect.lineLoop" : "drawElementsIndirect.quads")) {
-            return;
-        }
-        if (cmd.count == 0u || cmd.instanceCount == 0u) {
-            return;
-        }
-        if (cmd.count > (unsigned int)INT_MAX) {
-            NSLog(@"MGL WARNING: drawElementsIndirect emulated command exceeds range mode=0x%x count=%u",
-                  (unsigned)mode,
-                  cmd.count);
-            return;
-        }
-
-        NSUInteger indexStride = mglGLIndexElementSize(type);
-        if (indexStride == 0u || (NSUInteger)cmd.first > (NSUIntegerMax / indexStride)) {
-            NSLog(@"MGL WARNING: drawElementsIndirect emulated invalid firstIndex=%u stride=%lu",
-                  cmd.first,
-                  (unsigned long)indexStride);
-            return;
-        }
-
-        NSUInteger elementOffset = (NSUInteger)cmd.first * indexStride;
-        BOOL ok = NO;
-        if (mode == GL_LINE_LOOP) {
-            ok = mglEncodeElementLineLoop(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          type,
-                                          elementOffset,
-                                          (GLsizei)cmd.count,
-                                          (NSUInteger)cmd.instanceCount,
-                                          cmd.baseVertex,
-                                          (NSUInteger)cmd.baseInstance,
-                                          "drawElementsIndirect");
-        } else if (polygonModePoint) {
-            ok = mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                              _device,
-                                              gl_element_buffer,
-                                              indexBuffer,
-                                              mode,
-                                              type,
-                                              indexType,
-                                              elementOffset,
-                                              (GLsizei)cmd.count,
-                                              (NSUInteger)cmd.instanceCount,
-                                              cmd.baseVertex,
-                                              (NSUInteger)cmd.baseInstance,
-                                              "drawElementsIndirect");
-        } else {
-            ok = mglEncodeElementQuads(_currentRenderEncoder,
-                                       _device,
-                                       gl_element_buffer,
-                                       indexBuffer,
-                                       type,
-                                       elementOffset,
-                                       (GLsizei)cmd.count,
-                                       (NSUInteger)cmd.instanceCount,
-                                       cmd.baseVertex,
-                                       (NSUInteger)cmd.baseInstance,
-                                       mglPolygonModeLineForDrawMode(ctx, mode),
-                                       "drawElementsIndirect");
-        }
-        if (ok) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)cmd.count * (uint64_t)cmd.instanceCount];
-            mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SUBMIT path=emulated mode=0x%x type=0x%x count=%u instances=%u first=%u baseVertex=%d baseInstance=%u program=%u",
-                        (unsigned)mode, (unsigned)type, cmd.count, cmd.instanceCount, cmd.first,
-                        cmd.baseVertex, cmd.baseInstance,
-                        (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        }
-        return;
-    }
-
-    if (mode == GL_PATCHES) {
-        /* Indirect patch draws would require command decoding before TCS/TES
-         * dispatch. Keep them explicit until a real caller needs this path. */
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=patches_not_emulated program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        NSLog(@"MGL WARNING: drawElementsIndirect GL_PATCHES is not emulated yet; skipping draw");
-        return;
-    }
-
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : getMTLPrimitiveType(mode);
-    if ((GLuint)primitiveType == 0xFFFFFFFF) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=unsupported_mode mode=0x%x program=%u",
-                    (unsigned)mode,
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode);
-        return;
-    }
-
-    NSUInteger indexBufferOffset = 0u;
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &indexBufferOffset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SKIP reason=prepare_index_buffer program=%u",
-                    (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-        return;
-    }
-
-    // draw indexed primitive
-    [_currentRenderEncoder drawIndexedPrimitives:primitiveType
-                                       indexType:drawIndexType
-                                     indexBuffer:drawIndexBuffer
-                               indexBufferOffset:indexBufferOffset
-                                  indirectBuffer:indirectBuffer
-                            indirectBufferOffset:(NSUInteger)(uintptr_t)indirect];
-    [self recordElementDrawSubmittedMode:mode indexCount:0u];
-    mglTraceLog("DRAW_ELEMENTS_INDIRECT_MTL_SUBMIT path=native mode=0x%x type=0x%x indirect=%p offset=%lu program=%u",
-                (unsigned)mode, (unsigned)type, indirect,
-                (unsigned long)(NSUInteger)(uintptr_t)indirect,
-                (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
+    [self mtlMultiDrawElementsIndirect:context mode:mode type:type indirect:indirect drawcount:1 stride:0];
 }
 
 -(void) mtlMultiDrawArraysIndirect: (GLMContext)glm_ctx mode:(GLenum) mode indirect:(const void *)indirect drawcount:(GLsizei) drawcount stride:(GLsizei)stride
@@ -7179,18 +6857,14 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         return;
     }
 
+    if (stride < 0) return;
+    const NSUInteger baseOffset = (NSUInteger)(uintptr_t)indirect;
+    const NSUInteger commandStride = stride ? (NSUInteger)stride : sizeof(DrawArraysIndirectCommand);
     if (mode == GL_QUADS || mode == GL_LINE_LOOP) {
-        if (stride < 0) {
-            NSLog(@"MGL WARNING: multiDrawArraysIndirect emulated invalid negative stride=%d",
-                  (int)stride);
-            return;
-        }
         if (![self prepareEmulatedIndirectCPURead:ctx label:mode == GL_LINE_LOOP ? "multiDrawArraysIndirect.lineLoop" : "multiDrawArraysIndirect.quads"]) {
             return;
         }
 
-        NSUInteger commandStride = stride ? (NSUInteger)stride : sizeof(DrawArraysIndirectCommand);
-        NSUInteger baseOffset = (NSUInteger)(uintptr_t)indirect;
         uint64_t submittedVertices = 0u;
         for(int i=0; i<drawcount; i++)
         {
@@ -7284,19 +6958,8 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         return;
     }
 
-    for(int i=0; i<drawcount; i++)
-    {
-        size_t offset;
-
-        if (stride)
-        {
-            offset = (char *)((char *)indirect + i * stride) - (char *)NULL;
-        }
-        else
-        {
-            offset = (char *)((char *)indirect + i * sizeof(DrawArraysIndirectCommand)) - (char *)NULL;
-        }
-
+    for (GLsizei i = 0; i < drawcount; ++i) {
+        NSUInteger offset = baseOffset + (NSUInteger)i * commandStride;
         [_currentRenderEncoder drawPrimitives:primitiveType indirectBuffer:indirectBuffer indirectBufferOffset:offset];
     }
     if (drawcount > 0) {
@@ -7474,12 +7137,10 @@ enum { kMaxMaskedIndexedDraws = 1024 };
         return;
     }
 
+    if (stride < 0) return;
+    const NSUInteger baseOffset = (NSUInteger)(uintptr_t)indirect;
+    const NSUInteger commandStride = stride ? (NSUInteger)stride : sizeof(DrawElementsIndirectCommand);
     if (mode == GL_QUADS || mode == GL_LINE_LOOP) {
-        if (stride < 0) {
-            NSLog(@"MGL WARNING: multiDrawElementsIndirect emulated invalid negative stride=%d",
-                  (int)stride);
-            return;
-        }
         if (![self prepareEmulatedIndirectCPURead:ctx label:mode == GL_LINE_LOOP ? "multiDrawElementsIndirect.lineLoop" : "multiDrawElementsIndirect.quads"]) {
             return;
         }
@@ -7489,8 +7150,6 @@ enum { kMaxMaskedIndexedDraws = 1024 };
             return;
         }
 
-        NSUInteger commandStride = stride ? (NSUInteger)stride : sizeof(DrawElementsIndirectCommand);
-        NSUInteger baseOffset = (NSUInteger)(uintptr_t)indirect;
         uint64_t submittedIndices = 0u;
         for(int i=0; i<drawcount; i++)
         {
@@ -7617,20 +7276,8 @@ enum { kMaxMaskedIndexedDraws = 1024 };
         return;
     }
 
-    for(int i=0; i<drawcount; i++)
-    {
-        size_t offset;
-
-        if (stride)
-        {
-            offset = (char *)((char *)indirect + i * stride) - (char *)NULL;
-        }
-        else
-        {
-            offset = (char *)((char *)indirect + i * sizeof(DrawElementsIndirectCommand)) - (char *)NULL;
-        }
-
-        // draw indexed primitive
+    for (GLsizei i = 0; i < drawcount; ++i) {
+        NSUInteger offset = baseOffset + (NSUInteger)i * commandStride;
         [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexType:drawIndexType indexBuffer: drawIndexBuffer indexBufferOffset:indexBufferOffset indirectBuffer:indirectBuffer indirectBufferOffset:offset];
     }
     if (drawcount > 0) {

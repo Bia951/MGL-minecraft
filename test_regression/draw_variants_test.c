@@ -140,6 +140,26 @@ int main(void)
     glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, offsets, 2, bases);
     pass &= check("multi base vertex", 0x03, 0);
 
+    // Pad the commands and start at a nonzero byte offset.
+    const GLuint commands[] = {
+        0, 3, 1, 3, 7, 0, 0, 3, 1, 9, 7, 0, 0,
+        3, 1, 2, 0, 5, 0, 3, 1, 6, (GLuint)-3, 5, 0
+    };
+    GLuint indirect;
+    glGenBuffers(1, &indirect);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(commands), commands, GL_STATIC_DRAW);
+    const void *arrays = (const void *)(uintptr_t)sizeof(GLuint);
+    const void *elements = (const void *)(uintptr_t)(13 * sizeof(GLuint));
+    glDrawArraysIndirect(GL_TRIANGLES, arrays);
+    pass &= check("indirect arrays offset", 0x02, 7);
+    glMultiDrawArraysIndirect(GL_TRIANGLES, arrays, 2, 24);
+    pass &= check("indirect arrays stride", 0x0a, 7);
+    glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, elements);
+    pass &= check("indirect elements offset", 0x02, 5);
+    glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, elements, 2, 24);
+    pass &= check("indirect elements stride", 0x06, 5);
+
     // A shader that never reads gl_BaseInstance still needs zero-based IDs.
     GLuint implicit = make_program(
         "#version 460 core\n"
@@ -163,6 +183,12 @@ int main(void)
     pass &= check("array loop", 0xee, 0);
     glDrawElementsInstancedBaseVertexBaseInstance(GL_LINE_LOOP, 3, GL_UNSIGNED_SHORT, offset, 2, -3, 4);
     pass &= check("indexed loop", 0x77, 0);
+    glDrawArraysIndirect(GL_LINE_LOOP, arrays);
+    pass &= check("indirect array loop", 0x38, 0);
+    glDrawElementsIndirect(GL_LINE_LOOP, GL_UNSIGNED_SHORT, elements);
+    pass &= check("indirect indexed loop", 0x38, 0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    glDeleteBuffers(1, &indirect);
     const GLubyte bytes[] = {0, 0, 3, 4, 5};
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(bytes), bytes, GL_STATIC_DRAW);
     glDrawElementsInstancedBaseVertexBaseInstance(GL_POINTS, 3, GL_UNSIGNED_BYTE,
