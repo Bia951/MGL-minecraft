@@ -185,6 +185,8 @@ static inline bool mglComputePreparedIndexByteOffset(GLenum glIndexType,
 
 #ifdef __OBJC__
 
+void mglVerifyBufferStale(Buffer *glBuffer, id<MTLBuffer> metalBuffer, const char *kind);
+
 /* Array (non-indexed) variants — generate sequential vertex indices. */
 id<MTLBuffer> mglNewTriangleFanArrayIndexBuffer(id<MTLDevice> device,
                                                  NSUInteger vertexCount,

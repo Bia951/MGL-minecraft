@@ -35,95 +35,17 @@ static BOOL g_mglTraceLogEnabled = NO;
 static BOOL g_mglTraceLogMirrorStderr = NO;
 static pthread_mutex_t g_mglTraceLogMutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* === Private env-flag parser (copy of MGLRenderer.m's mglEnvFlagEnabled) ===
- *
- * Kept private to avoid a reverse dependency on the renderer module.
- * MGLRenderer.m's mglEnvFlagEnabled is shared with non-trace code paths
- * (ICB/MTL4 compiler switches) and must stay there. */
-
-static BOOL mglTraceEnvFlag(const char *name)
-{
-    mglLoadEnvFileNextToDylibOnce();
-    const char *value = name ? getenv(name) : NULL;
-    if (!value || value[0] == '\0') {
-        return NO;
-    }
-    if (strcmp(value, "0") == 0 ||
-        strcasecmp(value, "false") == 0 ||
-        strcasecmp(value, "no") == 0 ||
-        strcasecmp(value, "off") == 0) {
-        return NO;
-    }
-    return YES;
-}
-
-/* === Core implementation === */
-
-/* Load optional MGL settings beside the runtime library. Read them lazily
- * before any caller caches an environment-based setting. */
-void mglLoadEnvFileNextToDylibOnce(void)
-{
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        Dl_info info;
-        if (dladdr((const void *)&mglLoadEnvFileNextToDylibOnce, &info) == 0 ||
-            !info.dli_fname ||
-            info.dli_fname[0] == '\0') {
-            return;
-        }
-
-        char dirPath[PATH_MAX] = {0};
-        snprintf(dirPath, sizeof(dirPath), "%s", info.dli_fname);
-        char *dirName = dirname(dirPath);
-        if (!dirName || dirName[0] == '\0') {
-            return;
-        }
-
-        char envPath[PATH_MAX] = {0};
-        int pathLength = snprintf(envPath, sizeof(envPath), "%s/mgl.env", dirName);
-        if (pathLength < 0 || (size_t)pathLength >= sizeof(envPath)) {
-            return;
-        }
-
-        FILE *f = fopen(envPath, "r");
-        if (!f) {
-            return;
-        }
-
-        char *line = NULL;
-        size_t capacity = 0;
-        ssize_t length;
-        while ((length = getline(&line, &capacity, f)) >= 0) {
-            if (memchr(line, '\0', (size_t)length)) {
-                continue;
-            }
-            line[strcspn(line, "\r\n")] = '\0';
-            char *eq = strchr(line, '=');
-            if (!eq || eq - line <= 4 || strncmp(line, "MGL_", 4) != 0) {
-                continue;
-            }
-            *eq = '\0';
-            if (strspn(line + 4, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ==
-                (size_t)(eq - (line + 4))) {
-                setenv(line, eq + 1, 0);
-            }
-        }
-        free(line);
-        fclose(f);
-    });
-}
-
 BOOL mglTraceEnvFlagEnabled(const char *name)
 {
-    return mglTraceEnvFlag(name);
+    return mglEnvFlagEnabled(name);
 }
 
 void mglInitTraceLogIfNeeded(void)
 {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        g_mglTraceLogEnabled = mglTraceEnvFlag("MGL_TRACE_LOG");
-        g_mglTraceLogMirrorStderr = mglTraceEnvFlag("MGL_TRACE_LOG_STDERR");
+        g_mglTraceLogEnabled = mglEnvFlagEnabled("MGL_TRACE_LOG");
+        g_mglTraceLogMirrorStderr = mglEnvFlagEnabled("MGL_TRACE_LOG_STDERR");
         if (!g_mglTraceLogEnabled) {
             return;
         }

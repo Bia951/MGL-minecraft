@@ -28,14 +28,12 @@
  *   - mglTraceLogIsEnabled() is a thin accessor that also triggers lazy
  *     initialization.  Callers that check it frequently pay only a
  *     dispatch_once predicate check after first init.
- *   - The env-flag parser (mglTraceEnvFlag) is a private copy of
- *     MGLRenderer.m's mglEnvFlagEnabled — kept private to avoid a reverse
- *     dependency on the renderer module.
  */
 
 #ifndef MGL_TRACE_LOG_H
 #define MGL_TRACE_LOG_H
 
+#include "mgl_environment.h"
 #include <objc/objc.h>  /* BOOL */
 #include <stdarg.h>
 
@@ -60,12 +58,6 @@ void mglTraceLog(const char *fmt, ...);
  * Lazily initializes the log file on first call (dispatch_once). */
 BOOL mglTraceLogIsEnabled(void);
 
-/* Trace-specific env-flag parser.  Returns YES if the named environment
- * variable is set to a truthy value (non-empty, non-0/false/no/off).
- * Exposed so trace-strategy modules can query env flags (e.g.
- * MGL_TRACE_LOG_DRAW, MGL_TRACE_LOG_RESOURCES) without depending on
- * MGLRenderer.m's mglEnvFlagEnabled (which is shared with non-trace
- * code paths like ICB/MTL4 compiler switches). */
 BOOL mglTraceEnvFlagEnabled(const char *name);
 
 /* Explicitly trigger log-file initialization.  Normally called via
@@ -73,12 +65,6 @@ BOOL mglTraceEnvFlagEnabled(const char *name);
  * MGLRenderer.m. */
 void mglInitTraceLogIfNeeded(void);
 
-/* Load MGL_NAME=VALUE lines from an optional "mgl.env" file next to the loaded
- * dylib into the process environment (without overriding existing vars).
- * Idempotent (dispatch_once).  Called lazily from every env-flag helper
- * (mglTraceEnvFlag, mglEnvFlagEnabled, mglEnvFlagEnabledDefaultOn) so debug
- * flags work regardless of dylib initializer order. */
-void mglLoadEnvFileNextToDylibOnce(void);
 
 #ifdef __OBJC__
 /* ObjC NSString-format wrapper gated by trace-enabled state.  Kept under the

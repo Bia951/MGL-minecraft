@@ -3275,7 +3275,7 @@ create_new_command_buffer:
             }
         }
 
-        if (getenv("MGL_TRACE_ENCODER_FAILURE")) {
+        if (mglDiagnostics()->traceEncoderFailure) {
             MTLCommandBufferDescriptor *descriptor = [MTLCommandBufferDescriptor new];
             descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
             _currentCommandBuffer = [_commandQueue commandBufferWithDescriptor:descriptor];
@@ -4418,9 +4418,7 @@ create_new_command_buffer:
     if (!ctx || !fbo) {
         return;
     }
-    static const char *captureDirectory;
-    static dispatch_once_t captureDirectoryOnce;
-    dispatch_once(&captureDirectoryOnce, ^{ captureDirectory = getenv("MGL_CAPTURE_ATTACHMENTS_DIR"); });
+    const char *captureDirectory = mglDiagnostics()->attachmentDirectory;
 
     /* Color copies are prepared from actual sampler bindings before draw
      * replay. Ending a pass only preserves the write version and dirty mip
@@ -5079,7 +5077,7 @@ create_new_command_buffer:
     @try {
         if (!_lastBoundValid || _lastPipelineState != _pipelineState) {
             [_currentRenderEncoder setRenderPipelineState:_pipelineState];
-            if (getenv("MGL_TRACE_ENCODER_FAILURE")) {
+            if (mglDiagnostics()->traceEncoderFailure) {
                 [_currentRenderEncoder insertDebugSignpost:
                     [NSString stringWithFormat:@"program=%u fbo=%u",
                      (unsigned)ctx->state.program_name,

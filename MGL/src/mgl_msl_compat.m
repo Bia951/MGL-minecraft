@@ -33,6 +33,9 @@
 #import "spirv_cross_c.h"
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <errno.h>
+#include "mgl_environment.h"
 
 /* Diagnostic log gate for stale-resource skip messages.  Mirrors the
  * kMGLDiagnosticStateLogs flag in MGLRenderer.m; kept separate to avoid
@@ -487,10 +490,7 @@ GLboolean mglResourceBindingPlanEnabled(void)
     static GLboolean enabled;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *value = getenv("MGL_RESOURCE_BINDING_PLAN");
-        enabled = value && *value && strcmp(value, "0") &&
-            strcasecmp(value, "false") && strcasecmp(value, "no") &&
-            strcasecmp(value, "off");
+        enabled = mglEnvFlagEnabled("MGL_RESOURCE_BINDING_PLAN");
     });
     return enabled;
 }
@@ -500,10 +500,7 @@ GLboolean mglPackedUniformReuseEnabled(void)
     static GLboolean enabled;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *value = getenv("MGL_PACKED_UNIFORM_REUSE");
-        enabled = value && *value && strcmp(value, "0") &&
-            strcasecmp(value, "false") && strcasecmp(value, "no") &&
-            strcasecmp(value, "off");
+        enabled = mglEnvFlagEnabled("MGL_PACKED_UNIFORM_REUSE");
     });
     return enabled;
 }

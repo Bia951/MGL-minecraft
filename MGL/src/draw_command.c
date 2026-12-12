@@ -652,16 +652,7 @@ static int mglHazardMapFastPathEnabled(void)
     static _Atomic int cached = -1;
     int v = atomic_load_explicit(&cached, memory_order_acquire);
     if (v < 0) {
-        const char *value = getenv("MGL_HAZARD_MAP_FASTPATH");
-        if (value &&
-            (strcmp(value, "0") == 0 ||
-             strcasecmp(value, "false") == 0 ||
-             strcasecmp(value, "no") == 0 ||
-             strcasecmp(value, "off") == 0)) {
-            v = 0;
-        } else {
-            v = 1;
-        }
+        v = mglEnvFlagEnabledDefaultOn("MGL_HAZARD_MAP_FASTPATH");
         atomic_store_explicit(&cached, v, memory_order_release);
     }
     return v != 0;
@@ -673,17 +664,7 @@ int mglBindNoFlushEnabled(void)
     static _Atomic int cached = -1;
     int v = atomic_load_explicit(&cached, memory_order_acquire);
     if (v < 0) {
-        const char *value = getenv("MGL_BIND_NO_FLUSH");
-        if (!value || value[0] == '\0') {
-            v = 1;
-        } else if (strcmp(value, "0") == 0 ||
-                   strcasecmp(value, "false") == 0 ||
-                   strcasecmp(value, "no") == 0 ||
-                   strcasecmp(value, "off") == 0) {
-            v = 0;
-        } else {
-            v = 1;
-        }
+        v = mglEnvFlagEnabledDefaultOn("MGL_BIND_NO_FLUSH");
         atomic_store_explicit(&cached, v, memory_order_release);
     }
     return v != 0;

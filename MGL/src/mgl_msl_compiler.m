@@ -14,9 +14,7 @@
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
 
-/* mglEnvFlagEnabled is defined in MGLRenderer.m; declare it extern here so
- * the MTL4 compiler fast-path gate can query MGL_DISABLE_MTL4_COMPILER. */
-extern BOOL mglEnvFlagEnabled(const char *name);
+#import "mgl_environment.h"
 
 /* MTL4 compiler availability — match MGLRenderer.m's guard so the
  * MTL4LibraryDescriptor type is available when the fast path is compiled. */
