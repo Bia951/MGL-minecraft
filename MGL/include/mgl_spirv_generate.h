@@ -30,16 +30,17 @@ static inline void mglGenerateProgramSPIRV(glslang_program_t *program,
 
 /* Mode 2 starts from unoptimized glslang IR and runs SPIRV-Tools'
  * performance pipeline with GL interfaces/bindings preserved. */
-static inline bool mglOptimizeGeneratedSPIRV(unsigned **words, size_t *word_count,
+static inline bool mglPrepareGeneratedSPIRV(unsigned **words, size_t *word_count,
                                            glslang_stage_t stage)
 {
     const char *enabled = getenv("MGL_SPIRV_OPTIMIZE");
-    if (!enabled || strcmp(enabled, "2") != 0) return true;
-    size_t original_count = *word_count;
-    if (!mglOptimizeSPIRVForPerformance(words, word_count)) return false;
-    fprintf(stderr, "MGL SPIRV PERFORMANCE stage=%d words=%zu->%zu\n",
-            (int)stage, original_count, *word_count);
-    return true;
+    if (enabled && strcmp(enabled, "2") == 0) {
+        size_t original_count = *word_count;
+        if (!mglOptimizeSPIRVForPerformance(words, word_count)) return false;
+        fprintf(stderr, "MGL SPIRV PERFORMANCE stage=%d words=%zu->%zu\n",
+                (int)stage, original_count, *word_count);
+    }
+    return stage != GLSLANG_STAGE_VERTEX || mglLowerInstanceID(words, word_count);
 }
 
 #endif

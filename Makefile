@@ -482,7 +482,7 @@ upstream_api_exes := $(addprefix $(build_dir)/,$(upstream_api_tests))
 test-upstream-api: $(upstream_api_exes)
 	@set -e; for test in $(upstream_api_exes); do DYLD_LIBRARY_PATH=$(build_dir) $$test; done
 
-$(upstream_api_exes) $(build_dir)/packed_uniform_test $(build_dir)/point_size_saturation_test: $(build_dir)/%: test_regression/%.c $(mgl_lib)
+$(upstream_api_exes) $(build_dir)/packed_uniform_test $(build_dir)/point_size_saturation_test $(build_dir)/draw_variants_test: $(build_dir)/%: test_regression/%.c $(mgl_lib)
 	$(APPLE_CLANG) -Wall -O2 -arch $(shell uname -m) -DMGL_GL_CORE \
 		-isysroot $(SDK_ROOT) -IMGL/include -IMGL/include/GL \
 		$< -L$(build_dir) -lmgl -framework Foundation -framework Metal -framework Cocoa -o $@
@@ -506,6 +506,12 @@ test-point-size: $(build_dir)/point_size_saturation_test
 	MGL_ARGUMENT_BUFFERS=0 DYLD_LIBRARY_PATH=$(build_dir) $<
 
 .PHONY: test-point-size
+
+test-draw-variants: $(build_dir)/draw_variants_test
+	env -u MGL_DISABLE_DRAW_DEFER DYLD_LIBRARY_PATH=$(build_dir) $<
+	MGL_DISABLE_DRAW_DEFER=1 DYLD_LIBRARY_PATH=$(build_dir) $<
+
+.PHONY: test-draw-variants
 
 # Headless pixel and ordering checks for the optional MetalFX bridge.
 $(build_dir)/metalfx_spatial_test: test_regression/metalfx_spatial_test.c MGL/include/mgl_fx.h $(mgl_lib)
