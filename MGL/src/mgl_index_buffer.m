@@ -11,6 +11,7 @@
 #import "mgl_byte_hash.h"
 
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #import "mgl_environment.h"
@@ -19,8 +20,9 @@ void mglVerifyBufferStale(Buffer *glBuffer,
                                  id<MTLBuffer> metalBuffer,
                                  const char *kind)
 {
-    static uint32_t mismatchBudget = 96;
-    if (!mglDiagnostics()->verifyBufferContents || mismatchBudget == 0 ||
+    static _Atomic uint32_t mismatchBudget = 96;
+    if (!mglDiagnostics()->verifyBufferContents || !kind ||
+        !atomic_load_explicit(&mismatchBudget, memory_order_relaxed) ||
         !glBuffer || !metalBuffer || !metalBuffer.contents) {
         return;
     }
@@ -47,7 +49,11 @@ void mglVerifyBufferStale(Buffer *glBuffer,
         return;
     }
 
-    mismatchBudget--;
+    uint32_t remaining = atomic_load_explicit(&mismatchBudget, memory_order_relaxed);
+    do {
+        if (!remaining) return;
+    } while (!atomic_compare_exchange_weak_explicit(&mismatchBudget, &remaining, remaining - 1,
+                                                    memory_order_relaxed, memory_order_relaxed));
     size_t firstDiff = (size_t)-1;
     size_t diffCount = 0;
     for (size_t i = 0; i < cmpLen; i++) {

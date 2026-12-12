@@ -113,7 +113,8 @@ const MGLDrawOptions *mglDrawOptions(void)
         // The parallel encoder remains explicitly opt-in. All dependent caches
         // must agree with the encoder about whether it can run.
         const char *parallel = getenv("MGL_PARALLEL_ENCODE");
-        options.parallelEncode = parallel && parallel[0] == '1';
+        options.parallelEncode = parallel && (!strcmp(parallel, "1") ||
+            !strcasecmp(parallel, "true") || !strcasecmp(parallel, "yes") || !strcasecmp(parallel, "on"));
         options.mdi = !mglEnvFlagEnabled("MGL_DISABLE_MDI");
         options.icbPipelines = mglEnvFlagEnabled("MGL_ENABLE_ICB_PIPELINES");
         options.icbBatch = options.icbPipelines && mglEnvFlagEnabled("MGL_ENABLE_ICB_BATCH") &&
