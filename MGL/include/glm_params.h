@@ -231,7 +231,7 @@ typedef struct GLMParams_t {
     GLuint texture_binding_cube_map;
     GLuint max_cube_map_texture_size;
     GLuint num_compressed_texture_formats;
-    GLuint compressed_texture_formats;
+    GLint *compressed_texture_formats;
     GLuint array_buffer_binding;
     GLuint element_array_buffer_binding;
 
@@ -320,17 +320,17 @@ typedef struct GLMParams_t {
     GLuint max_tess_evaluation_uniform_blocks;
     GLuint shader_compiler;
     GLuint max_shader_compiler_threads; /* GL_MAX_SHADER_COMPILER_THREADS_KHR (0x91B0); spec allows the hint to be a no-op, query echoes last set value */
-    GLuint shader_binary_formats;
+    GLint *shader_binary_formats;
     GLuint num_shader_binary_formats;
     GLuint max_vertex_uniform_vectors;
     GLuint max_varying_vectors;
     GLuint max_fragment_uniform_vectors;
     GLuint num_program_binary_formats;
-    GLuint program_binary_formats;
+    GLint *program_binary_formats;
     GLuint program_pipeline_binding;
     GLuint max_viewports;
     GLuint viewport_subpixel_bits;
-    GLuint viewport_bounds_range;
+    GLfloat viewport_bounds_range[2];
     GLuint layer_provoking_vertex;
     GLuint viewport_index_provoking_vertex;
     GLuint clip_origin;

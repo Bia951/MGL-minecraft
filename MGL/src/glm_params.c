@@ -19,6 +19,7 @@
  */
 
 #include <assert.h>
+#include <stdlib.h>
 #include "glcorearb.h"
 
 #include "glm_context.h"
@@ -30,6 +31,25 @@
 
 typedef struct GLMContextRec_t *GLMContext;
 
+
+/* Format lists are immutable for the context lifetime. Draw snapshots
+ * borrow the pointers, so they do not copy or free the arrays. */
+static GLint *readFormatList(void (*get)(GLenum, GLint *), GLenum countName,
+                             GLenum listName, GLuint *count)
+{
+    GLint n = 0;
+    *count = 0;
+    get(countName, &n);
+    if (n <= 0) return NULL;
+    GLint *formats = calloc((size_t)n, sizeof(*formats));
+    if (!formats) {
+        fprintf(stderr, "MGL: cannot allocate %d entries for 0x%x\n", n, listName);
+        return NULL;
+    }
+    get(listName, formats);
+    *count = (GLuint)n;
+    return formats;
+}
 
 void getMacOSDefaults(GLMContext glm_ctx)
 {
@@ -116,7 +136,9 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetFloatv(GL_LINE_WIDTH,&glm_ctx->state.var.line_width);
     glGetFloatv(GL_LINE_WIDTH_RANGE,glm_ctx->state.var.line_width_range);
     glGetIntegerv(GL_LINE_WIDTH_GRANULARITY,&glm_ctx->state.var.line_width_granularity);
-    glGetIntegerv(GL_POLYGON_MODE,&glm_ctx->state.var.polygon_mode);
+    GLint polygonMode[2] = { GL_FILL, GL_FILL };
+    glGetIntegerv(GL_POLYGON_MODE, polygonMode);
+    glm_ctx->state.var.polygon_mode = polygonMode[0];
     glGetIntegerv(GL_CULL_FACE_MODE,&glm_ctx->state.var.cull_face_mode);
     glGetIntegerv(GL_FRONT_FACE,&glm_ctx->state.var.front_face);
     glGetDoublev(GL_DEPTH_RANGE,glm_ctx->state.var.depth_range);
@@ -135,8 +157,6 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_STENCIL_WRITEMASK,&glm_ctx->state.var.stencil_writemask);
     glGetIntegerv(GL_VIEWPORT,glm_ctx->state.viewport);
 
-    glGetIntegerv(GL_BLEND_DST,&glm_ctx->state.var.blend_dst_rgb[0]);
-    glGetIntegerv(GL_BLEND_SRC,&glm_ctx->state.var.blend_src_rgb[0]);
 
     glGetIntegerv(GL_LOGIC_OP_MODE,&glm_ctx->state.var.logic_op_mode);
     glGetIntegerv(GL_DRAW_BUFFER,&glm_ctx->state.draw_buffer);
@@ -146,19 +166,8 @@ void getMacOSDefaults(GLMContext glm_ctx)
 
     glGetFloatv(GL_COLOR_CLEAR_VALUE,glm_ctx->state.color_clear_value);
 
-    glGetBooleanv(GL_COLOR_WRITEMASK,glm_ctx->state.var.color_writemask[0]);
 
     glGetIntegerv(GL_MAX_TEXTURE_SIZE,&glm_ctx->state.var.max_texture_size);
-    if (glm_ctx->state.var.max_texture_size == 0x01010101 ||
-        glm_ctx->state.var.max_texture_size <= 1024 ||
-        glm_ctx->state.var.max_texture_size > 32768)
-    {
-        glm_ctx->state.var.max_texture_size = 16384;
-    }
-    else if (glm_ctx->state.var.max_texture_size > 16384)
-    {
-        glm_ctx->state.var.max_texture_size = 16384;
-    }
     glGetIntegerv(GL_MAX_VIEWPORT_DIMS,glm_ctx->state.var.max_viewport_dims);
     glGetIntegerv(GL_SUBPIXEL_BITS,&glm_ctx->state.var.subpixel_bits);
     glGetFloatv(GL_POLYGON_OFFSET_UNITS,&glm_ctx->state.var.polygon_offset_units);
@@ -178,13 +187,10 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_SAMPLE_COVERAGE_INVERT,&glm_ctx->state.var.sample_coverage_invert);
     glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP,&glm_ctx->state.var.texture_binding_cube_map);
     glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE,&glm_ctx->state.var.max_cube_map_texture_size);
-    glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS,&glm_ctx->state.var.num_compressed_texture_formats);
-    glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS,&glm_ctx->state.var.compressed_texture_formats);
+    glm_ctx->state.var.compressed_texture_formats = readFormatList(
+        glGetIntegerv, GL_NUM_COMPRESSED_TEXTURE_FORMATS, GL_COMPRESSED_TEXTURE_FORMATS,
+        &glm_ctx->state.var.num_compressed_texture_formats);
 
-    glGetIntegerv(GL_BLEND_DST_RGB,&glm_ctx->state.var.blend_dst_rgb[0]);
-    glGetIntegerv(GL_BLEND_SRC_RGB,&glm_ctx->state.var.blend_src_rgb[0]);
-    glGetIntegerv(GL_BLEND_DST_ALPHA,&glm_ctx->state.var.blend_dst_alpha[0]);
-    glGetIntegerv(GL_BLEND_SRC_ALPHA,&glm_ctx->state.var.blend_src_alpha[0]);
 
     glGetFloatv(GL_MAX_TEXTURE_LOD_BIAS,&glm_ctx->state.var.max_texture_lod_bias);
 
@@ -193,48 +199,14 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING,&glm_ctx->state.var.array_buffer_binding);
     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING,&glm_ctx->state.var.element_array_buffer_binding);
 
-    glGetIntegerv(GL_BLEND_EQUATION_RGB,&glm_ctx->state.var.blend_equation_rgb[0]);
 
     glGetIntegerv(GL_STENCIL_BACK_FUNC,&glm_ctx->state.var.stencil_back_func);
     glGetIntegerv(GL_STENCIL_BACK_FAIL,&glm_ctx->state.var.stencil_back_fail);
     glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_FAIL,&glm_ctx->state.var.stencil_back_pass_depth_fail);
     glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_PASS,&glm_ctx->state.var.stencil_back_pass_depth_pass);
     glm_ctx->state.var.max_draw_buffers = 8; // OpenGL minimum; MGL supports up to MAX_COLOR_ATTACHMENTS
-    glGetIntegerv(GL_BLEND_EQUATION_ALPHA,&glm_ctx->state.var.blend_equation_alpha[0]);
-    if (glm_ctx->state.var.blend_src_rgb[0] == GL_ZERO &&
-        glm_ctx->state.var.blend_src_alpha[0] == GL_ZERO) {
-        fprintf(stderr,
-                "MGL WARNING: init repaired default blend src factors GL_ZERO -> GL_ONE\n");
-        glm_ctx->state.var.blend_src_rgb[0] = GL_ONE;
-        glm_ctx->state.var.blend_src_alpha[0] = GL_ONE;
-    }
-    if (glm_ctx->state.var.blend_dst_rgb[0] == 0 &&
-        glm_ctx->state.var.blend_dst_alpha[0] == 0) {
-        glm_ctx->state.var.blend_dst_rgb[0] = GL_ZERO;
-        glm_ctx->state.var.blend_dst_alpha[0] = GL_ZERO;
-    }
-    if (glm_ctx->state.var.blend_equation_rgb[0] == 0) {
-        fprintf(stderr,
-                "MGL WARNING: init repaired default blend equation rgb 0 -> GL_FUNC_ADD\n");
-        glm_ctx->state.var.blend_equation_rgb[0] = GL_FUNC_ADD;
-    }
-    if (glm_ctx->state.var.blend_equation_alpha[0] == 0) {
-        fprintf(stderr,
-                "MGL WARNING: init repaired default blend equation alpha 0 -> GL_FUNC_ADD\n");
-        glm_ctx->state.var.blend_equation_alpha[0] = GL_FUNC_ADD;
-    }
-    if (!glm_ctx->state.var.color_writemask[0][0] &&
-        !glm_ctx->state.var.color_writemask[0][1] &&
-        !glm_ctx->state.var.color_writemask[0][2] &&
-        !glm_ctx->state.var.color_writemask[0][3]) {
-        fprintf(stderr,
-                "MGL WARNING: init repaired default color writemask 0000 -> 1111\n");
-        glm_ctx->state.var.color_writemask[0][0] = GL_TRUE;
-        glm_ctx->state.var.color_writemask[0][1] = GL_TRUE;
-        glm_ctx->state.var.color_writemask[0][2] = GL_TRUE;
-        glm_ctx->state.var.color_writemask[0][3] = GL_TRUE;
-    }
-    glm_ctx->state.max_vertex_attribs = 32; // OpenGL minimum is 16; MGL supports up to MAX_ATTRIBS
+    /* Blend factors and color write masks are initialized for every
+     * attachment by createGLMContext. */
     glm_ctx->state.var.max_texture_image_units = 32;
     glm_ctx->state.var.max_fragment_uniform_components = 4096;
     glm_ctx->state.var.max_vertex_uniform_components = 4096;
@@ -272,14 +244,6 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&glm_ctx->state.var.read_framebuffer_binding);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&glm_ctx->state.var.vertex_array_binding);
     glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE,&glm_ctx->state.var.max_texture_buffer_size);
-    if (glm_ctx->state.var.max_texture_buffer_size == 0 ||
-        glm_ctx->state.var.max_texture_buffer_size == 0x01010101 ||
-        glm_ctx->state.var.max_texture_buffer_size > (1u << 28)) {
-        fprintf(stderr,
-                "MGL WARNING: init repaired GL_MAX_TEXTURE_BUFFER_SIZE=%u -> 1048576\n",
-                glm_ctx->state.var.max_texture_buffer_size);
-        glm_ctx->state.var.max_texture_buffer_size = 1u << 20;
-    }
     glGetIntegerv(GL_TEXTURE_BINDING_BUFFER,&glm_ctx->state.var.texture_binding_buffer);
     glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE,&glm_ctx->state.var.texture_binding_rectangle);
     glGetIntegerv(GL_MAX_RECTANGLE_TEXTURE_SIZE,&glm_ctx->state.var.max_rectangle_texture_size);
@@ -322,20 +286,22 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_MAX_TESS_CONTROL_UNIFORM_BLOCKS,&glm_ctx->state.var.max_tess_control_uniform_blocks);
     glGetIntegerv(GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS,&glm_ctx->state.var.max_tess_evaluation_uniform_blocks);
     glGetIntegerv(GL_SHADER_COMPILER,&glm_ctx->state.var.shader_compiler);
-    glGetIntegerv(GL_SHADER_BINARY_FORMATS,&glm_ctx->state.var.shader_binary_formats);
-    glGetIntegerv(GL_NUM_SHADER_BINARY_FORMATS,&glm_ctx->state.var.num_shader_binary_formats);
+    glm_ctx->state.var.shader_binary_formats = readFormatList(
+        glGetIntegerv, GL_NUM_SHADER_BINARY_FORMATS, GL_SHADER_BINARY_FORMATS,
+        &glm_ctx->state.var.num_shader_binary_formats);
     glGetIntegerv(GL_MAX_VERTEX_UNIFORM_VECTORS,&glm_ctx->state.var.max_vertex_uniform_vectors);
     glGetIntegerv(GL_MAX_VARYING_VECTORS,&glm_ctx->state.var.max_varying_vectors);
     glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_VECTORS,&glm_ctx->state.var.max_fragment_uniform_vectors);
-    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS,&glm_ctx->state.var.num_program_binary_formats);
-    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS,&glm_ctx->state.var.program_binary_formats);
+    glm_ctx->state.var.program_binary_formats = readFormatList(
+        glGetIntegerv, GL_NUM_PROGRAM_BINARY_FORMATS, GL_PROGRAM_BINARY_FORMATS,
+        &glm_ctx->state.var.num_program_binary_formats);
     glGetIntegerv(GL_PROGRAM_PIPELINE_BINDING,&glm_ctx->state.var.program_pipeline_binding);
     glGetIntegerv(GL_MAX_VIEWPORTS,&glm_ctx->state.var.max_viewports);
     if (glm_ctx->state.var.max_viewports == 0 || glm_ctx->state.var.max_viewports > MGL_MAX_VIEWPORTS) {
         glm_ctx->state.var.max_viewports = MGL_MAX_VIEWPORTS;
     }
     glGetIntegerv(GL_VIEWPORT_SUBPIXEL_BITS,&glm_ctx->state.var.viewport_subpixel_bits);
-    glGetIntegerv(GL_VIEWPORT_BOUNDS_RANGE,&glm_ctx->state.var.viewport_bounds_range);
+    glGetFloatv(GL_VIEWPORT_BOUNDS_RANGE, glm_ctx->state.var.viewport_bounds_range);
     glGetIntegerv(GL_LAYER_PROVOKING_VERTEX,&glm_ctx->state.var.layer_provoking_vertex);
     glGetIntegerv(GL_VIEWPORT_INDEX_PROVOKING_VERTEX,&glm_ctx->state.var.viewport_index_provoking_vertex);
     glGetIntegerv(GL_MIN_MAP_BUFFER_ALIGNMENT,&glm_ctx->state.var.min_map_buffer_alignment);
@@ -352,11 +318,6 @@ void getMacOSDefaults(GLMContext glm_ctx)
         glm_ctx->state.var.max_compute_uniform_blocks = MAX_BINDABLE_BUFFERS;
     }
     glGetIntegerv(GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS,&glm_ctx->state.var.max_compute_texture_image_units);
-    if (glm_ctx->state.var.max_compute_texture_image_units == 0 ||
-        glm_ctx->state.var.max_compute_texture_image_units == 0x01010101u ||
-        glm_ctx->state.var.max_compute_texture_image_units > 16u) {
-        glm_ctx->state.var.max_compute_texture_image_units = 16u;
-    }
     glGetIntegerv(GL_MAX_COMPUTE_UNIFORM_COMPONENTS,&glm_ctx->state.var.max_compute_uniform_components);
     glGetIntegerv(GL_MAX_COMPUTE_ATOMIC_COUNTER_BUFFERS,&glm_ctx->state.var.max_compute_atomic_counter_buffers);
     glGetIntegerv(GL_MAX_COMPUTE_ATOMIC_COUNTERS,&glm_ctx->state.var.max_compute_atomic_counters);
@@ -456,26 +417,10 @@ void getMacOSDefaults(GLMContext glm_ctx)
         glm_ctx->state.var.shader_storage_buffer_offset_alignment = 16;
     }
     glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT,&glm_ctx->state.var.texture_buffer_offset_alignment);
-    if (glm_ctx->state.var.texture_buffer_offset_alignment == 0 ||
-        glm_ctx->state.var.texture_buffer_offset_alignment == 0x01010101 ||
-        glm_ctx->state.var.texture_buffer_offset_alignment > 4096) {
-        fprintf(stderr,
-                "MGL WARNING: init repaired GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT=%u -> 16\n",
-                glm_ctx->state.var.texture_buffer_offset_alignment);
-        glm_ctx->state.var.texture_buffer_offset_alignment = 16;
-    }
     glGetIntegerv(GL_VERTEX_BINDING_DIVISOR,&glm_ctx->state.var.vertex_binding_divisor);
     glGetIntegerv(GL_VERTEX_BINDING_OFFSET,&glm_ctx->state.var.vertex_binding_offset);
     glGetIntegerv(GL_VERTEX_BINDING_STRIDE,&glm_ctx->state.var.vertex_binding_stride);
     glGetIntegerv(GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET,&glm_ctx->state.var.max_vertex_attrib_relative_offset);
-    /* GL_MAX_VERTEX_ATTRIB_BINDINGS is independent from GL_MAX_VERTEX_ATTRIBS.
-     * The spec minimum is 16; MGL's VertexArray.bindings[] array supports
-     * MGL_MAX_VERTEX_ATTRIB_BINDINGS (64), so advertise the full capacity. */
-    glm_ctx->state.var.max_vertex_attrib_bindings = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
-    if (glm_ctx->state.var.max_vertex_attrib_relative_offset < 2047u ||
-        glm_ctx->state.var.max_vertex_attrib_relative_offset == 0x01010101u) {
-        glm_ctx->state.var.max_vertex_attrib_relative_offset = 2047u;
-    }
     glGetIntegerv(GL_TEXTURE_BINDING_1D,&glm_ctx->state.var.texture_binding_1d);
     glGetIntegerv(GL_TEXTURE_BINDING_1D_ARRAY,&glm_ctx->state.var.texture_binding_1d_array);
     glGetIntegerv(GL_TEXTURE_BINDING_2D,&glm_ctx->state.var.texture_binding_2d);
