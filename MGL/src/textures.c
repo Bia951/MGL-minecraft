@@ -1703,7 +1703,6 @@ void invalidateTexture(GLMContext ctx, Texture *tex)
     tex->mtl_gl_sampled_write_version = 0;
     tex->mtl_render_target_write_version = 0;
     tex->mtl_gl_sampled_dirty_mip_mask = 0u;
-    tex->metal_data_authoritative = GL_FALSE;
     tex->texture_buffer = NULL;
     tex->texture_buffer_offset = 0;
     tex->texture_buffer_size = 0;
@@ -1744,7 +1743,6 @@ void initBaseTexLevel(GLMContext ctx, Texture *tex, GLint internalformat, GLsize
     tex->height = height;
     tex->depth = depth;
     tex->complete = false;
-    tex->metal_data_authoritative = GL_FALSE;
 
     for(int face=0; face<_CUBE_MAP_MAX_FACE; face++)
     {
@@ -3475,6 +3473,13 @@ void mglTexImage3DMultisample(GLMContext ctx, GLenum target, GLsizei samples, GL
 }
 
 #pragma mark texSubImage
+static bool mglCoversTextureLevel(const TextureLevel *level, GLint x, GLint y, GLint z,
+                                  GLsizei width, GLsizei height, GLsizei depth)
+{
+    return !x && !y && !z && (GLuint)width == level->width &&
+           (GLuint)height == MAX(level->height, 1u) && (GLuint)depth == MAX(level->depth, 1u);
+}
+
 bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, void *pixels)
 {
     static uint64_t s_tex_sub_image_calls = 0u;
@@ -3935,6 +3940,10 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                 mglTextureNowMs() - start_ms);
     }
 
+    // A partial upload leaves untouched texels exclusively on the GPU.
+    if (mglCoversTextureLevel(lvl, xoffset, yoffset, zoffset, width, height, depth))
+        lvl->metal_data_authoritative = GL_FALSE;
+
     // use a blit command to update data
     do
     {
@@ -3985,11 +3994,10 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 
         src_size = required_bytes;
 
-        // Preserve cube-map / array target slice information. zoffset is for 3D origin, not array/cube slice.
+        // Cube faces use face, array layers and 3D planes use zoffset.
         ctx->mtl_funcs.mtlTexSubImage(ctx, tex, buf, src_offset, src_pitch, src_image_size, src_size, face, level, width, height, depth, xoffset, yoffset, zoffset);
         lvl->ever_written = GL_TRUE;
         lvl->suspicious_zero_upload = GL_FALSE;
-        lvl->metal_data_authoritative = GL_FALSE;
         lvl->has_initialized_data = GL_TRUE;
         lvl->last_init_source = kTexSubImagePBO;
         lvl->last_upload_size = required_bytes;
@@ -4013,7 +4021,6 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 
     lvl->ever_written = GL_TRUE;
     lvl->suspicious_zero_upload = GL_FALSE;
-    lvl->metal_data_authoritative = GL_FALSE;
     lvl->has_initialized_data = GL_TRUE;
     lvl->last_init_source = resolved_unpack_buf ? kTexSubImagePBO : kTexSubImageCPU;
     lvl->last_upload_size = required_bytes;
@@ -4022,7 +4029,7 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 
     bool uploaded_direct = false;
     bool had_pending_texture_data_before_direct = (tex->dirty_bits & DIRTY_TEXTURE_DATA) != 0;
-    if (!resolved_unpack_buf &&
+    if ((!resolved_unpack_buf || lvl->metal_data_authoritative) &&
         ctx->mtl_funcs.mtlTexSubImageBytes &&
         tex->mtl_data &&
         (tex->dirty_bits & DIRTY_TEXTURE_LEVEL) == 0 &&
@@ -4070,6 +4077,10 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                 had_pending_texture_data_before_direct ? 1 : 0);
     }
 
+    if (!uploaded_direct && lvl->metal_data_authoritative) {
+        // A deferred whole-level upload would destroy GPU writes outside this rectangle.
+        ERROR_RETURN_VALUE(GL_OUT_OF_MEMORY, false);
+    }
     if (uploaded_direct && !had_pending_texture_data_before_direct) {
         tex->dirty_bits &= ~DIRTY_TEXTURE_DATA;
     } else {
@@ -4920,8 +4931,23 @@ void mglClearTexSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xoff
         ctx->mtl_funcs.mtlFlush(ctx, true);
     }
 
+    bool patchGPU = lvl->metal_data_authoritative &&
+        !mglCoversTextureLevel(lvl, xoffset, yoffset, zoffset, width, height, depth);
     if (mglClearTextureLevelCPU(lvl, tex->internalformat, xoffset, yoffset, zoffset, width, height, depth, format, type, data)) {
-        tex->dirty_bits |= DIRTY_TEXTURE_DATA;
+        if (patchGPU) {
+            lvl->metal_data_authoritative = GL_TRUE;
+            size_t plane = lvl->pitch * lvl->height;
+            size_t offset = zoffset * plane + yoffset * lvl->pitch + xoffset * (lvl->pitch / lvl->width);
+            if (!ctx->mtl_funcs.mtlTexSubImageBytes ||
+                !ctx->mtl_funcs.mtlTexSubImageBytes(ctx, tex, (const void *)(uintptr_t)lvl->data,
+                    lvl->data_size, offset, lvl->pitch, plane, 0, level, width, height, depth,
+                    xoffset, yoffset, zoffset)) {
+                ERROR_RETURN(GL_OUT_OF_MEMORY);
+                return;
+            }
+        } else {
+            tex->dirty_bits |= DIRTY_TEXTURE_DATA;
+        }
         mglReleaseGLSampledTextureCopy(ctx, tex, "glClearTexSubImage-CPU");
         mglRecordBoundSampled2DTextureIfReady(ctx, tex);
         return;

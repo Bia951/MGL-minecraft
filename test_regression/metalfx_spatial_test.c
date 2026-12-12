@@ -159,6 +159,19 @@ static int check_temporal(uint32_t capabilities, int hdr)
         glGetTextureImage(output, 1, GL_RGBA, GL_FLOAT, sizeof(pixels), pixels);
         failed |= !rows_ok || pixels[0] != 0 || pixels[1] != 0 ||
                   pixels[2] != 1 || pixels[3] != 1 || glGetError() != GL_NO_ERROR;
+        // Partial writes must not resurrect the pre-FX CPU shadow.
+        glTextureSubImage2D(output, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, marker);
+        glClearTexSubImage(output, 0, 1, 0, 0, 1, 1, 1, GL_RGBA, GL_FLOAT, marker);
+        glClearTexImage(output, 1, GL_RGBA, GL_FLOAT, marker);
+        glCopyImageSubData(output, GL_TEXTURE_2D, 0, 0, 0, 0,
+                           copy, GL_TEXTURE_2D, 0, 0, 0, 0, width, width, 1);
+        glGetTextureImage(copy, 0, GL_RGBA, GL_FLOAT, sizeof(pixels), pixels);
+        if (pixels[2] != 1 || pixels[6] != 1 || bottom[0] < magnitude * 0.8f ||
+            top[1] < magnitude * 0.8f || glGetError() != GL_NO_ERROR) {
+            fprintf(stderr, "partial write mismatch blue=(%g,%g) red=%g green=%g\n",
+                    pixels[2], pixels[6], bottom[0], top[1]);
+            failed = 1;
+        }
         glDeleteTextures(1, &copy);
         glDeleteTextures(1, &output);
     }

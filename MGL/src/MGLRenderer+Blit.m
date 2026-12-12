@@ -4313,23 +4313,6 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                 }
                 free(stagingBuf);
                 if (metalCopyOK) {
-                    /* Do NOT set metal_data_authoritative = GL_TRUE here.
-                     *
-                     * Previously, this code set the destination level's
-                     * metal_data_authoritative flag to force glGetTexImage
-                     * to read from Metal.  However, this causes failures
-                     * for destination textures whose Metal data may not be
-                     * fully initialized (e.g., RGB9_E5 2D-array textures
-                     * where replaceRegion only updates the copied region,
-                     * leaving non-copied regions with stale Metal data).
-                     *
-                     * glCopyImageSubData does a raw bit copy.  The CPU data
-                     * was updated above with the source's raw bits at the
-                     * copy region, and non-copied regions retain their
-                     * original values from glTexImage*.  This is correct
-                     * for both memcmp and float-epsilon comparisons used
-                     * by CTS.  Keeping CPU data authoritative avoids AGX
-                     * Metal readback bugs on 3D and certain packed formats. */
                     mglInvalidateSampledCopiesForTextureLevel(dstTex, (GLuint)dstLevel);
                     return YES;
                 }

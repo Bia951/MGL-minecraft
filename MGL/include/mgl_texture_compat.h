@@ -342,7 +342,7 @@ static inline void mglTraceTextureLevelSummary(Texture *tex,
  * last_init_source (only CPU/PBO/MetalFill sources are uploadable). */
 static inline bool mglTextureLevelHasUploadableCPUData(const TextureLevel *level)
 {
-    if (!level ||
+    if (!level || level->metal_data_authoritative ||
         !level->complete ||
         !level->data ||
         level->data_size == 0u ||

@@ -182,7 +182,6 @@ typedef struct Texture_t {
      * renderer's current generation to decide "first render-target use this
      * frame" (a frame's first write can skip loading prior tile contents). */
     GLuint  mtl_rt_frame_generation;
-    GLboolean metal_data_authoritative; // set when Metal texture data is more recent than CPU data (e.g. after copyImageSubData blit)
     Buffer  *texture_buffer;
     GLintptr texture_buffer_offset;
     GLsizeiptr texture_buffer_size;
@@ -210,7 +209,7 @@ static inline TextureLevel *mglTextureLevelForFace(Texture *tex, GLuint face, GL
 static inline GLboolean mglTextureLevelNeedsGPUReadback(const Texture *tex, const TextureLevel *level)
 {
     return (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
-        tex->metal_data_authoritative || (level && level->metal_data_authoritative);
+        (level && level->metal_data_authoritative);
 }
 
 /* A non-cube texture keeps all its layers in the same level record. */
