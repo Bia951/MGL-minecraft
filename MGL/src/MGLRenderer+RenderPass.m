@@ -1117,6 +1117,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                     mglWriteProgramMSLDump(ptr, @"explicit-trace");
                 }
                 const char *compileMSL = ptr->spirv[i].msl_str;
+                ptr->spirv[i].uses_cull_distance_emulation = GL_FALSE;
                 /* Cull distance emulation: Metal does not support gl_CullDistance
                  * primitive culling natively. When the vertex shader writes to
                  * mgl_CullDistance, inject code that reads the cull distance
@@ -1190,6 +1191,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                     if (cullParamsInjected && returnRange.location != NSNotFound) {
                         mslNS = [mslNS stringByReplacingCharactersInRange:returnRange withString:cullCheck];
                         compileMSL = [mslNS UTF8String];
+                        ptr->spirv[i].uses_cull_distance_emulation = GL_TRUE;
                         if (getenv("MGL_DUMP_MSL_POST_PACK")) {
                             FILE *cullFP = fopen("/tmp/mgl_cull_emulation.msl", "w");
                             if (cullFP) { fputs(compileMSL, cullFP); fclose(cullFP); }

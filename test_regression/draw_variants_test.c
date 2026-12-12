@@ -170,6 +170,32 @@ int main(void)
     pass &= check("byte index offset", 0x77, 0);
     glDeleteProgram(implicit);
 
+    GLuint cull = make_program(
+        "#version 460 core\n"
+        "layout(location=0) in float x; layout(location=1) in float culldistance_data;\n"
+        "flat out int base; out float gl_CullDistance[1];\n"
+        "void main() {\n"
+        "  gl_Position = vec4(x, 0, 0, 1);\n"
+        "  gl_CullDistance[0] = culldistance_data; base = 0;\n"
+        "}\n");
+    if (!cull) return 2;
+    glUseProgram(cull);
+    const float vertices[] = {-0.875f, -1, -0.625f, 1};
+    GLuint vbo;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (const void *)sizeof(float));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDrawArraysInstanced(GL_POINTS, 0, 2, 2);
+    pass &= check("instanced cull distance", 0x02, 0);
+    glDrawArrays(GL_POINTS, 0, 2);
+    pass &= check("cull distance", 0x02, 0);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(cull);
+
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &ebo);
     glDeleteFramebuffers(1, &fbo);

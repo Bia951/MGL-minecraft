@@ -72,6 +72,7 @@ typedef struct {
     GLenum mode;
     MTLPrimitiveType metal;
     BOOL polygonPoint;
+    BOOL native;
 } MGLDirectPrimitive;
 
 static MGLDirectPrimitive mglDirectPrimitive(GLMContext context, GLenum mode,
@@ -81,9 +82,12 @@ static MGLDirectPrimitive mglDirectPrimitive(GLMContext context, GLenum mode,
     if (p.polygonPoint) p.metal = MTLPrimitiveTypePoint;
     else if (mode == GL_TRIANGLE_FAN || mode == GL_QUADS) p.metal = MTLPrimitiveTypeTriangle;
     else if (mode == GL_LINE_LOOP) p.metal = MTLPrimitiveTypeLineStrip;
-    else if (!batch) p.metal = getMTLPrimitiveType(mode);
-    else p.metal = batch->key.primitive_type == 0xffu ? (MTLPrimitiveType)UINT32_MAX
-                                                      : (MTLPrimitiveType)batch->key.primitive_type;
+    else {
+        p.native = YES;
+        if (!batch) p.metal = getMTLPrimitiveType(mode);
+        else if (batch->key.primitive_type == 0xffu) p.metal = (MTLPrimitiveType)UINT32_MAX;
+        else p.metal = (MTLPrimitiveType)batch->key.primitive_type;
+    }
     return p;
 }
 
@@ -4471,18 +4475,14 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                     cmd->instanceCount, cmd->baseVertex, cmd->baseInstance, "directBatch");
             }
         } else {
-            if (!p.polygonPoint && p.mode != GL_TRIANGLE_FAN && p.mode != GL_LINE_LOOP && p.mode != GL_QUADS) {
+            if (p.native) {
                 if (trace && cmd->type == MGL_CMD_DRAW_ARRAYS) {
                     mglTraceLog("DIRECT_BATCH_DRAW_ARRAYS_SUBMIT flush=%llu batch=%u cmd=%u program=%u mode=0x%x first=%d count=%d encoder=%p pipeline=%p",
                                 (unsigned long long)_traceReplayFlushId, (unsigned)_traceReplayBatchIndex,
                                 i, (unsigned)mglCurrentRenderProgramKey(context), p.mode,
                                 cmd->first, cmd->count, _currentRenderEncoder, _pipelineState);
                 }
-                Program *program = mglResolveProgramForStageFromState(context, _VERTEX_SHADER);
-                if (program && program->spirv[_VERTEX_SHADER].msl_str &&
-                    strstr(program->spirv[_VERTEX_SHADER].msl_str, "mgl_CullDistance")) {
-                    [self bindCullDistanceEmulationBuffers:p.mode];
-                }
+                [self bindCullDistanceEmulationBuffers:p.mode];
             }
             result = mglEncodeDirectArrays(_currentRenderEncoder, _device, context, p, cmd->first,
                                            cmd->count, cmd->instanceCount, cmd->baseInstance, "batch");
@@ -5071,14 +5071,10 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     if (!ctx || !_currentRenderEncoder) {
         return;
     }
-    VertexArray *vao = mglCurrentVAO(ctx, "bindCullDistanceEmu");
-    if (!vao) {
-        return;
-    }
     Program *activeProgram = mglResolveProgramForStageFromState(ctx, _VERTEX_SHADER);
-    if (!activeProgram) {
-        return;
-    }
+    if (!activeProgram || !activeProgram->spirv[_VERTEX_SHADER].uses_cull_distance_emulation) return;
+    VertexArray *vao = mglCurrentVAO(ctx, "bindCullDistanceEmu");
+    if (!vao) return;
 
     /* Determine primitive vertex count from the draw mode. */
     uint32_t prim_vertex_count = 0;
@@ -5616,13 +5612,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
             return;
         }
 
-    /* Cull distance emulation: if the active vertex shader uses
-     * mgl_CullDistance, bind the vertex buffer and params so the injected
-     * shader code can read sibling-vertex cull distance values. */
-    if (activeProgram && activeProgram->spirv[_VERTEX_SHADER].msl_str &&
-        strstr(activeProgram->spirv[_VERTEX_SHADER].msl_str, "mgl_CullDistance")) {
-        [self bindCullDistanceEmulationBuffers:mode];
-    }
+    [self bindCullDistanceEmulationBuffers:mode];
 
     @try {
         mglTraceLog("DRAW_ARRAYS_OBJ_SUBMIT call=%llu program=%u mode=0x%x first=%d count=%d encoder=%p pipeline=%p",
@@ -6843,6 +6833,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
 
     uint64_t submitted = 0;
     if (firsts) {
+        if (p.native) [self bindCullDistanceEmulationBuffers:mode];
         for (GLsizei i = 0; i < drawCount; ++i) {
             MGLDirectResult result = mglEncodeDirectArrays(_currentRenderEncoder, _device, context, p,
                 firsts[i], counts[i], instances, baseInstance, label);
