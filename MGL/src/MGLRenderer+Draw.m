@@ -66,6 +66,112 @@ static const void *mglRendererInlineUniformSnapshotBytes(Buffer *buffer,
     return ((const uint8_t *)(uintptr_t)buffer->data.buffer_data) + offset;
 }
 
+// Resolve once per multi-draw. Deferred batches have already translated
+// native modes in their state key, while emulation still needs the GL mode.
+typedef struct {
+    GLenum mode;
+    MTLPrimitiveType metal;
+    BOOL polygonPoint;
+} MGLDirectPrimitive;
+
+static MGLDirectPrimitive mglDirectPrimitive(GLMContext context, GLenum mode,
+                                             const MGLDrawBatch *batch)
+{
+    MGLDirectPrimitive p = { .mode = mode, .polygonPoint = mglPolygonModePointForDrawMode(context, mode) };
+    if (p.polygonPoint) p.metal = MTLPrimitiveTypePoint;
+    else if (mode == GL_TRIANGLE_FAN || mode == GL_QUADS) p.metal = MTLPrimitiveTypeTriangle;
+    else if (mode == GL_LINE_LOOP) p.metal = MTLPrimitiveTypeLineStrip;
+    else if (!batch) p.metal = getMTLPrimitiveType(mode);
+    else p.metal = batch->key.primitive_type == 0xffu ? (MTLPrimitiveType)UINT32_MAX
+                                                      : (MTLPrimitiveType)batch->key.primitive_type;
+    return p;
+}
+
+typedef struct {
+    BOOL ok;
+    const char *reason; // Replay trace suffix, formatted only when tracing.
+} MGLDirectResult;
+
+static MGLDirectResult mglEncodeDirectArrays(id<MTLRenderCommandEncoder> encoder,
+                                            id<MTLDevice> device, GLMContext context,
+                                            MGLDirectPrimitive p, GLint first, GLsizei count,
+                                            GLsizei instances, GLuint baseInstance, const char *label)
+{
+    BOOL ok;
+    if (p.polygonPoint) {
+        ok = mglEncodeArrayPolygonPoint(encoder, device, p.mode, first, count, instances, baseInstance, label);
+        return (MGLDirectResult){ok, "_polygon_point"};
+    }
+    switch (p.mode) {
+        case GL_TRIANGLE_FAN:
+            ok = mglEncodeArrayTriangleFan(encoder, device, count, first, instances, baseInstance, label);
+            return (MGLDirectResult){ok, count < 3 ? "_triangle_fan_small" :
+                                         ok ? "_triangle_fan" : "_triangle_fan_buffer"};
+        case GL_LINE_LOOP:
+            ok = mglEncodeArrayLineLoop(encoder, context, device, count, first, instances, baseInstance, label);
+            return (MGLDirectResult){ok, count < 2 ? "_line_loop_small" :
+                                         ok ? "_line_loop" : "_line_loop_buffer"};
+        case GL_QUADS:
+            ok = mglEncodeArrayQuads(encoder, device, count, first, instances, baseInstance,
+                                     mglPolygonModeLineForDrawMode(context, p.mode), label);
+            return (MGLDirectResult){ok, ok ? "_quads" : "_quads_buffer"};
+        default:
+            [encoder drawPrimitives:p.metal vertexStart:first vertexCount:count
+                      instanceCount:instances baseInstance:baseInstance];
+            return (MGLDirectResult){YES, ""};
+    }
+}
+
+static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encoder,
+                                              id<MTLDevice> device, GLMContext context,
+                                              MGLDirectPrimitive p, Buffer *ebo, id<MTLBuffer> buffer,
+                                              GLenum type, MTLIndexType indexType, NSUInteger offset,
+                                              GLsizei count, GLsizei instances, GLint baseVertex,
+                                              GLuint baseInstance, const char *label)
+{
+    // Split restart segments before expanding fans, loops, quads or polygon points.
+    MGLPrimitiveRestartEncodeResult restart = mglEncodePrimitiveRestartedElementDraw(
+        encoder, device, context, ebo, buffer, p.mode, p.metal, type, indexType,
+        offset, count, instances, baseVertex, baseInstance, label);
+    if (restart != MGLPrimitiveRestartEncodeNotNeeded) {
+        return (MGLDirectResult){restart == MGLPrimitiveRestartEncodeHandled, "direct_primitive_restart"};
+    }
+
+    BOOL ok;
+    if (p.polygonPoint) {
+        ok = mglEncodeElementPolygonPoint(encoder, device, ebo, buffer, p.mode, type, indexType,
+                                          offset, count, instances, baseVertex, baseInstance, label);
+        return (MGLDirectResult){ok, "direct_elements_polygon_point"};
+    }
+    switch (p.mode) {
+        case GL_TRIANGLE_FAN:
+            ok = mglEncodeElementTriangleFan(encoder, device, ebo, buffer, type, offset, count,
+                                             instances, baseVertex, baseInstance, label);
+            return (MGLDirectResult){ok, "direct_elements_triangle_fan"};
+        case GL_LINE_LOOP:
+            ok = mglEncodeElementLineLoop(encoder, device, ebo, buffer, type, offset, count,
+                                          instances, baseVertex, baseInstance, label);
+            return (MGLDirectResult){ok, "direct_elements_line_loop"};
+        case GL_QUADS:
+            ok = mglEncodeElementQuads(encoder, device, ebo, buffer, type, offset, count,
+                                       instances, baseVertex, baseInstance,
+                                       mglPolygonModeLineForDrawMode(context, p.mode), label);
+            return (MGLDirectResult){ok, ok ? "direct_elements_quads" : "direct_elements_quads_buffer"};
+        default:
+            break;
+    }
+
+    // The byte-index conversion may change both the offset and the Metal type.
+    id<MTLBuffer> prepared = mglPreparedElementIndexBuffer(device, ebo, buffer, type, &offset, &indexType);
+    if (!prepared || (GLuint)indexType == UINT32_MAX) {
+        return (MGLDirectResult){NO, "direct_prepared_index"};
+    }
+    [encoder drawIndexedPrimitives:p.metal indexCount:count indexType:indexType
+                       indexBuffer:prepared indexBufferOffset:offset instanceCount:instances
+                        baseVertex:baseVertex baseInstance:baseInstance];
+    return (MGLDirectResult){YES, "direct_elements"};
+}
+
 @implementation MGLRenderer (Draw)
 
 - (bool) bindVertexBuffersToCurrentRenderEncoder
@@ -7425,873 +7531,172 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
 }
 
 
--(void) mtlDrawRangeElements: (GLMContext) glm_ctx mode:(GLenum) mode start:(GLuint) start end:(GLuint) end count: (GLsizei) count type: (GLenum) type indices:(const void *)indices
+// The bridge supplies one entry for a single draw. Multi-draw shares state
+// and element-buffer resolution across all entries. Keep offsets pointer-sized.
+- (void)drawImmediate:(GLMContext)context mode:(GLenum)mode
+               firsts:(const GLint *)firsts counts:(const GLsizei *)counts
+            indexType:(GLenum)type indices:(const void *const *)indices
+         baseVertices:(const GLint *)baseVertices drawCount:(GLsizei)drawCount
+            instances:(GLsizei)instances baseInstance:(GLuint)baseInstance
+                label:(const char *)label
 {
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
+    if (mode == GL_PATCHES) {
+        // A passthrough program can rewrite mode and fall through to normal drawing.
+        GLsizei i = 0;
+        for (; i < drawCount; ++i) {
+            if (counts[i] <= 0) continue;
+            if (![self handleTessellationPatchDrawIfNeeded:context mode:&mode
+                                                    first:firsts ? firsts[i] : 0
+                                                    count:counts[i] indexType:type
+                                                  indices:indices ? indices[i] : NULL
+                                               baseVertex:baseVertices ? baseVertices[i] : 0
+                                            instanceCount:instances baseInstance:baseInstance
+                                                    label:label]) break;
+        }
+        if (i == drawCount) return;
+    }
+
+    RETURN_ON_FAILURE([self processGLState:true]);
+    if ([self currentDrawRasterizationIsEmpty] || [self currentDrawModeIsFullyCulled:mode]) return;
+    [self applyPolygonOffsetForDrawMode:mode];
+
+    MGLDirectPrimitive p = mglDirectPrimitive(context, mode, NULL);
+    if ((GLuint)p.metal == UINT32_MAX) {
+        NSLog(@"MGL WARNING: %s unsupported primitive mode=0x%x", label, mode);
+        return;
+    }
+
+    uint64_t submitted = 0;
+    if (firsts) {
+        for (GLsizei i = 0; i < drawCount; ++i) {
+            MGLDirectResult result = mglEncodeDirectArrays(_currentRenderEncoder, _device, context, p,
+                firsts[i], counts[i], instances, baseInstance, label);
+            if (result.ok) submitted += (uint64_t)MAX(counts[i], 0);
+        }
+        if (submitted) [self recordArrayDrawSubmittedMode:mode vertexCount:submitted * instances];
+        return;
+    }
+
+    MTLIndexType indexType = getMTLIndexType(type);
+    if ((GLuint)indexType == UINT32_MAX) {
+        NSLog(@"MGL WARNING: %s unsupported index type=0x%x", label, type);
+        return;
+    }
+    Buffer *ebo = NULL;
+    id<MTLBuffer> buffer = nil;
+    if (![self resolveElementBufferForDraw:label context:context glBuffer:&ebo mtlBuffer:&buffer]) return;
+    for (GLsizei i = 0; i < drawCount; ++i) {
+        MGLDirectResult result = mglEncodeDirectElements(_currentRenderEncoder, _device, context, p,
+            ebo, buffer, type, indexType, (NSUInteger)(uintptr_t)indices[i], counts[i], instances,
+            baseVertices ? baseVertices[i] : 0, baseInstance, label);
+        if (result.ok) submitted += (uint64_t)MAX(counts[i], 0);
+    }
+    if (submitted) [self recordElementDrawSubmittedMode:mode indexCount:submitted * instances];
+}
+
+- (void)mtlDrawRangeElements:(GLMContext)context mode:(GLenum)mode start:(GLuint)start end:(GLuint)end
+    count:(GLsizei)count type:(GLenum)type indices:(const void *)indices
+{
     (void)start;
     (void)end;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:0
-                                    instanceCount:1
-                                     baseInstance:0
-                                            label:"drawRangeElements"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawRangeElements" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               count,
-                                               1u,
-                                               0,
-                                               0u,
-                                               "drawRangeElements");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          count,
-                                          1u,
-                                          0,
-                                          0u,
-                                          "drawRangeElements")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         1u,
-                                         0,
-                                         0u,
-                                         "drawRangeElements")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      1u,
-                                      0,
-                                      0u,
-                                      "drawRangeElements")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   count,
-                                   1u,
-                                   0,
-                                   0u,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawRangeElements")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count indexType:drawIndexType
-                                     indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:1];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:NULL drawCount:1
+              instances:1 baseInstance:0 label:"drawRangeElements"];
 }
 
--(void) mtlDrawArraysInstanced: (GLMContext) glm_ctx mode:(GLenum) mode first: (GLint) first count: (GLsizei) count instancecount:(GLsizei) instancecount
+- (void)mtlDrawArraysInstanced:(GLMContext)context mode:(GLenum)mode first:(GLint)first
+    count:(GLsizei)count instancecount:(GLsizei)instancecount
 {
-    MTLPrimitiveType primitiveType;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:first
-                                            count:count
-                                        indexType:0
-                                          indices:NULL
-                                       baseVertex:0
-                                    instanceCount:instancecount
-                                     baseInstance:0
-                                            label:"drawArraysInstanced"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    if (polygonModePoint) {
-        if (mglEncodeArrayPolygonPoint(_currentRenderEncoder,
-                                       _device,
-                                       mode,
-                                       first,
-                                       count,
-                                       (NSUInteger)instancecount,
-                                       0u,
-                                       "drawArraysInstanced")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    if (mode == GL_TRIANGLE_FAN) {
-        if (mglEncodeArrayTriangleFan(_currentRenderEncoder,
-                                      _device,
-                                      count,
-                                      first,
-                                      (NSUInteger)instancecount,
-                                      0u,
-                                      "drawArraysInstanced")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-    if (mode == GL_LINE_LOOP) {
-        if (mglEncodeArrayLineLoop(_currentRenderEncoder,
-                                   glm_ctx,
-                                   _device,
-                                   count,
-                                   first,
-                                   (NSUInteger)instancecount,
-                                   0u,
-                                   "drawArraysInstanced")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-    if (mode == GL_QUADS) {
-        if (mglEncodeArrayQuads(_currentRenderEncoder,
-                                _device,
-                                count,
-                                first,
-                                (NSUInteger)instancecount,
-                                0u,
-                                mglPolygonModeLineForDrawMode(ctx, mode),
-                                "drawArraysInstanced")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    primitiveType = mglPolygonModePointForDrawMode(ctx, mode) ? MTLPrimitiveTypePoint : getMTLPrimitiveType(mode);
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    [_currentRenderEncoder drawPrimitives:primitiveType vertexStart:first vertexCount:count instanceCount:instancecount];
-    [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
+    [self drawImmediate:context mode:mode firsts:&first counts:&count
+              indexType:0 indices:NULL baseVertices:NULL drawCount:1
+              instances:instancecount baseInstance:0 label:"drawArraysInstanced"];
 }
 
--(void) mtlDrawElementsInstanced: (GLMContext) glm_ctx mode:(GLenum) mode count: (GLsizei) count type: (GLenum) type indices:(const void *)indices instancecount:(GLsizei) instancecount
+- (void)mtlDrawElementsInstanced:(GLMContext)context mode:(GLenum)mode
+    count:(GLsizei)count type:(GLenum)type indices:(const void *)indices instancecount:(GLsizei)instancecount
 {
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:0
-                                    instanceCount:instancecount
-                                     baseInstance:0
-                                            label:"drawElementsInstanced"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawElementsInstanced" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               count,
-                                               (NSUInteger)instancecount,
-                                               0,
-                                               0u,
-                                               "drawElementsInstanced");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          count,
-                                          (NSUInteger)instancecount,
-                                          0,
-                                          0u,
-                                          "drawElementsInstanced")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         (NSUInteger)instancecount,
-                                         0,
-                                         0u,
-                                         "drawElementsInstanced")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      (NSUInteger)instancecount,
-                                      0,
-                                      0u,
-                                      "drawElementsInstanced")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   count,
-                                   (NSUInteger)instancecount,
-                                   0,
-                                   0u,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawElementsInstanced")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    // for now lets just ignore the range data and use drawIndexedPrimitives
-    //
-    // in the future it would be an idea to use temp buffers for large buffers that would wire
-    // to much memory down.. like a million point galaxy drawing
-    //
-    [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count indexType:drawIndexType
-                                     indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:instancecount];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:NULL drawCount:1
+              instances:instancecount baseInstance:0 label:"drawElementsInstanced"];
 }
 
--(void) mtlDrawElementsBaseVertex: (GLMContext) glm_ctx mode:(GLenum) mode count: (GLsizei) count type: (GLenum) type indices:(const void *)indices basevertex:(GLint) basevertex
+- (void)mtlDrawElementsBaseVertex:(GLMContext)context mode:(GLenum)mode
+    count:(GLsizei)count type:(GLenum)type indices:(const void *)indices basevertex:(GLint)basevertex
 {
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:basevertex
-                                    instanceCount:1
-                                     baseInstance:0
-                                            label:"drawElementsBaseVertex"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawElementsBaseVertex" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               count,
-                                               1u,
-                                               basevertex,
-                                               0u,
-                                               "drawElementsBaseVertex");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          count,
-                                          1u,
-                                          basevertex,
-                                          0u,
-                                          "drawElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         1u,
-                                         basevertex,
-                                         0u,
-                                         "drawElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      1u,
-                                      basevertex,
-                                      0u,
-                                      "drawElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   count,
-                                   1u,
-                                   basevertex,
-                                   0u,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    [_currentRenderEncoder drawIndexedPrimitives: primitiveType indexCount:count indexType: drawIndexType indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:1 baseVertex:basevertex baseInstance:0];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:&basevertex drawCount:1
+              instances:1 baseInstance:0 label:"drawElementsBaseVertex"];
 }
 
--(void) mtlDrawRangeElementsBaseVertex: (GLMContext) glm_ctx mode:(GLenum) mode start: (GLuint) start end: (GLuint) end count:(GLsizei) count type: (GLenum) type indices:(const void *)indices basevertex:(GLint) basevertex
+- (void)mtlDrawRangeElementsBaseVertex:(GLMContext)context mode:(GLenum)mode start:(GLuint)start end:(GLuint)end
+    count:(GLsizei)count type:(GLenum)type indices:(const void *)indices basevertex:(GLint)basevertex
 {
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
     (void)start;
     (void)end;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:basevertex
-                                    instanceCount:1
-                                     baseInstance:0
-                                            label:"drawRangeElementsBaseVertex"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawRangeElementsBaseVertex" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               count,
-                                               1u,
-                                               basevertex,
-                                               0u,
-                                               "drawRangeElementsBaseVertex");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          count,
-                                          1u,
-                                          basevertex,
-                                          0u,
-                                          "drawRangeElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         1u,
-                                         basevertex,
-                                         0u,
-                                         "drawRangeElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      1u,
-                                      basevertex,
-                                      0u,
-                                      "drawRangeElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   count,
-                                   1u,
-                                   basevertex,
-                                   0u,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawRangeElementsBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    [_currentRenderEncoder drawIndexedPrimitives: primitiveType indexCount:count indexType: drawIndexType indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:1 baseVertex:basevertex baseInstance:0];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0)];
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:&basevertex drawCount:1
+              instances:1 baseInstance:0 label:"drawRangeElementsBaseVertex"];
 }
 
--(void) mtlDrawElementsInstancedBaseVertex: (GLMContext) glm_ctx mode:(GLenum) mode count:(GLsizei) count type: (GLenum) type indices:(const void *)indices instancecount:(GLsizei) instancecount basevertex:(GLint) basevertex
+- (void)mtlDrawElementsInstancedBaseVertex:(GLMContext)context mode:(GLenum)mode
+    count:(GLsizei)count type:(GLenum)type
+    indices:(const void *)indices instancecount:(GLsizei)instancecount basevertex:(GLint)basevertex
 {
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:&basevertex drawCount:1
+              instances:instancecount baseInstance:0 label:"drawElementsInstancedBaseVertex"];
+}
 
-    if (count <= (GLuint)INT_MAX &&
-        [self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:(GLsizei)count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:basevertex
-                                    instanceCount:instancecount
-                                     baseInstance:0
-                                            label:"drawElementsInstancedBaseVertex"]) {
-        return;
-    }
+- (void)mtlDrawArraysInstancedBaseInstance:(GLMContext)context mode:(GLenum)mode first:(GLint)first
+    count:(GLsizei)count instancecount:(GLsizei)instancecount baseinstance:(GLuint)baseinstance
+{
+    [self drawImmediate:context mode:mode firsts:&first counts:&count
+              indexType:0 indices:NULL baseVertices:NULL drawCount:1
+              instances:instancecount baseInstance:baseinstance label:"drawArraysInstancedBaseInstance"];
+}
 
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
+- (void)mtlDrawElementsInstancedBaseInstance:(GLMContext)context mode:(GLenum)mode
+    count:(GLsizei)count type:(GLenum)type
+    indices:(const void *)indices instancecount:(GLsizei)instancecount baseinstance:(GLuint)baseinstance
+{
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:NULL drawCount:1
+              instances:instancecount baseInstance:baseinstance label:"drawElementsInstancedBaseInstance"];
+}
 
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
+- (void)mtlDrawElementsInstancedBaseVertexBaseInstance:(GLMContext)context mode:(GLenum)mode
+    count:(GLsizei)count type:(GLenum)type
+    indices:(const void *)indices
+    instancecount:(GLsizei)instancecount basevertex:(GLint)basevertex baseinstance:(GLuint)baseinstance
+{
+    [self drawImmediate:context mode:mode firsts:NULL counts:&count
+              indexType:type indices:&indices baseVertices:&basevertex drawCount:1
+              instances:instancecount baseInstance:baseinstance label:"drawElementsInstancedBaseVertexBaseInstance"];
+}
 
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
+- (void)mtlMultiDrawArrays:(GLMContext)context mode:(GLenum)mode first:(const GLint *)first
+    count:(const GLsizei *)count drawcount:(GLsizei)drawcount
+{
+    [self drawImmediate:context mode:mode firsts:first counts:count
+              indexType:0 indices:NULL baseVertices:NULL drawCount:drawcount
+              instances:1 baseInstance:0 label:"multiDrawArrays"];
+}
 
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawElementsInstancedBaseVertex" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
+- (void)mtlMultiDrawElements:(GLMContext)context mode:(GLenum)mode
+    count:(const GLsizei *)count type:(GLenum)type indices:(const void *const*)indices drawcount:(GLsizei)drawcount
+{
+    [self drawImmediate:context mode:mode firsts:NULL counts:count
+              indexType:type indices:indices baseVertices:NULL drawCount:drawcount
+              instances:1 baseInstance:0 label:"multiDrawElements"];
+}
 
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               (GLsizei)count,
-                                               (NSUInteger)instancecount,
-                                               basevertex,
-                                               0u,
-                                               "drawElementsInstancedBaseVertex");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)count * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          (GLsizei)count,
-                                          (NSUInteger)instancecount,
-                                          basevertex,
-                                          0u,
-                                          "drawElementsInstancedBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)count * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         (NSUInteger)instancecount,
-                                         basevertex,
-                                         0u,
-                                         "drawElementsInstancedBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)count * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      (NSUInteger)instancecount,
-                                      basevertex,
-                                      0u,
-                                      "drawElementsInstancedBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)count * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   (GLsizei)count,
-                                   (NSUInteger)instancecount,
-                                   basevertex,
-                                   0u,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawElementsInstancedBaseVertex")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)count * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count indexType:drawIndexType indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:instancecount baseVertex:basevertex baseInstance:0];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)count * (uint64_t)MAX(instancecount, 0)];
+- (void)mtlMultiDrawElementsBaseVertex:(GLMContext)context mode:(GLenum)mode
+    count:(const GLsizei *)count type:(GLenum)type
+    indices:(const void *const*)indices drawcount:(GLsizei)drawcount basevertex:(const GLint *)basevertex
+{
+    [self drawImmediate:context mode:mode firsts:NULL counts:count
+              indexType:type indices:indices baseVertices:basevertex drawCount:drawcount
+              instances:1 baseInstance:0 label:"multiDrawElementsBaseVertex"];
 }
 
 -(void) mtlDrawArraysIndirect: (GLMContext) glm_ctx mode:(GLenum) mode indirect: (const void *) indirect
@@ -8627,901 +8032,6 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                 (unsigned)mode, (unsigned)type, indirect,
                 (unsigned long)(NSUInteger)(uintptr_t)indirect,
                 (unsigned)(glm_ctx ? glm_ctx->state.var.current_program : 0u));
-}
-
--(void) mtlDrawArraysInstancedBaseInstance: (GLMContext) glm_ctx mode:(GLenum) mode first: (GLint) first count: (GLsizei) count instancecount:(GLsizei) instancecount baseinstance:(GLuint) baseinstance
-{
-    MTLPrimitiveType primitiveType;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:first
-                                            count:count
-                                        indexType:0
-                                          indices:NULL
-                                       baseVertex:0
-                                    instanceCount:instancecount
-                                     baseInstance:baseinstance
-                                            label:"drawArraysInstancedBaseInstance"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    if (polygonModePoint) {
-        if (mglEncodeArrayPolygonPoint(_currentRenderEncoder,
-                                       _device,
-                                       mode,
-                                       first,
-                                       count,
-                                       (NSUInteger)instancecount,
-                                       (NSUInteger)baseinstance,
-                                       "drawArraysInstancedBaseInstance")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    if (mode == GL_TRIANGLE_FAN) {
-        if (mglEncodeArrayTriangleFan(_currentRenderEncoder,
-                                      _device,
-                                      count,
-                                      first,
-                                      (NSUInteger)instancecount,
-                                      (NSUInteger)baseinstance,
-                                      "drawArraysInstancedBaseInstance")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-    if (mode == GL_LINE_LOOP) {
-        if (mglEncodeArrayLineLoop(_currentRenderEncoder,
-                                   glm_ctx,
-                                   _device,
-                                   count,
-                                   first,
-                                   (NSUInteger)instancecount,
-                                   (NSUInteger)baseinstance,
-                                   "drawArraysInstancedBaseInstance")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-    if (mode == GL_QUADS) {
-        if (mglEncodeArrayQuads(_currentRenderEncoder,
-                                _device,
-                                count,
-                                first,
-                                (NSUInteger)instancecount,
-                                (NSUInteger)baseinstance,
-                                mglPolygonModeLineForDrawMode(ctx, mode),
-                                "drawArraysInstancedBaseInstance")) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    primitiveType = mglPolygonModePointForDrawMode(ctx, mode) ? MTLPrimitiveTypePoint : getMTLPrimitiveType(mode);
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    [_currentRenderEncoder drawPrimitives:primitiveType vertexStart:first vertexCount:count instanceCount:instancecount baseInstance:baseinstance];
-    [self recordArrayDrawSubmittedMode:mode vertexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-}
-
--(void) mtlDrawElementsInstancedBaseInstance: (GLMContext) glm_ctx mode:(GLenum) mode  count: (GLsizei) count type:(GLenum) type indices:(const void *)indices instancecount:(GLsizei) instancecount baseinstance:(GLuint) baseinstance
-{
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:0
-                                    instanceCount:instancecount
-                                     baseInstance:baseinstance
-                                            label:"drawElementsInstancedBaseInstance"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawElementsInstancedBaseInstance" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               count,
-                                               (NSUInteger)instancecount,
-                                               0,
-                                               (NSUInteger)baseinstance,
-                                               "drawElementsInstancedBaseInstance");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          count,
-                                          (NSUInteger)instancecount,
-                                          0,
-                                          (NSUInteger)baseinstance,
-                                          "drawElementsInstancedBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         (NSUInteger)instancecount,
-                                         0,
-                                         (NSUInteger)baseinstance,
-                                         "drawElementsInstancedBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      (NSUInteger)instancecount,
-                                      0,
-                                      (NSUInteger)baseinstance,
-                                      "drawElementsInstancedBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   count,
-                                   (NSUInteger)instancecount,
-                                   0,
-                                   (NSUInteger)baseinstance,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawElementsInstancedBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    // for now lets just ignore the range data and use drawIndexedPrimitives
-    //
-    // in the future it would be an idea to use temp buffers for large buffers that would wire
-    // to much memory down.. like a million point galaxy drawing
-    //
-    [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count indexType:drawIndexType indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:instancecount baseVertex:0 baseInstance:baseinstance];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-}
-
--(void) mtlDrawElementsInstancedBaseVertexBaseInstance: (GLMContext) glm_ctx mode:(GLenum) mode count: (GLsizei) count type:(GLenum) type indices:(const void *)indices
-                                                        instancecount:(GLsizei) instancecount basevertex:(GLint) basevertex baseinstance:(GLuint) baseinstance
-{
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    if ([self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                             mode:&mode
-                                            first:0
-                                            count:count
-                                        indexType:type
-                                          indices:indices
-                                       baseVertex:basevertex
-                                    instanceCount:instancecount
-                                     baseInstance:baseinstance
-                                            label:"drawElementsInstancedBaseVertexBaseInstance"]) {
-        return;
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"drawElementsInstancedBaseVertexBaseInstance" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
-    MGLPrimitiveRestartEncodeResult restartResult =
-        mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                               _device,
-                                               ctx,
-                                               gl_element_buffer,
-                                               indexBuffer,
-                                               mode,
-                                               primitiveType,
-                                               type,
-                                               indexType,
-                                               offset,
-                                               count,
-                                               (NSUInteger)instancecount,
-                                               basevertex,
-                                               (NSUInteger)baseinstance,
-                                               "drawElementsInstancedBaseVertexBaseInstance");
-    if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-        if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-            [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        }
-        return;
-    }
-
-    if (polygonModePoint) {
-        if (!mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                          _device,
-                                          gl_element_buffer,
-                                          indexBuffer,
-                                          mode,
-                                          type,
-                                          indexType,
-                                          offset,
-                                          count,
-                                          (NSUInteger)instancecount,
-                                          basevertex,
-                                          (NSUInteger)baseinstance,
-                                          "drawElementsInstancedBaseVertexBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    if (emulateTriangleFan) {
-        if (!mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count,
-                                         (NSUInteger)instancecount,
-                                         basevertex,
-                                         (NSUInteger)baseinstance,
-                                         "drawElementsInstancedBaseVertexBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateLineLoop) {
-        if (!mglEncodeElementLineLoop(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count,
-                                      (NSUInteger)instancecount,
-                                      basevertex,
-                                      (NSUInteger)baseinstance,
-                                      "drawElementsInstancedBaseVertexBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-    if (emulateQuads) {
-        if (!mglEncodeElementQuads(_currentRenderEncoder,
-                                   _device,
-                                   gl_element_buffer,
-                                   indexBuffer,
-                                   type,
-                                   offset,
-                                   count,
-                                   (NSUInteger)instancecount,
-                                   basevertex,
-                                   (NSUInteger)baseinstance,
-                                   mglPolygonModeLineForDrawMode(ctx, mode),
-                                   "drawElementsInstancedBaseVertexBaseInstance")) {
-            return;
-        }
-        [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-        return;
-    }
-
-    MTLIndexType drawIndexType = indexType;
-    id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                  gl_element_buffer,
-                                                                  indexBuffer,
-                                                                  type,
-                                                                  &offset,
-                                                                  &drawIndexType);
-    if (!drawIndexBuffer) {
-        return;
-    }
-
-    // for now lets just ignore the range data and use drawIndexedPrimitives
-    //
-    // in the future it would be an idea to use temp buffers for large buffers that would wire
-    // to much memory down.. like a million point galaxy drawing
-    //
-    [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count indexType:drawIndexType indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:instancecount baseVertex:basevertex baseInstance:baseinstance];
-    [self recordElementDrawSubmittedMode:mode indexCount:(uint64_t)MAX(count, 0) * (uint64_t)MAX(instancecount, 0)];
-}
-
--(void) mtlMultiDrawArrays: (GLMContext)glm_ctx mode:(GLenum) mode first:(const GLint *)first count:(const GLsizei *)count drawcount:(GLsizei) drawcount
-{
-    MTLPrimitiveType primitiveType;
-
-    if (mode == GL_PATCHES) {
-        BOOL handled = NO;
-        BOOL sawPositiveCount = NO;
-        for (GLsizei i = 0; i < drawcount; i++) {
-            if (count[i] <= 0) {
-                continue;
-            }
-            sawPositiveCount = YES;
-            if (![self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                                       mode:&mode
-                                                      first:first[i]
-                                                      count:count[i]
-                                                 indexType:0
-                                                   indices:NULL
-                                                baseVertex:0
-                                             instanceCount:1
-                                              baseInstance:0
-                                                      label:"multiDrawArrays"]) {
-                handled = NO;
-                break;
-            }
-            handled = YES;
-        }
-        /* Program state is stable across one multi-draw, so helper success
-         * cannot turn into helper failure on a later positive-count draw. */
-        if (handled || !sawPositiveCount) {
-            return;
-        }
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    if (polygonModePoint) {
-        uint64_t submittedVertices = 0u;
-        for (int i = 0; i < drawcount; i++) {
-            if (mglEncodeArrayPolygonPoint(_currentRenderEncoder,
-                                           _device,
-                                           mode,
-                                           first[i],
-                                           count[i],
-                                           1u,
-                                           0u,
-                                           "multiDrawArrays")) {
-                submittedVertices += (uint64_t)MAX(count[i], 0);
-            }
-        }
-        if (submittedVertices > 0u) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:submittedVertices];
-        }
-        return;
-    }
-
-    if (mode == GL_TRIANGLE_FAN) {
-        uint64_t submittedVertices = 0u;
-        for (int i = 0; i < drawcount; i++) {
-            if (mglEncodeArrayTriangleFan(_currentRenderEncoder,
-                                          _device,
-                                          count[i],
-                                          first[i],
-                                          1u,
-                                          0u,
-                                          "multiDrawArrays")) {
-                submittedVertices += (uint64_t)MAX(count[i], 0);
-            }
-        }
-        if (submittedVertices > 0u) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:submittedVertices];
-        }
-        return;
-    }
-    if (mode == GL_LINE_LOOP) {
-        uint64_t submittedVertices = 0u;
-        for (int i = 0; i < drawcount; i++) {
-            if (mglEncodeArrayLineLoop(_currentRenderEncoder,
-                                       glm_ctx,
-                                       _device,
-                                       count[i],
-                                       first[i],
-                                       1u,
-                                       0u,
-                                       "multiDrawArrays")) {
-                submittedVertices += (uint64_t)MAX(count[i], 0);
-            }
-        }
-        if (submittedVertices > 0u) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:submittedVertices];
-        }
-        return;
-    }
-    if (mode == GL_QUADS) {
-        uint64_t submittedVertices = 0u;
-        for (int i = 0; i < drawcount; i++) {
-            if (mglEncodeArrayQuads(_currentRenderEncoder,
-                                    _device,
-                                    count[i],
-                                    first[i],
-                                    1u,
-                                    0u,
-                                    mglPolygonModeLineForDrawMode(ctx, mode),
-                                    "multiDrawArrays")) {
-                submittedVertices += (uint64_t)MAX(count[i], 0);
-            }
-        }
-        if (submittedVertices > 0u) {
-            [self recordArrayDrawSubmittedMode:mode vertexCount:submittedVertices];
-        }
-        return;
-    }
-
-    primitiveType = getMTLPrimitiveType(mode);
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    uint64_t submittedVertices = 0u;
-    for(int i=0; i<drawcount; i++)
-    {
-         [_currentRenderEncoder drawPrimitives: primitiveType
-                                  vertexStart: first[i]
-                                  vertexCount: count[i]];
-         submittedVertices += (uint64_t)MAX(count[i], 0);
-    }
-    if (submittedVertices > 0u) {
-        [self recordArrayDrawSubmittedMode:mode vertexCount:submittedVertices];
-    }
-}
-
--(void) mtlMultiDrawElements: (GLMContext)glm_ctx mode:(GLenum) mode count:(const GLsizei *)count type:(GLenum)type indices:(const void *const*)indices drawcount:(GLsizei) drawcount
-{
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    if (mode == GL_PATCHES) {
-        BOOL handled = NO;
-        BOOL sawPositiveCount = NO;
-        for (GLsizei i = 0; i < drawcount; i++) {
-            if (count[i] <= 0) {
-                continue;
-            }
-            sawPositiveCount = YES;
-            if (![self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                                       mode:&mode
-                                                      first:0
-                                                      count:count[i]
-                                                 indexType:type
-                                                   indices:indices ? indices[i] : NULL
-                                                baseVertex:0
-                                             instanceCount:1
-                                              baseInstance:0
-                                                      label:"multiDrawElements"]) {
-                handled = NO;
-                break;
-            }
-            handled = YES;
-        }
-        /* Program state is stable across one multi-draw, so helper success
-         * cannot turn into helper failure on a later positive-count draw. */
-        if (handled || !sawPositiveCount) {
-            return;
-        }
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"multiDrawElements" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-    uint64_t submittedIndices = 0u;
-    for(int i=0; i<drawcount; i++)
-    {
-        NSUInteger offset = (NSUInteger)(uintptr_t)indices[i];
-        MGLPrimitiveRestartEncodeResult restartResult =
-            mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                                   _device,
-                                                   ctx,
-                                                   gl_element_buffer,
-                                                   indexBuffer,
-                                                   mode,
-                                                   primitiveType,
-                                                   type,
-                                                   indexType,
-                                                   offset,
-                                                   count[i],
-                                                   1u,
-                                                   0,
-                                                   0u,
-                                                   "multiDrawElements");
-        if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-            if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-
-        if (polygonModePoint) {
-            if (mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                             _device,
-                                             gl_element_buffer,
-                                             indexBuffer,
-                                             mode,
-                                             type,
-                                             indexType,
-                                             offset,
-                                             count[i],
-                                             1u,
-                                             0,
-                                             0u,
-                                             "multiDrawElements")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-
-        if (emulateTriangleFan) {
-            if (mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                            _device,
-                                            gl_element_buffer,
-                                            indexBuffer,
-                                            type,
-                                            offset,
-                                            count[i],
-                                            1u,
-                                            0,
-                                            0u,
-                                            "multiDrawElements")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-        if (emulateLineLoop) {
-            if (mglEncodeElementLineLoop(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count[i],
-                                         1u,
-                                         0,
-                                         0u,
-                                         "multiDrawElements")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-        if (emulateQuads) {
-            if (mglEncodeElementQuads(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count[i],
-                                      1u,
-                                      0,
-                                      0u,
-                                      mglPolygonModeLineForDrawMode(ctx, mode),
-                                      "multiDrawElements")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-
-        MTLIndexType drawIndexType = indexType;
-        id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                      gl_element_buffer,
-                                                                      indexBuffer,
-                                                                      type,
-                                                                      &offset,
-                                                                      &drawIndexType);
-        if (!drawIndexBuffer) {
-            continue;
-        }
-
-        [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count[i] indexType:drawIndexType
-                                     indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:1];
-        submittedIndices += (uint64_t)MAX(count[i], 0);
-    }
-    if (submittedIndices > 0u) {
-        [self recordElementDrawSubmittedMode:mode indexCount:submittedIndices];
-    }
-}
-
--(void) mtlMultiDrawElementsBaseVertex: (GLMContext) glm_ctx mode:(GLenum) mode count: (const GLsizei *) count type: (GLenum) type indices:(const void *const *)indices drawcount:(GLsizei) drawcount basevertex:(const GLint *) basevertex
-{
-    MTLPrimitiveType primitiveType;
-    MTLIndexType indexType;
-
-    if (mode == GL_PATCHES) {
-        BOOL handled = NO;
-        BOOL sawPositiveCount = NO;
-        for (GLsizei i = 0; i < drawcount; i++) {
-            if (count[i] <= 0) {
-                continue;
-            }
-            sawPositiveCount = YES;
-            if (![self handleTessellationPatchDrawIfNeeded:glm_ctx
-                                                       mode:&mode
-                                                      first:0
-                                                      count:count[i]
-                                                 indexType:type
-                                                   indices:indices ? indices[i] : NULL
-                                                baseVertex:basevertex ? basevertex[i] : 0
-                                             instanceCount:1
-                                              baseInstance:0
-                                                      label:"multiDrawElementsBaseVertex"]) {
-                handled = NO;
-                break;
-            }
-            handled = YES;
-        }
-        /* Program state is stable across one multi-draw, so helper success
-         * cannot turn into helper failure on a later positive-count draw. */
-        if (handled || !sawPositiveCount) {
-            return;
-        }
-    }
-
-    RETURN_ON_FAILURE([self processGLState: true]);
-    if ([self currentDrawRasterizationIsEmpty]) {
-        return;
-    }
-    if ([self currentDrawModeIsFullyCulled:mode]) {
-        return;
-    }
-    [self applyPolygonOffsetForDrawMode:mode];
-
-    BOOL polygonModePoint = mglPolygonModePointForDrawMode(ctx, mode);
-    BOOL emulateTriangleFan = (mode == GL_TRIANGLE_FAN && !polygonModePoint);
-    BOOL emulateLineLoop = (mode == GL_LINE_LOOP);
-    BOOL emulateQuads = (mode == GL_QUADS && !polygonModePoint);
-    primitiveType = polygonModePoint ? MTLPrimitiveTypePoint : (emulateTriangleFan ? MTLPrimitiveTypeTriangle : (emulateLineLoop ? MTLPrimitiveTypeLineStrip : (emulateQuads ? MTLPrimitiveTypeTriangle : getMTLPrimitiveType(mode))));
-    if ((GLuint)primitiveType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported primitive mode=0x%x, skipping draw call", mode); return; }
-
-    indexType = getMTLIndexType(type);
-    if ((GLuint)indexType == 0xFFFFFFFF) { NSLog(@"MGL WARNING: Unsupported index type=0x%x, skipping draw call", type); return; }
-
-    // element buffer
-    Buffer *gl_element_buffer = NULL;
-    id<MTLBuffer> indexBuffer = nil;
-    if (![self resolveElementBufferForDraw:"multiDrawElementsBaseVertex" context:ctx glBuffer:&gl_element_buffer mtlBuffer:&indexBuffer])
-        return;
-
-
-    uint64_t submittedIndices = 0u;
-    for(int i=0; i<drawcount; i++)
-    {
-        NSUInteger offset = (NSUInteger)(uintptr_t)indices[i];
-        MGLPrimitiveRestartEncodeResult restartResult =
-            mglEncodePrimitiveRestartedElementDraw(_currentRenderEncoder,
-                                                   _device,
-                                                   ctx,
-                                                   gl_element_buffer,
-                                                   indexBuffer,
-                                                   mode,
-                                                   primitiveType,
-                                                   type,
-                                                   indexType,
-                                                   offset,
-                                                   count[i],
-                                                   1u,
-                                                   basevertex[i],
-                                                   0u,
-                                                   "multiDrawElementsBaseVertex");
-        if (restartResult != MGLPrimitiveRestartEncodeNotNeeded) {
-            if (restartResult == MGLPrimitiveRestartEncodeHandled) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-
-        if (polygonModePoint) {
-            if (mglEncodeElementPolygonPoint(_currentRenderEncoder,
-                                             _device,
-                                             gl_element_buffer,
-                                             indexBuffer,
-                                             mode,
-                                             type,
-                                             indexType,
-                                             offset,
-                                             count[i],
-                                             1u,
-                                             basevertex[i],
-                                             0u,
-                                             "multiDrawElementsBaseVertex")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-
-        if (emulateTriangleFan) {
-            if (mglEncodeElementTriangleFan(_currentRenderEncoder,
-                                            _device,
-                                            gl_element_buffer,
-                                            indexBuffer,
-                                            type,
-                                            offset,
-                                            count[i],
-                                            1u,
-                                            basevertex[i],
-                                            0u,
-                                            "multiDrawElementsBaseVertex")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-        if (emulateLineLoop) {
-            if (mglEncodeElementLineLoop(_currentRenderEncoder,
-                                         _device,
-                                         gl_element_buffer,
-                                         indexBuffer,
-                                         type,
-                                         offset,
-                                         count[i],
-                                         1u,
-                                         basevertex[i],
-                                         0u,
-                                         "multiDrawElementsBaseVertex")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-        if (emulateQuads) {
-            if (mglEncodeElementQuads(_currentRenderEncoder,
-                                      _device,
-                                      gl_element_buffer,
-                                      indexBuffer,
-                                      type,
-                                      offset,
-                                      count[i],
-                                      1u,
-                                      basevertex[i],
-                                      0u,
-                                      mglPolygonModeLineForDrawMode(ctx, mode),
-                                      "multiDrawElementsBaseVertex")) {
-                submittedIndices += (uint64_t)MAX(count[i], 0);
-            }
-            continue;
-        }
-
-        MTLIndexType drawIndexType = indexType;
-        id<MTLBuffer> drawIndexBuffer = mglPreparedElementIndexBuffer(_device,
-                                                                      gl_element_buffer,
-                                                                      indexBuffer,
-                                                                      type,
-                                                                      &offset,
-                                                                      &drawIndexType);
-        if (!drawIndexBuffer) {
-            continue;
-        }
-
-        [_currentRenderEncoder drawIndexedPrimitives:primitiveType indexCount:count[i] indexType:drawIndexType
-                                     indexBuffer:drawIndexBuffer indexBufferOffset:offset instanceCount:1 baseVertex:basevertex[i] baseInstance:0];
-        submittedIndices += (uint64_t)MAX(count[i], 0);
-    }
-    if (submittedIndices > 0u) {
-        [self recordElementDrawSubmittedMode:mode indexCount:submittedIndices];
-    }
 }
 
 -(void) mtlMultiDrawArraysIndirect: (GLMContext)glm_ctx mode:(GLenum) mode indirect:(const void *)indirect drawcount:(GLsizei) drawcount stride:(GLsizei)stride
