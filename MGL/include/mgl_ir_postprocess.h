@@ -55,12 +55,7 @@ typedef struct MGLIRPatchContext {
     int stage;
     spvc_compiler compiler;
 
-    /* Cached path-detection flags, populated by ir_reflect_active_builtins
-     * (pass 1) and consumed by irBufferSlotConflictsForContext, which reads
-     * these ctx-> fields directly.  irBufferSlotConflictsForContext is called
-     * by ir_reserve_internal_slots and ir_pre_map_buffer_bindings, so caching
-     * the flags here avoids re-scanning reflection/GLSL source on every
-     * conflict check. */
+    /* Inspect shaders once when building the reserved-slot mask. */
     GLboolean has_tessellation;      /* TCS and/or TES attached. */
     GLboolean vs_uses_cull_distance; /* VS declares gl_CullDistance / mgl_CullDistance. */
     GLboolean fs_uses_frag_coord;    /* FS uses gl_FragCoord (triggers _mglFragCoordParams injection). */
@@ -83,6 +78,8 @@ typedef struct MGLIRPatchContext {
     GLboolean debug_remap;
     int remapped_count;
 } MGLIRPatchContext;
+
+GLboolean mglHasCullDistanceOutput(const Program *program);
 
 /* Unified buffer-slot conflict detection.
  *

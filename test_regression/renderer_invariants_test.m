@@ -31,6 +31,32 @@ static void checkLayout(void)
     assert(mglMSLStageInputLayout(src, inputs, 2, &n) == 0 && n == 0);
 }
 
+static void checkReservedSlots(void)
+{
+    Program *p = calloc(1, sizeof(*p));
+    assert(p);
+    Shader vs = {.src = "/* gl_CullDistance */ float my_gl_CullDistance;"};
+    Shader fs = {.src = "// gl_FragCoord\nvec4 gl_FragCoordCopy;"};
+    p->shader_slots[_VERTEX_SHADER] = &vs;
+    p->shader_slots[_FRAGMENT_SHADER] = &fs;
+    SpirvResource output = {.name = "my_mgl_CullDistance"};
+    p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT] =
+        (SpirvResourceList){.list = &output, .count = 1};
+    assert(!mglHasCullDistanceOutput(p));
+    for (GLuint slot = 28; slot <= 30; ++slot)
+        assert(!mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, slot));
+    vs.src = "/* gl_PerVertex */ out float gl_CullDistance[2];";
+    fs.src = "void main(){ vec4 p = gl_FragCoord; }";
+    for (GLuint slot = 28; slot <= 31; ++slot)
+        assert(mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, slot));
+    vs.src = "out gl_PerVertex { float gl_CullDistance[2]; };";
+    assert(!mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, 28));
+    output.name = "mgl_CullDistance";
+    assert(mglHasCullDistanceOutput(p));
+    assert(mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, 28));
+    free(p);
+}
+
 static void checkPatchDetection(void)
 {
     Program *p = calloc(1, sizeof(*p));
@@ -239,6 +265,7 @@ int main(void)
 {
     @autoreleasepool {
         checkLayout();
+        checkReservedSlots();
         checkPatchDetection();
         checkInstanceInterface();
         GLMContext ctx = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT, 0, 0);

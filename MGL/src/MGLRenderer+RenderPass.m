@@ -3,6 +3,7 @@
 // Render pass lifecycle methods extracted from MGLRenderer.m
 
 #import "MGLRenderer_Private.h"
+#include "mgl_ir_postprocess.h"
 #import "mgl_resolved_texture_bindings.h"
 #import "MGLRenderer+RenderPass_Private.h"
 #import "MGLRenderer+PipelineCache_Private.h"
@@ -1128,7 +1129,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                  * The draw path binds the vertex buffer to slot 29 and a
                  * params buffer to slot 28 so the shader can index into
                  * sibling vertices. */
-                if (i == _VERTEX_SHADER && compileMSL && strstr(compileMSL, "mgl_CullDistance")) {
+                if (i == _VERTEX_SHADER && compileMSL && mglHasCullDistanceOutput(ptr)) {
                     NSString *mslNS = [NSString stringWithUTF8String:compileMSL];
                     /* Inject the params struct definition after the includes. */
                     NSString *structDef = @"\nstruct MGLCullDistanceParams {\n"

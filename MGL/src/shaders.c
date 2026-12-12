@@ -32,11 +32,6 @@
 #include "mgl_metal_ref.h"
 #include "mgl_spirv_compile.h"
 
-static bool mglHasGLSLIdentifier(const char *src, const char *name)
-{
-    return src && mglShaderSourceHasToken(src, src + strlen(src), name);
-}
-
 const glslang_resource_t* glslang_default_resource(void);
 
 #define MGL_MAX_UBO_BINDINGS 512

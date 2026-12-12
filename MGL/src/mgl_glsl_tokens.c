@@ -48,6 +48,11 @@ GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char
     return GL_FALSE;
 }
 
+bool mglHasGLSLIdentifier(const char *src, const char *name)
+{
+    return src && mglShaderSourceHasToken(src, src + strlen(src), name);
+}
+
 /* Reflection supplies the patch size and primitive. Only accelerate complete
  * identity bodies. Extra statements or preprocessing require normal dispatch. */
 static bool mainBody(const char *src, char *out, size_t capacity)

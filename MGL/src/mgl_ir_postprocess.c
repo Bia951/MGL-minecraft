@@ -20,6 +20,7 @@
  */
 
 #include "mgl_ir_postprocess.h"
+#include "mgl_spirv_compile.h"
 #include "mgl_buffer_slots.h"
 #include "mgl_environment.h"
 
@@ -44,132 +45,57 @@ static GLboolean mglProgramHasTessellation(Program *pptr)
             pptr->shader_slots[_TESS_EVALUATION_SHADER]) ? GL_TRUE : GL_FALSE;
 }
 
-/* Detects whether the vertex shader declares gl_CullDistance (renamed to
- * mgl_CullDistance by GLSL preprocessing in shaders.c).  Uses VS reflection
- * first (available for all stages since VS is parsed first), with a GLSL
- * source fallback for the rare case where VS reflection is incomplete. */
-static GLboolean mglVSUsesCullDistance(Program *pptr)
+GLboolean mglHasCullDistanceOutput(const Program *program)
 {
-    /* Reflection: scan VS stage outputs for mgl_CullDistance.  The GLSL
-     * preprocessor renames gl_CullDistance -> mgl_CullDistance (shaders.c),
-     * so the SPIR-V has a user variable (not a builtin) with that name.
-     * This only happens when gl_CullDistance is declared OUTSIDE a
-     * gl_PerVertex block — the block case keeps it as a builtin and the
-     * cull-distance emulation path does NOT activate. */
-    SpirvResourceList *vs_outs =
-        &pptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
-    for (GLuint i = 0; i < vs_outs->count; i++) {
-        if (vs_outs->list[i].name &&
-            strstr(vs_outs->list[i].name, "mgl_CullDistance")) {
-            return GL_TRUE;
-        }
-    }
-
-    /* Fallback: GLSL source.  shader->src holds the ORIGINAL GLSL source
-     * (not preprocessed), so it contains gl_CullDistance (never
-     * mgl_CullDistance).  We must mirror the rename gate in shaders.c:
-     * gl_CullDistance is renamed to mgl_CullDistance ONLY when the source
-     * does NOT contain "gl_PerVertex".  When a gl_PerVertex block is
-     * present, the rename is skipped and the cull-distance emulation path
-     * (which injects [[buffer(28)]]/[[buffer(29)]]) does NOT activate, so
-     * slots 28/29 must NOT be reserved.
-     *
-     * Checking gl_CullDistance without the gl_PerVertex guard would cause
-     * a false positive for gl_PerVertex block users, leading to their
-     * UBOs/SSBOs being wrongly remapped off slots 28/29. */
-    if (pptr->shader_slots[_VERTEX_SHADER] &&
-        pptr->shader_slots[_VERTEX_SHADER]->src) {
-        const char *vs_src = pptr->shader_slots[_VERTEX_SHADER]->src;
-        if (strstr(vs_src, "gl_CullDistance") &&
-            !strstr(vs_src, "gl_PerVertex")) {
-            return GL_TRUE;
-        }
+    const SpirvResourceList *outputs =
+        &program->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
+    for (GLuint i = 0; i < outputs->count; ++i) {
+        const char *name = outputs->list[i].name;
+        if (name && !strcmp(name, "mgl_CullDistance")) return GL_TRUE;
     }
     return GL_FALSE;
 }
 
-/* Detects whether the fragment shader uses gl_FragCoord, which triggers
- * _mglFragCoordParams [[buffer(30)]] injection by applyMSLFragCoordOriginFix.
- * Uses FS reflected builtins when available (FS stage being processed), with
- * a GLSL source fallback for cross-stage checks (e.g. when processing VS
- * before FS has been reflected). */
-static GLboolean mglFSUsesFragCoord(Program *pptr)
+// Other stages can request slots before reflection completes. Mirror the
+// rename condition in shaders.c without matching comments or longer names.
+static GLboolean mglVSUsesCullDistance(Program *program)
 {
-    /* Reflection: check FS builtin inputs for gl_FragCoord.  The builtin
-     * reflection loop in parseSPIRVShaderToMetal maps SpvBuiltInFragCoord
-     * to "gl_FragCoord" and stores it in builtin_program_inputs[FS].  This
-     * is populated when FS itself is being processed. */
-    for (GLuint i = 0; i < pptr->builtin_program_input_count[_FRAGMENT_SHADER]; i++) {
-        if (pptr->builtin_program_inputs[_FRAGMENT_SHADER][i].name &&
-            strcmp(pptr->builtin_program_inputs[_FRAGMENT_SHADER][i].name,
-                   "gl_FragCoord") == 0) {
-            return GL_TRUE;
-        }
-    }
-
-    /* Fallback: GLSL source.  Needed when processing non-FS stages (FS
-     * reflection not yet populated) but slot 30 must still be reserved
-     * across all stages because MGL binds the FragCoord params buffer in
-     * the FS and the conservative cross-stage reservation avoids pipeline
-     * state confusion. */
-    if (pptr->shader_slots[_FRAGMENT_SHADER] &&
-        pptr->shader_slots[_FRAGMENT_SHADER]->src) {
-        if (strstr(pptr->shader_slots[_FRAGMENT_SHADER]->src, "gl_FragCoord")) {
-            return GL_TRUE;
-        }
-    }
-    return GL_FALSE;
+    if (mglHasCullDistanceOutput(program)) return GL_TRUE;
+    const Shader *vs = program->shader_slots[_VERTEX_SHADER];
+    return vs && mglHasGLSLIdentifier(vs->src, "gl_CullDistance") &&
+                 !mglHasGLSLIdentifier(vs->src, "gl_PerVertex");
 }
 
-/* === Unified conflict predicate === */
-
-GLboolean mglBufferSlotConflictsForProgram(Program *pptr, int stage, GLuint slot)
+static GLboolean mglFSUsesFragCoord(Program *program)
 {
-    if (!pptr) {
-        return GL_FALSE;
+    for (GLuint i = 0; i < program->builtin_program_input_count[_FRAGMENT_SHADER]; ++i) {
+        const char *name = program->builtin_program_inputs[_FRAGMENT_SHADER][i].name;
+        if (name && !strcmp(name, "gl_FragCoord")) return GL_TRUE;
     }
-    /* Metal exposes buffer slots 0..30 (kMGLMaxMetalVertexBufferCount == 31
-     * is the COUNT of valid slots, not the max index).  Slot 31 and above
-     * are therefore out of range, so the threshold is `>= 31` (not `>= 32`).
-     * Treat any such slot as conflicting so it is never assigned to a user
-     * buffer. */
-    if (slot >= kMGLMaxMetalVertexBufferCount) {
-        return GL_TRUE;
-    }
+    const Shader *fs = program->shader_slots[_FRAGMENT_SHADER];
+    return fs && mglHasGLSLIdentifier(fs->src, "gl_FragCoord");
+}
 
+// The IR pass has already inspected the shaders. Standalone MSL queries
+// only inspect the shader relevant to the requested slot.
+static GLboolean slotConflicts(Program *program, int stage, GLuint slot,
+                               const MGLIRPatchContext *cached)
+{
+    if (slot >= kMGLMaxMetalVertexBufferCount) return GL_TRUE;
     if (stage >= 0 && stage < _MAX_SHADER_TYPES &&
-        (pptr->spirv[stage].argument_buffer_set_mask & (1u << slot))) {
-        return GL_TRUE;
-    }
+        (program->spirv[stage].argument_buffer_set_mask & (1u << slot))) return GL_TRUE;
+    return mglBufferSlotIsReserved(slot) || mglBufferSlotIsReservedForStage(slot, stage) ||
+        (mglBufferSlotIsReservedForTessellation(slot) &&
+         (cached ? cached->has_tessellation : mglProgramHasTessellation(program))) ||
+        (mglBufferSlotIsReservedForCullDistance(slot) &&
+         (cached ? cached->vs_uses_cull_distance : mglVSUsesCullDistance(program))) ||
+        (mglBufferSlotIsReservedForFragCoordFixup(slot) &&
+         (cached ? cached->fs_uses_frag_coord : mglFSUsesFragCoord(program)));
+}
 
-    /* Conservative "any stage" check + stage-specific check. */
-    GLboolean slot_conflicts = mglBufferSlotIsReserved(slot);
-    if (!slot_conflicts && mglBufferSlotIsReservedForStage(slot, stage)) {
-        slot_conflicts = GL_TRUE;
-    }
-
-    /* Tessellation slots 26-30: reserved when TCS/TES attached. */
-    if (!slot_conflicts &&
-        mglProgramHasTessellation(pptr) &&
-        mglBufferSlotIsReservedForTessellation(slot)) {
-        slot_conflicts = GL_TRUE;
-    }
-
-    /* CullDistance slots 28-29: reserved when VS uses cull distance. */
-    if (!slot_conflicts &&
-        mglBufferSlotIsReservedForCullDistance(slot) &&
-        mglVSUsesCullDistance(pptr)) {
-        slot_conflicts = GL_TRUE;
-    }
-
-    /* FragCoord slot 30: reserved (cross-stage) when FS uses gl_FragCoord. */
-    if (!slot_conflicts &&
-        mglBufferSlotIsReservedForFragCoordFixup(slot) &&
-        mglFSUsesFragCoord(pptr)) {
-        slot_conflicts = GL_TRUE;
-    }
-
-    return slot_conflicts;
+GLboolean mglBufferSlotConflictsForProgram(Program *program, int stage, GLuint slot)
+{
+    return program && slotConflicts(program, stage, slot, NULL);
 }
 
 /* === IR passes === */
@@ -226,67 +152,11 @@ static GLboolean is_glslang_bug_affected(spvc_basetype bt, unsigned vecsize,
     return (vector_components == 2) ? GL_TRUE : GL_FALSE;
 }
 
-/* Pass 1: Reflect active builtins and cache path-detection flags.
- * No IR mutation — pure reflection/state read.
- *
- * The cached flags (has_tessellation, vs_uses_cull_distance,
- * fs_uses_frag_coord) are consumed by irBufferSlotConflictsForContext,
- * which reads the ctx-> fields directly instead of re-running the
- * path-detection helpers.  irBufferSlotConflictsForContext is in turn
- * called by two downstream passes:
- *   - ir_reserve_internal_slots (pass 1 of conflict checking): builds the
- *     reserved-slot bitmap by probing every slot.
- *   - ir_pre_map_buffer_bindings (pass 2 of conflict checking): probes
- *     individual user-buffer slots to decide which need remapping.
- * Caching the flags here means those passes avoid re-scanning SPIRV-Cross
- * reflection and GLSL source on every conflict check. */
 static void ir_reflect_active_builtins(MGLIRPatchContext *ctx)
 {
     ctx->has_tessellation = mglProgramHasTessellation(ctx->program);
     ctx->vs_uses_cull_distance = mglVSUsesCullDistance(ctx->program);
     ctx->fs_uses_frag_coord = mglFSUsesFragCoord(ctx->program);
-}
-
-static GLboolean irBufferSlotConflictsForContext(const MGLIRPatchContext *ctx,
-                                                 GLuint slot)
-{
-    if (!ctx) {
-        return GL_FALSE;
-    }
-    if (slot >= kMGLMaxMetalVertexBufferCount) {
-        return GL_TRUE;
-    }
-
-    /* An argument-buffer descriptor set itself occupies [[buffer(set)]].
-     * Reserve those top-level slots so push constants, atomic counters and
-     * other still-discrete resources cannot be remapped on top of them. */
-    if (ctx->stage >= 0 && ctx->stage < _MAX_SHADER_TYPES &&
-        (ctx->program->spirv[ctx->stage].argument_buffer_set_mask & (1u << slot))) {
-        return GL_TRUE;
-    }
-
-    GLboolean slot_conflicts = mglBufferSlotIsReserved(slot);
-    if (!slot_conflicts &&
-        mglBufferSlotIsReservedForStage(slot, ctx->stage)) {
-        slot_conflicts = GL_TRUE;
-    }
-    if (!slot_conflicts &&
-        ctx->has_tessellation &&
-        mglBufferSlotIsReservedForTessellation(slot)) {
-        slot_conflicts = GL_TRUE;
-    }
-    if (!slot_conflicts &&
-        ctx->vs_uses_cull_distance &&
-        mglBufferSlotIsReservedForCullDistance(slot)) {
-        slot_conflicts = GL_TRUE;
-    }
-    if (!slot_conflicts &&
-        ctx->fs_uses_frag_coord &&
-        mglBufferSlotIsReservedForFragCoordFixup(slot)) {
-        slot_conflicts = GL_TRUE;
-    }
-
-    return slot_conflicts;
 }
 
 /* Pass 2: Build the reserved-slot bitmap for this program/stage.
@@ -295,7 +165,7 @@ static void ir_reserve_internal_slots(MGLIRPatchContext *ctx)
 {
     ctx->reserved_slot_mask = 0;
     for (GLuint s = 0; s < kMGLMaxMetalVertexBufferCount; s++) {
-        if (irBufferSlotConflictsForContext(ctx, s)) {
+        if (slotConflicts(ctx->program, ctx->stage, s, ctx)) {
             ctx->reserved_slot_mask |= (1u << s);
         }
     }
@@ -403,8 +273,8 @@ static void ir_pre_map_buffer_bindings(MGLIRPatchContext *ctx)
                                                             SpvDecorationBinding);
             }
 
-            /* Check conflict against the unified predicate. */
-            if (!irBufferSlotConflictsForContext(ctx, current_slot)) {
+            if (current_slot < kMGLMaxMetalVertexBufferCount &&
+                !(ctx->reserved_slot_mask & (1u << current_slot))) {
                 continue; /* no conflict — nothing to do */
             }
 

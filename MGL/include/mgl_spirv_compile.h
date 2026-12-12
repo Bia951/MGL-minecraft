@@ -167,6 +167,7 @@ const char *mglSkipGLSLSpaceAndComments(const char *p, const char *end);
 GLboolean mglReadGLSLIdentifier(const char **cursor, const char *end,
                                 const char **word, size_t *length);
 GLboolean mglUnitPatchPassthrough(const Program *program);
+bool mglHasGLSLIdentifier(const char *src, const char *name);
 GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char *token);
 
 /* ---- Group B.4: MSL Uniform Buffer Packing Helpers ---- */
