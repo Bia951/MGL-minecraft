@@ -5797,6 +5797,7 @@ char *mglCompileMSLCaptureVariant(GLMContext ctx, Program *ptr, int stage)
 void clearStageCompileState(Program *pptr, int stage)
 {
     pptr->spirv[stage].packed_uniform_variable_id = 0;
+    pptr->spirv[stage].uses_cull_distance_emulation = GL_FALSE;
     pptr->spirv[stage].point_size_buffer_slot = kMGLPointSizeBufferIndex;
     pptr->spirv[stage].sample_flip_attempted = GL_FALSE;
     pptr->spirv[stage].sample_flip_resource_count = 0u;

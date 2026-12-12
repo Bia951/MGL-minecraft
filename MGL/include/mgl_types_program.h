@@ -104,6 +104,7 @@ typedef struct Spirv_t {
     void *mtl_compute_pipeline;
     void *mtl_compute_storage_flip_pipeline;
     GLboolean compute_storage_flip_attempted;
+    GLboolean uses_cull_distance_emulation;
     void *mtl_zero_to_one_function;
     void *mtl_zero_to_one_library;
     void *mtl_upper_left_function;
