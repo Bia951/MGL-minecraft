@@ -4701,19 +4701,10 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
          * Metal data is authoritative).  Fall through to the blit path. */
     }
 
-    if (dstType == MTLTextureType3D) {
-        /* 3D destination with Private storage or no CPU data: fall through
-         * to the blit path.  This may trigger AGX "slice OOB" assertions,
-         * but there is no safe alternative for Private 3D textures. */
-    }
     return NO;
 }
 
-/* Post-blit CPU readback for mtlCopyImageSubData.
- * Reads the blitted region back from the destination Metal texture to CPU
- * data so that CPU data remains authoritative.  Handles both matching-bpp
- * and format-converting (bpp mismatch) readback paths.
- * Returns YES if readback succeeded (readbackDone). */
+// Only patch a CPU shadow whose untouched pixels are still current.
 - (BOOL)copyImageSubDataPostBlitReadback:(Texture *)dstTex
                               dstTexture:(id<MTLTexture>)dstTexture
                                  dstType:(MTLTextureType)dstType
@@ -4721,257 +4712,61 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                                    dstX:(GLint)dstX dstY:(GLint)dstY dstZ:(GLint)dstZ
                                   width:(GLsizei)width height:(GLsizei)height depth:(GLsizei)depth
 {
-    /* After blit, read back the blitted region from dst Metal to dst CPU
-     * so that CPU data is authoritative.  This avoids the need for the
-     * metal_data_authoritative flag, which causes "modified contents
-     * outside of copied region" / "wrong layer" errors when non-blitted
-     * regions of the same level have stale Metal data.
-     *
-     * Skip readback for 3D destinations (AGX getBytes bug on 3D textures,
-     * tracked via MGLCapabilityHasBug(MGL_BUG_3D_GETBYTES_SLICE_OOB))
-     * and fall back to per-level authoritative instead. */
-    if (!mglCopyImageHasCurrentCPULevels(dstTex, dstType, dstLevel, dstZ, depth) ||
-        dstType == MTLTextureType3D || dstType == MTLTextureType1DArray) return NO;
-    bool readbackDone = false;
-    NSUInteger dstLevelHeight = MAX((NSUInteger)1u,
-                                    dstTexture.height >> (NSUInteger)dstLevel);
-    BOOL dstBottomOrigin = NO;
-    NSUInteger dstPhysicalY = 0u;
-    if (dstTexture.storageMode != MTLStorageModePrivate &&
-        dstTex->faces && (NSUInteger)dstLevel < dstTex->num_levels) {
+    // Avoid getBytes on 3D textures affected by the AGX slice bounds bug.
+    if (dstType == MTLTextureType3D || dstType == MTLTextureType1DArray ||
+        dstTexture.storageMode == MTLStorageModePrivate ||
+        !mglCopyImageHasCurrentCPULevels(dstTex, dstType, dstLevel, dstZ, depth)) return NO;
 
-        /* Check that dst has CPU data for this level */
-        TextureLevel *dstLvl0 = (dstTex->faces[0].levels) ?
-            &dstTex->faces[0].levels[dstLevel] : NULL;
-        if (dstLvl0 && dstLvl0->data && dstLvl0->pitch > 0 && dstLvl0->width > 0) {
-            NSUInteger dstMetalBpp = mglMetalReadbackBytesPerPixel(dstTexture.pixelFormat);
-            size_t dstCpuBpp = dstLvl0->pitch / dstLvl0->width;
-            if (dstMetalBpp > 0 && dstCpuBpp == dstMetalBpp) {
-                [self synchronizeRenderPassForTextureReadback:dstTexture
-                                                       reason:"copyImageSubData.blitReadback"];
-                [self flushCommandBuffer: YES];
-                dstBottomOrigin = !dstTex->is_render_target ||
-                    mglRTWriteAuthorityIsCurrentAndUsesOriginal(dstTex);
-                dstPhysicalY = dstBottomOrigin
-                    ? (NSUInteger)dstY
-                    : dstLevelHeight - ((NSUInteger)dstY + (NSUInteger)height);
+    TextureLevel *first = mglTextureLevelForFace(dstTex, mglCopyImageFace(dstType, dstZ), dstLevel);
+    NSUInteger metalBpp = mglMetalReadbackBytesPerPixel(dstTexture.pixelFormat);
+    if (!first || !first->width || !first->pitch || !metalBpp) return NO;
+    NSUInteger cpuBpp = first->pitch / first->width;
+    BOOL convert = cpuBpp != metalBpp;
+    GLenum format = 0, type = 0;
+    if (!cpuBpp || (convert &&
+        (!mglGetCPUFormatTypeForInternalFormat(dstTex->internalformat, &format, &type) ||
+         sizeForFormatType(format, type) != cpuBpp))) return NO;
 
-                NSUInteger copyWidth = MAX((NSUInteger)width, 1u);
-                NSUInteger copyHeight = MAX((NSUInteger)height, 1u);
-                NSUInteger numSlices = MAX((NSUInteger)depth, 1u);
-                NSUInteger rowBytes = copyWidth * dstMetalBpp;
-                NSUInteger imageBytes = rowBytes * copyHeight;
-                void *stagingBuf = malloc(imageBytes);
+    NSUInteger metalRow = width * metalBpp, cpuRow = width * cpuBpp;
+    if (metalRow > NSUIntegerMax / height || cpuRow > NSUIntegerMax / height) return NO;
+    uint8_t *metal = malloc(metalRow * height);
+    uint8_t *converted = convert ? malloc(cpuRow * height) : NULL;
+    @try {
+        if (!metal || (convert && !converted)) return NO;
+        [self synchronizeRenderPassForTextureReadback:dstTexture reason:"copyImageSubData.blitReadback"];
+        [self flushCommandBuffer:YES];
+        BOOL bottom = !dstTex->is_render_target || mglRTWriteAuthorityIsCurrentAndUsesOriginal(dstTex);
+        NSUInteger levelHeight = MAX(1UL, dstTexture.height >> dstLevel);
+        NSUInteger physicalY = bottom ? (NSUInteger)dstY : levelHeight - dstY - height;
+        MTLRegion region = MTLRegionMake2D(dstX, physicalY, width, height);
+        for (GLsizei s = 0; s < depth; ++s) {
+            GLuint layer = (GLuint)dstZ + s;
+            TextureLevel *image = mglTextureLevelForFace(dstTex, mglCopyImageFace(dstType, layer), dstLevel);
+            if (!image || !image->width || image->pitch / image->width != cpuBpp) return NO;
+            [dstTexture getBytes:metal bytesPerRow:metalRow bytesPerImage:metalRow * height
+                      fromRegion:region mipmapLevel:dstLevel slice:layer];
+            if (convert && !mglMetalCopyBGRA8CompatibleTextureBytesToGL(
+                    metal, metalRow, converted, cpuRow, width, height,
+                    dstTexture.pixelFormat, format, type, NO)) return NO;
 
-                if (stagingBuf) {
-                    bool readbackOK = true;
-                    for (NSUInteger s = 0; s < numSlices && readbackOK; s++) {
-                        NSUInteger dstMtlSlice = 0;
-                        GLuint dstFace = 0;
-                        MTLRegion dstRegion;
-
-                        if (dstType == MTLTextureTypeCube ||
-                            dstType == MTLTextureTypeCubeArray) {
-                            dstMtlSlice = (NSUInteger)dstZ + s;
-                            dstFace = mglCopyImageFace(dstType, (GLuint)dstMtlSlice);
-                            dstRegion = MTLRegionMake2D((NSUInteger)dstX,
-                                                        dstPhysicalY,
-                                                        copyWidth, copyHeight);
-                        } else if (dstType == MTLTextureType2DArray) {
-                            dstMtlSlice = (NSUInteger)dstZ + s;
-                            dstFace = 0;
-                            dstRegion = MTLRegionMake2D((NSUInteger)dstX,
-                                                        dstPhysicalY,
-                                                        copyWidth, copyHeight);
-                        } else {
-                            dstMtlSlice = 0;
-                            dstFace = 0;
-                            dstRegion = MTLRegionMake2D((NSUInteger)dstX,
-                                                        dstPhysicalY,
-                                                        copyWidth, copyHeight);
-                        }
-
-                        @try {
-                            [dstTexture getBytes:stagingBuf
-                                      bytesPerRow:rowBytes
-                                    bytesPerImage:imageBytes
-                                       fromRegion:dstRegion
-                                      mipmapLevel:(NSUInteger)dstLevel
-                                            slice:dstMtlSlice];
-                        } @catch (NSException *exception) {
-                            NSLog(@"MGL WARNING: blit readback getBytes failed: %@",
-                                  exception);
-                            readbackOK = false;
-                            break;
-                        }
-
-                        /* Update dst CPU data for this slice */
-                        TextureLevel *curDstLvl = (dstFace < 6 &&
-                            dstTex->faces[dstFace].levels) ?
-                            &dstTex->faces[dstFace].levels[dstLevel] : NULL;
-                        if (curDstLvl && curDstLvl->data && curDstLvl->pitch > 0 &&
-                            curDstLvl->width > 0) {
-                            size_t curCpuBpp = curDstLvl->pitch / curDstLvl->width;
-                            if (curCpuBpp == dstMetalBpp) {
-                                size_t slicePitch = curDstLvl->pitch *
-                                                    MAX(curDstLvl->height, 1u);
-                                size_t dstSliceOff = 0;
-                                if (dstType == MTLTextureType2DArray || dstType == MTLTextureTypeCubeArray) {
-                                    dstSliceOff = ((NSUInteger)dstZ + s) * slicePitch;
-                                }
-                                for (NSUInteger y = 0; y < copyHeight; y++) {
-                                    NSUInteger cpuRow = dstBottomOrigin ? y : copyHeight - 1u - y;
-                                    size_t dstOff = dstSliceOff +
-                                        ((NSUInteger)dstY + cpuRow) * curDstLvl->pitch +
-                                        (NSUInteger)dstX * dstMetalBpp;
-                                    if (dstOff + rowBytes <= curDstLvl->data_size) {
-                                        memcpy((uint8_t *)(uintptr_t)curDstLvl->data + dstOff,
-                                               (const uint8_t *)stagingBuf + y * rowBytes,
-                                               rowBytes);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    free(stagingBuf);
-
-                    if (readbackOK) {
-                        readbackDone = true;
-                    }
-                }
+            size_t plane = dstType == MTLTextureTypeCube ? 0 : layer;
+            size_t offset = (plane * MAX(image->height, 1u) + (NSUInteger)dstY) * image->pitch +
+                            (NSUInteger)dstX * cpuBpp;
+            for (GLsizei y = 0; y < height; ++y, offset += image->pitch) {
+                if (offset > image->data_size || cpuRow > image->data_size - offset) return NO;
+                NSUInteger row = bottom ? y : height - 1 - y;
+                memcpy((uint8_t *)(uintptr_t)image->data + offset,
+                       (convert ? converted : metal) + row * cpuRow, cpuRow);
             }
         }
+        return YES;
+    } @catch (NSException *exception) {
+        NSLog(@"MGL WARNING: CopyImage readback failed: %@", exception);
+        return NO;
+    } @finally {
+        free(converted);
+        free(metal);
     }
-
-    /* Format-converting readback fallback for bpp mismatch cases (e.g.
-     * R3_G3_B2, RGB12, RGB32F where CPU bpp != Metal bpp).  Read the
-     * blitted region from dst Metal and convert to CPU storage format
-     * so that CPU data is authoritative without setting per-texture
-     * metal_data_authoritative (which would corrupt non-blitted levels). */
-    if (!readbackDone &&
-        dstType != MTLTextureType3D &&
-        dstTexture.storageMode != MTLStorageModePrivate &&
-        dstTex->faces && (NSUInteger)dstLevel < dstTex->num_levels) {
-
-        GLenum cpuFormat = 0, cpuType = 0;
-        if (mglGetCPUFormatTypeForInternalFormat(dstTex->internalformat,
-                                                  &cpuFormat, &cpuType)) {
-            TextureLevel *dstLvl0 = (dstTex->faces[0].levels) ?
-                &dstTex->faces[0].levels[dstLevel] : NULL;
-            if (dstLvl0 && dstLvl0->data && dstLvl0->pitch > 0 &&
-                dstLvl0->width > 0) {
-                NSUInteger dstMetalBpp = mglMetalReadbackBytesPerPixel(dstTexture.pixelFormat);
-                NSUInteger cpuBpp = (NSUInteger)sizeForFormatType(cpuFormat, cpuType);
-                if (dstMetalBpp > 0 && cpuBpp > 0) {
-                    [self synchronizeRenderPassForTextureReadback:dstTexture
-                                                           reason:"copyImageSubData.fmtConvReadback"];
-                    [self flushCommandBuffer: YES];
-                    dstBottomOrigin = !dstTex->is_render_target ||
-                        mglRTWriteAuthorityIsCurrentAndUsesOriginal(dstTex);
-                    dstPhysicalY = dstBottomOrigin
-                        ? (NSUInteger)dstY
-                        : dstLevelHeight - ((NSUInteger)dstY + (NSUInteger)height);
-
-                    NSUInteger copyWidth = MAX((NSUInteger)width, 1u);
-                    NSUInteger copyHeight = MAX((NSUInteger)height, 1u);
-                    NSUInteger numSlices = MAX((NSUInteger)depth, 1u);
-                    NSUInteger metalRowBytes = copyWidth * dstMetalBpp;
-                    NSUInteger metalImageBytes = metalRowBytes * copyHeight;
-                    NSUInteger cpuRowBytes = copyWidth * cpuBpp;
-                    void *metalStaging = malloc(metalImageBytes);
-                    void *cpuStaging = malloc(cpuRowBytes * copyHeight);
-
-                    if (metalStaging && cpuStaging) {
-                        bool fmtReadbackOK = true;
-                        for (NSUInteger s = 0; s < numSlices && fmtReadbackOK; s++) {
-                            NSUInteger dstMtlSlice = 0;
-                            MTLRegion dstRegion;
-                            if (dstType == MTLTextureTypeCube ||
-                                dstType == MTLTextureTypeCubeArray) {
-                                dstMtlSlice = (NSUInteger)dstZ + s;
-                                dstRegion = MTLRegionMake2D((NSUInteger)dstX,
-                                                            dstPhysicalY,
-                                                            copyWidth, copyHeight);
-                            } else if (dstType == MTLTextureType2DArray) {
-                                dstMtlSlice = (NSUInteger)dstZ + s;
-                                dstRegion = MTLRegionMake2D((NSUInteger)dstX,
-                                                            dstPhysicalY,
-                                                            copyWidth, copyHeight);
-                            } else {
-                                dstMtlSlice = 0;
-                                dstRegion = MTLRegionMake2D((NSUInteger)dstX,
-                                                            dstPhysicalY,
-                                                            copyWidth, copyHeight);
-                            }
-
-                            @try {
-                                [dstTexture getBytes:metalStaging
-                                          bytesPerRow:metalRowBytes
-                                        bytesPerImage:metalImageBytes
-                                           fromRegion:dstRegion
-                                          mipmapLevel:(NSUInteger)dstLevel
-                                                slice:dstMtlSlice];
-                            } @catch (NSException *exception) {
-                                NSLog(@"MGL WARNING: fmt-conv readback getBytes failed: %@",
-                                      exception);
-                                fmtReadbackOK = false;
-                                break;
-                            }
-
-                            /* Convert from Metal format to CPU format */
-                            if (!mglMetalCopyBGRA8CompatibleTextureBytesToGL(
-                                    (const uint8_t *)metalStaging,
-                                    metalRowBytes,
-                                    (uint8_t *)cpuStaging,
-                                    cpuRowBytes,
-                                    copyWidth, copyHeight,
-                                    dstTexture.pixelFormat,
-                                    cpuFormat, cpuType, NO)) {
-                                NSLog(@"MGL WARNING: fmt-conv readback conversion failed for fmt=0x%x",
-                                      (unsigned)dstTex->internalformat);
-                                fmtReadbackOK = false;
-                                break;
-                            }
-
-                            /* Write to dst CPU data for this slice */
-                            GLuint dstFace = mglCopyImageFace(dstType, (GLuint)dstZ + s);
-                            TextureLevel *curDstLvl = mglTextureLevelForFace(dstTex, dstFace, dstLevel);
-                            if (curDstLvl && curDstLvl->data && curDstLvl->pitch > 0 &&
-                                curDstLvl->width > 0) {
-                                size_t curCpuBpp = curDstLvl->pitch / curDstLvl->width;
-                                if (curCpuBpp == cpuBpp) {
-                                    size_t slicePitch = curDstLvl->pitch *
-                                                        MAX(curDstLvl->height, 1u);
-                                    size_t dstSliceOff = 0;
-                                    if (dstType == MTLTextureType2DArray || dstType == MTLTextureTypeCubeArray) {
-                                        dstSliceOff = ((NSUInteger)dstZ + s) * slicePitch;
-                                    }
-                                    for (NSUInteger y = 0; y < copyHeight; y++) {
-                                        NSUInteger cpuRow = dstBottomOrigin ? y : copyHeight - 1u - y;
-                                        size_t dstOff = dstSliceOff +
-                                            ((NSUInteger)dstY + cpuRow) * curDstLvl->pitch +
-                                            (NSUInteger)dstX * cpuBpp;
-                                        if (dstOff + cpuRowBytes <= curDstLvl->data_size) {
-                                            memcpy((uint8_t *)(uintptr_t)curDstLvl->data + dstOff,
-                                                   (const uint8_t *)cpuStaging + y * cpuRowBytes,
-                                                   cpuRowBytes);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (fmtReadbackOK) {
-                            readbackDone = true;
-                        }
-                    }
-                    free(metalStaging);
-                    free(cpuStaging);
-                }
-            }
-        }
-    }
-    return readbackDone ? YES : NO;
 }
 
 -(void)mtlCopyImageSubData:(GLMContext)glm_ctx
