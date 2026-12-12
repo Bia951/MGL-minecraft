@@ -135,7 +135,7 @@ static BOOL mglSampledMipViewCacheEnabled(void)
     static BOOL enabled;
     dispatch_once(&once, ^{
         enabled = !mglEnvFlagEnabled("MGL_DISABLE_SAMPLED_MIP_VIEW_CACHE") &&
-            !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+            !mglDrawOptions()->parallelEncode;
     });
     return enabled;
 }

@@ -270,7 +270,6 @@ static inline int mglSampleFlipResourceIndex(Program *program, const SpirvResour
 // === Stage 5.3: Parallel command recording infrastructure ===
 - (void)saveDedupStateToWorker:(MGLWorkerContext *)worker;
 - (void)loadDedupStateFromWorker:(const MGLWorkerContext *)worker;
-- (BOOL)parallelEncodeEnabled;
 - (MGLBatchPath)encodeBatchForParallelWorker:(MGLWorkerContext *)worker
                                        batch:(MGLDrawBatch *)batch
                                      context:(GLMContext)glm_ctx

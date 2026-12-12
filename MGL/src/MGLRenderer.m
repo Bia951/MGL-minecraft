@@ -2363,7 +2363,7 @@ void mglEnableIndirectCommandBuffersForPipeline(MTLRenderPipelineDescriptor *pip
      * ICB-capable pipelines behind an explicit opt-in so normal rendering and
      * swap-to-drawable copy pipelines stay compatible.
      */
-    if (!mglEnvFlagEnabled("MGL_ENABLE_ICB_PIPELINES")) {
+    if (!mglDrawOptions()->icbPipelines) {
         return;
     }
 
@@ -7873,50 +7873,6 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
  * by the dedup fast path. */
 /* invalidateLastBoundState moved to MGLRenderer+Draw.m */
 
-#pragma mark - Stage 5.3: Parallel Command Recording Infrastructure
-
-/* Save the renderer's dedup ivars into a worker context.
- * Called before dispatching batch encode to a background thread so the
- * worker starts with the current dedup state (e.g. pipeline already bound
- * by a previous batch in the same render pass). */
-/* saveDedupStateToWorker:(MGLWorkerContext *)worker moved to MGLRenderer+Draw.m */
-
-/* Load dedup state back from a worker context into the renderer's ivars.
- * Called after the background thread finishes encoding to restore the
- * dedup state to reflect what the worker bound. */
-/* loadDedupStateFromWorker:(const MGLWorkerContext *)worker moved to MGLRenderer+Draw.m */
-
-/* Check whether parallel encode is enabled via environment variable.
- * When enabled, flushDrawBuffer will attempt to use MTLParallelRenderCommandEncoder
- * for parallel groups with ≥2 batches.  Disabled by default.
- *
- * Stage 5.3 Step 4: the parallel encoder path is validated in headless FBO
- * mode (regression tests).  In windowed mode with sampled render targets,
- * endRenderEncodingLocked triggers Y-flip copy encoders that conflict with
- * parallel encoder creation on the AGX driver.  A future Step 5 will handle
- * sampled RT deferral to enable parallel encoding in windowed mode. */
-/* parallelEncodeEnabled moved to MGLRenderer+Draw.m */
-
-/* Encode a single batch onto the encoder referenced by the worker context.
- *
- * This method implements the per-worker batch processing that will eventually
- * run on background threads via MTLParallelRenderCommandEncoder sub-encoders.
- * Currently called sequentially from flushDrawBuffer to verify that each
- * batch can set up its full state independently (no reliance on the previous
- * batch's dedup cache).
- *
- * The dedup swap sequence is:
- *   1. loadDedupStateFromWorker: install the worker's pre-batch dedup state
- *   2. invalidateLastBoundState: clear dedup (sub-encoder is fresh)
- *   3. restoreStateForBatch: copy batch's GL state snapshot into GLMContext
- *   4. checkBatchShouldExecute: runs processGLStateLocked (syncs to encoder)
- *   5. scheduleDrawBatch + issue: encode the draw
- *   6. saveDedupStateToWorker: capture post-batch dedup state
- *
- * Returns the scheduled MGLBatchPath (or MGL_BATCH_PATH_DIRECT if skipped).
- * *executedOut is set to NO if the batch was skipped/failed. */
-/* encodeBatchForParallelWorker:(MGLWorkerContext *)worker moved to MGLRenderer+Draw.m */
-
 /* recordLastBoundVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index moved to MGLRenderer+Draw.m */
 
 /* recordLastBoundFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index moved to MGLRenderer+Draw.m */
@@ -10232,7 +10188,7 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
                                  offset:(size_t)offset count:(GLuint *)count
 {
     if (!_indirectCountReadEnabled || glm_ctx != ctx || ctx->sync_strict ||
-        !_device.hasUnifiedMemory || [self parallelEncodeEnabled] ||
+        !_device.hasUnifiedMemory || mglDrawOptions()->parallelEncode ||
         buf->indirect_count_other_writer || buf->mapped ||
         !(buf->immutable_storage & BUFFER_IMMUTABLE_STORAGE_FLAG) ||
         buf->storage_flags != 0 || buf->data.dirty_bits != 0) return false;
@@ -10271,7 +10227,7 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     const char *flag = dst->upload_compute_alias ? "MGL_COPY_COMPUTE_UPLOAD_REPLACE"
                                                 : "MGL_COPY_UPLOAD_REPLACE";
     if (!mglEnvFlagEnabledDefaultOn(flag) || glm_ctx != ctx ||
-        !_device.hasUnifiedMemory || src == dst || [self parallelEncodeEnabled] ||
+        !_device.hasUnifiedMemory || src == dst || mglDrawOptions()->parallelEncode ||
         !src->data.mtl_data || !dst->data.buffer_data || dst->size <= 0 ||
         (size_t)dst->size > dst->data.buffer_size) return false;
 
@@ -10309,7 +10265,7 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     if (glm_ctx != ctx) return false;
     if (snapshotUpload) {
         if (!mglEnvFlagEnabled("MGL_COPY_UPLOAD_BLIT") || !_device.hasUnifiedMemory ||
-            [self parallelEncodeEnabled] || glm_ctx->state.buffers[_PIXEL_PACK_BUFFER] == dst ||
+            mglDrawOptions()->parallelEncode || glm_ctx->state.buffers[_PIXEL_PACK_BUFFER] == dst ||
             !src->data.mtl_data || (src->data.dirty_bits & DIRTY_BUFFER_DATA) ||
             !dst->data.buffer_data || dstOffset > dst->data.buffer_size ||
             size > dst->data.buffer_size - dstOffset) return false;
@@ -10956,12 +10912,13 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     // Kill-switchable opts: unset = ON, =0/false/no/off = OFF.
     _mslCacheEnabled = mglEnvFlagEnabledDefaultOn("MGL_MSL_CACHE");
     /* Parallel workers do not own native resource transaction snapshots. */
+    const BOOL parallelEncode = mglDrawOptions()->parallelEncode;
     _depthReadDirtyMipsEnabled = mglEnvFlagEnabledDefaultOn("MGL_DEPTH_READ_DIRTY_MIPS") &&
-        !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+        !parallelEncode;
     _nativeDepthSamplingEnabled = mglEnvFlagEnabled("MGL_NATIVE_DEPTH_SAMPLING") &&
-        !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+        !parallelEncode;
     _resolvedTexturePlanEnabled = mglResourceBindingPlanEnabled() &&
-        !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+        !parallelEncode;
     _packedUniformReuseEnabled = mglPackedUniformReuseEnabled();
     // Bounded per-Program MSL texture type lookup cache (always on; no env var).
     // Keys include a process-unique Program lifetime ID and link generation.
@@ -11035,7 +10992,7 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     }
 
     _depthReadDirectMipEnabled = mglEnvFlagEnabled("MGL_DEPTH_READ_DIRECT_MIPS") &&
-        [_device supportsFamily:MTLGPUFamilyApple7] && !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+        [_device supportsFamily:MTLGPUFamilyApple7] && !parallelEncode;
     NSLog(@"MGL INFO: Metal device created: %@", _device);
     [self initializeMTL4CompilerIfAvailable];
 
@@ -11088,7 +11045,7 @@ void* CppCreateMGLRendererAndBindToContext (void *glm_ctx)
     _swapInterval = 1;
     _earlySamplePreflightEnabled = mglEnvFlagEnabled("MGL_EARLY_SAMPLE_PREFLIGHT");
     _indirectCountReadEnabled = mglEnvFlagEnabledDefaultOn("MGL_INDIRECT_COUNT_COMPLETED_WRITER") &&
-        !mglEnvFlagEnabled("MGL_PARALLEL_ENCODE");
+        !parallelEncode;
     _deferDrawableAcquireEnabled = mglEnvFlagEnabledDefaultOn("MGL_DEFER_DRAWABLE_ACQUIRE");
     _layer.displaySyncEnabled = YES;
     if (!_layer) {

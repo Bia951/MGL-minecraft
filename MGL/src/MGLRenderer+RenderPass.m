@@ -3777,7 +3777,7 @@ create_new_command_buffer:
     // Generation and synchronous compilation run under METAL_LOCK. Reset
     // restores every default, including attachments absent in the next pass.
     MTLRenderPipelineDescriptor *pipelineStateDescriptor;
-    if (mglEnvFlagEnabled("MGL_REUSE_PIPELINE_DESCRIPTORS")) {
+    if (mglDrawOptions()->reusePipelineDescriptors) {
         if (!_scratchPipelineDescriptor) {
             _scratchPipelineDescriptor = [[MTLRenderPipelineDescriptor alloc] init];
         }
@@ -3995,7 +3995,7 @@ create_new_command_buffer:
 - (MTLVertexDescriptor *)generateVertexDescriptor
 {
     MTLVertexDescriptor *vertexDescriptor;
-    if (mglEnvFlagEnabled("MGL_REUSE_PIPELINE_DESCRIPTORS")) {
+    if (mglDrawOptions()->reusePipelineDescriptors) {
         if (!_scratchVertexDescriptor) {
             _scratchVertexDescriptor = [[MTLVertexDescriptor alloc] init];
         }
@@ -5672,7 +5672,7 @@ stencil_format_ok:;
 	                uint64_t pipelineSig = mglPipelineDescriptorSignature(pipelineStateDescriptor);
                 /* Unconfigured slots retain reset defaults. Reading them just
                  * to hash the descriptor allocates unused Metal subobjects. */
-                BOOL sparseVertexSignature = mglEnvFlagEnabledDefaultOn("MGL_SPARSE_VERTEX_SIGNATURE");
+                BOOL sparseVertexSignature = mglDrawOptions()->sparseVertexSignature;
                 uint64_t vertexSig = sparseVertexSignature
                     ? mglVertexDescriptorSignatureForMasks(vertexDescriptor,
                         _vertexDescriptorAttributeMask, _vertexDescriptorLayoutMask)
