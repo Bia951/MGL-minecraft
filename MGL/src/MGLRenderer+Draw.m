@@ -2163,18 +2163,6 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     _traceReplayBatchIndex = worker->traceReplayBatchIndex;
 }
 
-- (BOOL)parallelEncodeEnabled
-{
-    static BOOL s_checked = NO;
-    static BOOL s_enabled = NO;
-    if (!s_checked) {
-        const char *env = getenv("MGL_PARALLEL_ENCODE");
-        s_enabled = (env && env[0] == '1');
-        s_checked = YES;
-    }
-    return s_enabled;
-}
-
 - (MGLBatchPath)encodeBatchForParallelWorker:(MGLWorkerContext *)worker
                                        batch:(MGLDrawBatch *)batch
                                      context:(GLMContext)glm_ctx
@@ -3080,50 +3068,33 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
     GLenum savedError = savedState.error;
     GLenum replayError = GL_NO_ERROR;
 
-    /* Stage 5.1: compute parallel groups (runs of consecutive, non-empty
-     * batches sharing the same FBO). The replay loop still runs sequentially;
-     * this only instruments the grouping so it can be observed in
-     * MGL_PERF_SUMMARY. A later Stage 5.3 will actually parallelize within
-     * these groups. Groups are pure metadata over the command buffer. */
+    // Uniform versions materialize shared buffers during sequential replay.
+    const MGLDrawOptions *options = mglDrawOptions();
+    BOOL useParallelEncode = options->parallelEncode && !options->uniformVersions;
     MGLParallelGroup parallelGroups[MGL_MAX_PARALLEL_GROUPS];
-    uint32_t parallelGroupCount = mglComputeParallelGroups(cb, parallelGroups,
-                                                            MGL_MAX_PARALLEL_GROUPS);
-    uint32_t parallelGroupBatches = 0u;
-    uint32_t largestParallelGroup = 0u;
-    for (uint32_t g = 0u; g < parallelGroupCount; g++) {
-        parallelGroupBatches += parallelGroups[g].batch_count;
-        if (parallelGroups[g].batch_count > largestParallelGroup) {
-            largestParallelGroup = parallelGroups[g].batch_count;
+    uint32_t parallelGroupCount = 0, largestParallelGroup = 0;
+    BOOL collectStats = mglPerfSummaryEnabled();
+    if (useParallelEncode || collectStats) {
+        parallelGroupCount = mglComputeParallelGroups(cb, parallelGroups, MGL_MAX_PARALLEL_GROUPS);
+        uint32_t batches = 0, eligible = 0;
+        for (uint32_t g = 0; g < parallelGroupCount; ++g) {
+            uint32_t n = parallelGroups[g].batch_count;
+            batches += n;
+            if (n >= 2) eligible += n;
+            if (n > largestParallelGroup) largestParallelGroup = n;
         }
-    }
-    if (parallelGroupCount > 0u) {
-        MGL_PERF_ADD(g_mglParallelGroupsSinceSwap, parallelGroupCount);
-        MGL_PERF_ADD(g_mglParallelGroupBatchesSinceSwap, parallelGroupBatches);
-        if (largestParallelGroup > MGL_FRAME_LOAD(g_mglLargestParallelGroupSinceSwap)) {
-            MGL_FRAME_STORE(g_mglLargestParallelGroupSinceSwap, largestParallelGroup);
-        }
-        /* Stage 5.3: count batches in groups with ≥2 members — these are
-         * parallel-encode candidates.  When MGL_PARALLEL_ENCODE=1 and the
-         * processGLStateLocked parameterization is complete, these batches
-         * will be encoded on separate sub-encoders. */
-        uint32_t eligibleBatches = 0u;
-        for (uint32_t g = 0u; g < parallelGroupCount; g++) {
-            if (parallelGroups[g].batch_count >= 2u) {
-                eligibleBatches += parallelGroups[g].batch_count;
+        if (collectStats) {
+            MGL_PERF_ADD(g_mglParallelGroupsSinceSwap, parallelGroupCount);
+            MGL_PERF_ADD(g_mglParallelGroupBatchesSinceSwap, batches);
+            MGL_PERF_ADD(g_mglParallelEncodeEligibleBatchesSinceSwap, eligible);
+            if (largestParallelGroup > MGL_FRAME_LOAD(g_mglLargestParallelGroupSinceSwap)) {
+                MGL_FRAME_STORE(g_mglLargestParallelGroupSinceSwap, largestParallelGroup);
             }
         }
-        if (eligibleBatches > 0u) {
-            MGL_PERF_ADD(g_mglParallelEncodeEligibleBatchesSinceSwap, eligibleBatches);
-        }
+        useParallelEncode = useParallelEncode && largestParallelGroup >= 2;
     }
-
-    BOOL useParallelEncode = [self parallelEncodeEnabled] && (largestParallelGroup >= 2u);
-    /* Uniform versions lazily materialize transient Metal buffers. Keep that
-     * shared version ownership on sequential replay until parallel workers
-     * have independent resource materialization. */
-    if (useParallelEncode && mglUniformVersionsEnabled()) useParallelEncode = NO;
     if (useParallelEncode && traceFlush) {
-        MGLTraceNSLog(@"MGL TRACE parallelEncode ENABLED groups=%u eligibleBatches=%u",
+        MGLTraceNSLog(@"MGL TRACE parallelEncode ENABLED groups=%u largestGroup=%u",
                       parallelGroupCount, largestParallelGroup);
     }
 
@@ -3144,7 +3115,8 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
             if (batch->command_count == 0)
                 continue;
 
-            /* Stage 5.3 Step 4: Parallel encode via MTLParallelRenderCommandEncoder.
+            /* Keep parallel encoding opt-in. Sampled render-target copies at pass
+             * boundaries can conflict with parallel encoder creation on AGX.
              *
              * When MGL_PARALLEL_ENCODE=1 and the current batch starts a
              * parallel group with ≥2 members, create a parallel render
@@ -3421,6 +3393,10 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         return MGL_BATCH_PATH_STREAM_MERGE;
     }
 
+    const MGLDrawOptions *options = mglDrawOptions();
+    BOOL canUseMDI = options->mdi && batch->command_count >= MGL_MDI_MIN_BATCH_SIZE;
+    if (!canUseMDI && !options->icbBatch) return MGL_BATCH_PATH_DIRECT;
+
     // Both indirect paths bypass primitive expansion and per-draw cull bindings.
     if (!batch->mdi_compatible || batch->key.primitive_type == 0xFFu ||
         mglPolygonModePointForDrawMode(glm_ctx, batch->commands[0].mode)) {
@@ -3436,13 +3412,10 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
             return MGL_BATCH_PATH_DIRECT;
     }
 
-    if (mglEnvFlagEnabled("MGL_ENABLE_ICB_PIPELINES") &&
-        mglEnvFlagEnabled("MGL_ENABLE_ICB_BATCH") && !mglEnvFlagEnabled("MGL_DISABLE_ICB_BATCH")) {
+    if (options->icbBatch) {
         if (@available(macOS 10.14, *)) return MGL_BATCH_PATH_ICB;
     }
-    if (batch->command_count >= MGL_MDI_MIN_BATCH_SIZE && !mglEnvFlagEnabled("MGL_DISABLE_MDI"))
-        return MGL_BATCH_PATH_MDI;
-    return MGL_BATCH_PATH_DIRECT;
+    return canUseMDI ? MGL_BATCH_PATH_MDI : MGL_BATCH_PATH_DIRECT;
 }
 
 - (MGLBatchPath)issueDrawBatch:(MGLDrawBatch *)batch context:(GLMContext)context
@@ -3771,7 +3744,7 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         return;
     }
 
-    if (!mglEnvFlagEnabled("MGL_DISABLE_MDI")) {
+    if (mglDrawOptions()->mdi) {
         if (batch->command_count > 0) {
             [self traceReplayCommand:batch
                              command:&batch->commands[0]
@@ -3846,11 +3819,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
         batch->stream_index_count == 0 || !_currentRenderEncoder) {
         return NO;
     }
-    if (mglEnvFlagEnabled("MGL_DISABLE_MDI") ||
-        batch->key.primitive_type == 0xFFu) {
-        return NO;
-    }
-
     Buffer *indexBuffer = (Buffer *)batch->stream_index_buffer;
     if (!indexBuffer || ![self processBuffer:indexBuffer]) {
         if (batch->command_count > 0) {
@@ -4192,10 +4160,6 @@ static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t 
 - (void)issueMDIBatch:(MGLDrawBatch *)batch context:(GLMContext)glm_ctx
 {
     if (!batch || batch->command_count == 0) {
-        return;
-    }
-    if (mglEnvFlagEnabled("MGL_DISABLE_MDI")) {
-        [self issueDirectBatch:batch context:glm_ctx];
         return;
     }
     if (batch->key.primitive_type == 0xFFu) {

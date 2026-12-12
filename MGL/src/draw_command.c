@@ -38,13 +38,12 @@
 
 int mglUniformVersionsEnabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *value = getenv("MGL_UNIFORM_VERSIONS");
-        /* Keep immutable replay opt-in until whole-frame measurements show a win. */
-        enabled = (value && value[0] != '\0' && strcmp(value, "0") != 0) ? 1 : 0;
-    }
-    return enabled;
+    return mglDrawOptions()->uniformVersions;
+}
+
+int mglBindNoFlushEnabled(void)
+{
+    return mglDrawOptions()->bindNoFlush;
 }
 
 struct MGLBatchArenaChunk {
@@ -579,94 +578,6 @@ static inline bool mglRangesOverlapOrTouch(uint64_t a0, uint64_t a1,
                                            uint64_t b0, uint64_t b1)
 {
     return a0 <= b1 && b0 <= a1;
-}
-
-static uint32_t mglEnvUInt32Clamped(const char *name,
-                                    uint32_t defaultValue,
-                                    uint32_t minValue,
-                                    uint32_t maxValue)
-{
-    const char *env = name ? getenv(name) : NULL;
-    if (!env || env[0] == '\0') {
-        return defaultValue;
-    }
-
-    char *end = NULL;
-    unsigned long parsed = strtoul(env, &end, 10);
-    if (end == env || parsed == 0ul) {
-        return defaultValue;
-    }
-
-    if (parsed < (unsigned long)minValue) {
-        return minValue;
-    }
-    if (parsed > (unsigned long)maxValue) {
-        return maxValue;
-    }
-    return (uint32_t)parsed;
-}
-
-static uint32_t mglRuntimeMaxDrawsPerBatch(void)
-{
-    static uint32_t s_value = 0u;
-    if (s_value == 0u) {
-        s_value = mglEnvUInt32Clamped("MGL_BATCH_MAX_DRAWS",
-                                      MGL_MAX_DRAWS_PER_BATCH,
-                                      1u,
-                                      MGL_MAX_DRAWS_PER_BATCH);
-    }
-    return s_value;
-}
-
-static uint32_t mglRuntimeMaxBatchCount(void)
-{
-    static uint32_t s_value = 0u;
-    if (s_value == 0u) {
-        s_value = mglEnvUInt32Clamped("MGL_BATCH_MAX_COUNT",
-                                      MGL_MAX_BATCHES,
-                                      1u,
-                                      MGL_MAX_BATCHES);
-    }
-    return s_value;
-}
-
-/* Exact indexed vertex-range discovery is O(indexCount). Large terrain draws
- * use a conservative whole-VBO hazard instead of rescanning every index. */
-static uint32_t mglRuntimeIndexRangeScanLimit(void)
-{
-    static uint32_t s_value = 0u;
-    if (s_value == 0u) {
-        s_value = mglEnvUInt32Clamped("MGL_INDEX_RANGE_SCAN_LIMIT",
-                                      512u,
-                                      1u,
-                                      1024u * 1024u);
-    }
-    return s_value;
-}
-
-/* Resource maps contain the buffers reflected by the active programs. Set
- * MGL_HAZARD_MAP_FASTPATH=0 to restore the conservative full binding scan. */
-static int mglHazardMapFastPathEnabled(void)
-{
-    static _Atomic int cached = -1;
-    int v = atomic_load_explicit(&cached, memory_order_acquire);
-    if (v < 0) {
-        v = mglEnvFlagEnabledDefaultOn("MGL_HAZARD_MAP_FASTPATH");
-        atomic_store_explicit(&cached, v, memory_order_release);
-    }
-    return v != 0;
-}
-
-/* MGL_BIND_NO_FLUSH: default ON; =0/false/no/off disables. Cached process-wide. */
-int mglBindNoFlushEnabled(void)
-{
-    static _Atomic int cached = -1;
-    int v = atomic_load_explicit(&cached, memory_order_acquire);
-    if (v < 0) {
-        v = mglEnvFlagEnabledDefaultOn("MGL_BIND_NO_FLUSH");
-        atomic_store_explicit(&cached, v, memory_order_release);
-    }
-    return v != 0;
 }
 
 static void mglNormalizeMutationRange(int64_t offset, int64_t size, uint64_t *start, uint64_t *end)
@@ -1259,11 +1170,9 @@ static void mglStateTextureTargetMasks(GLMContext ctx, uint16_t masks[TEXTURE_UN
 static void mglTraceTextureHazard(GLMContext ctx, int unit, uint16_t targets,
                                   int target, Texture *texture)
 {
-    static int enabled = -1;
-    static uint64_t hits;
-    if (enabled < 0) enabled = getenv("MGL_TRACE_TEXTURE_HAZARDS") != NULL;
-    if (!enabled) return;
-    uint64_t hit = ++hits;
+    if (!mglDiagnostics()->traceTextureHazards) return;
+    static _Atomic uint64_t hits;
+    uint64_t hit = atomic_fetch_add_explicit(&hits, 1, memory_order_relaxed) + 1;
     if (hit <= 32 || hit % 4096 == 0) {
         MGLCommandBuffer *cb = &ctx->draw_command_buffer;
         fprintf(stderr, "MGL TEXHAZARD hit=%llu program=%u unit=%d targets=0x%x target=%d texture=%u batches=%u commands=%u\n",
@@ -1652,11 +1561,7 @@ static bool mglBatchIsMDICompatible(const MGLDrawBatch *batch, const MGLDrawComm
     uint8_t prim_type = batch->key.primitive_type;
     if (prim_type == 0xFF) return false;
 
-    MGLDrawCommandType cmd_type = cmd->type;
-    bool cmd_uses_elements = (cmd_type != MGL_CMD_DRAW_ARRAYS &&
-                              cmd_type != MGL_CMD_DRAW_ARRAYS_INSTANCED &&
-                              cmd_type != MGL_CMD_DRAW_ARRAYS_INSTANCED_BASE_INSTANCE);
-
+    bool cmd_uses_elements = mglDrawCommandUsesElements(cmd);
     if (cmd_uses_elements != batch->uses_elements) return false;
     if (batch->uses_elements &&
         batch->command_count > 0 &&
@@ -1998,7 +1903,7 @@ static void mglTrackPendingBaseBufferReads(GLMContext ctx)
     mglVisitDrawBufferBindings(ctx, mglTrackDrawBufferBinding, &activeCount);
     /* Keep packed-buffer map dependencies in addition to their plain-uniform
      * sources. Reflection also covers stages outside these V/F maps. */
-    if (mglHazardMapFastPathEnabled() &&
+    if (mglDrawOptions()->hazardMapFastPath &&
         (ctx->state.dirty_bits & (DIRTY_PROGRAM | DIRTY_BUFFER_BASE_STATE)) == 0u) {
         activeCount += mglTrackPendingBufferMapReads(ctx, &ctx->state.vertex_buffer_map_list);
         activeCount += mglTrackPendingBufferMapReads(ctx, &ctx->state.fragment_buffer_map_list);
@@ -2151,21 +2056,6 @@ static bool mglPrepareStreamMergeCandidate(GLMContext ctx,
                                            MGLStreamMergeCandidate *out)
 {
     if (!ctx || !cmd || !out) return false;
-    {
-        /* Stream merging remains opt-in while draw-local indices and offsets
-         * are concatenated into a shared transient stream. */
-        static bool sStreamMergeEnabled = false;
-        static bool sStreamMergeChecked = false;
-        if (!sStreamMergeChecked) {
-            const char *enable = getenv("MGL_ENABLE_STREAM_MERGE");
-            const char *disable = getenv("MGL_DISABLE_STREAM_MERGE");
-            sStreamMergeEnabled =
-                (enable != NULL && enable[0] != '\0' && strcmp(enable, "0") != 0) &&
-                !(disable != NULL && disable[0] != '\0');
-            sStreamMergeChecked = true;
-        }
-        if (!sStreamMergeEnabled) return false;
-    }
     if (cmd->mode != GL_TRIANGLES || cmd->count <= 0) return false;
     if (cmd->instanceCount != 1 || cmd->baseInstance != 0) return false;
     if (ctx->state.var.polygon_mode != GL_FILL) return false;
@@ -2542,7 +2432,7 @@ static void mglTrackPendingDrawBufferReads(GLMContext ctx,
     bool scanExactElementRange =
         !uses_elements ||
         (cmd->count > 0 &&
-         (uint64_t)cmd->count <= (uint64_t)mglRuntimeIndexRangeScanLimit());
+         (uint64_t)cmd->count <= (uint64_t)mglDrawOptions()->indexRangeScanLimit);
     bool rangeKnown = uses_elements
         ? (scanExactElementRange &&
            mglCommandComputeElementVertexRange(ctx, cmd, &minVertex, &maxVertex))
@@ -2596,12 +2486,10 @@ static void mglRecordDrawCommandCore(GLMContext ctx, const MGLDrawCommand *cmd,
     mglFlushPendingDrawsBeforeFramebufferTextureWrites(ctx);
 
     MGLCommandBuffer *cb = &ctx->draw_command_buffer;
-    uint32_t maxDrawsPerBatch = mglRuntimeMaxDrawsPerBatch();
-    uint32_t maxBatchCount = mglRuntimeMaxBatchCount();
-    bool cmd_uses_elements =
-        (cmd->type != MGL_CMD_DRAW_ARRAYS &&
-         cmd->type != MGL_CMD_DRAW_ARRAYS_INSTANCED &&
-         cmd->type != MGL_CMD_DRAW_ARRAYS_INSTANCED_BASE_INSTANCE);
+    const MGLDrawOptions *options = mglDrawOptions();
+    uint32_t maxDrawsPerBatch = options->maxDrawsPerBatch;
+    uint32_t maxBatchCount = options->maxBatchCount;
+    bool cmd_uses_elements = mglDrawCommandUsesElements(cmd);
 
     MGLStateKey key;
     if (cachedKey && keyValid) {
@@ -2615,7 +2503,7 @@ static void mglRecordDrawCommandCore(GLMContext ctx, const MGLDrawCommand *cmd,
     }
 
     MGLStreamMergeCandidate streamCandidate;
-    bool can_stream_merge =
+    bool can_stream_merge = options->streamMerge &&
         mglPrepareStreamMergeCandidate(ctx, cmd, cmd_uses_elements, &streamCandidate);
     /*
      * Batch reuse is decoupled from stream-merge.  When keys match, non-

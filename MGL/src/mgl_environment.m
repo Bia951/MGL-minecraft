@@ -1,4 +1,6 @@
 #import "mgl_environment.h"
+#import "glcorearb.h"
+#import "draw_command.h"
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <libgen.h>
@@ -81,6 +83,47 @@ BOOL mglEnvFlagEnabledDefaultOn(const char *name)
     return mglReadFlag(name, YES);
 }
 
+static uint32_t drawLimit(const char *name, uint32_t fallback, uint32_t maximum)
+{
+    const char *value = getenv(name);
+    if (!value || *value < '0' || *value > '9') return fallback;
+    char *end;
+    errno = 0;
+    unsigned long n = strtoul(value, &end, 10);
+    if (errno || *end || !n) return fallback;
+    return n > maximum ? maximum : (uint32_t)n;
+}
+
+const MGLDrawOptions *mglDrawOptions(void)
+{
+    static MGLDrawOptions options;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mglLoadEnvFileNextToDylibOnce();
+        options.maxDrawsPerBatch = drawLimit("MGL_BATCH_MAX_DRAWS", MGL_MAX_DRAWS_PER_BATCH, MGL_MAX_DRAWS_PER_BATCH);
+        options.maxBatchCount = drawLimit("MGL_BATCH_MAX_COUNT", MGL_MAX_BATCHES, MGL_MAX_BATCHES);
+        options.indexRangeScanLimit = drawLimit("MGL_INDEX_RANGE_SCAN_LIMIT", 512, 1024 * 1024);
+        options.uniformVersions = mglEnvFlagEnabled("MGL_UNIFORM_VERSIONS");
+        options.bindNoFlush = mglEnvFlagEnabledDefaultOn("MGL_BIND_NO_FLUSH");
+        options.hazardMapFastPath = mglEnvFlagEnabledDefaultOn("MGL_HAZARD_MAP_FASTPATH");
+        // Keep the legacy nonempty override, including DISABLE_STREAM_MERGE=0.
+        const char *disableMerge = getenv("MGL_DISABLE_STREAM_MERGE");
+        options.streamMerge = mglEnvFlagEnabled("MGL_ENABLE_STREAM_MERGE") && !(disableMerge && *disableMerge);
+
+        // The parallel encoder remains explicitly opt-in. All dependent caches
+        // must agree with the encoder about whether it can run.
+        const char *parallel = getenv("MGL_PARALLEL_ENCODE");
+        options.parallelEncode = parallel && parallel[0] == '1';
+        options.mdi = !mglEnvFlagEnabled("MGL_DISABLE_MDI");
+        options.icbPipelines = mglEnvFlagEnabled("MGL_ENABLE_ICB_PIPELINES");
+        options.icbBatch = options.icbPipelines && mglEnvFlagEnabled("MGL_ENABLE_ICB_BATCH") &&
+                           !mglEnvFlagEnabled("MGL_DISABLE_ICB_BATCH");
+        options.reusePipelineDescriptors = mglEnvFlagEnabled("MGL_REUSE_PIPELINE_DESCRIPTORS");
+        options.sparseVertexSignature = mglEnvFlagEnabledDefaultOn("MGL_SPARSE_VERTEX_SIGNATURE");
+    });
+    return &options;
+}
+
 const MGLDiagnostics *mglDiagnostics(void)
 {
     static MGLDiagnostics options;
@@ -90,6 +133,7 @@ const MGLDiagnostics *mglDiagnostics(void)
         options.captureFrames = getenv("MGL_CAPTURE_SWAP_FRAMES") != NULL;
         options.traceEncoderFailure = getenv("MGL_TRACE_ENCODER_FAILURE") != NULL;
         options.debugStructPack = getenv("MGL_DEBUG_STRUCT_PACK") != NULL;
+        options.traceTextureHazards = getenv("MGL_TRACE_TEXTURE_HAZARDS") != NULL;
         options.verifyBufferContents = getenv("MGL_VERIFY_VBO_STALE") != NULL;
         const char *path = getenv("MGL_CAPTURE_ATTACHMENTS_DIR");
         if (path && *path) options.attachmentDirectory = strdup(path);

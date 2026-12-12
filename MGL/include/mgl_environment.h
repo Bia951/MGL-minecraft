@@ -12,6 +12,26 @@ void mglLoadEnvFileNextToDylibOnce(void);
 BOOL mglEnvFlagEnabled(const char *name);
 BOOL mglEnvFlagEnabledDefaultOn(const char *name);
 
+/* Process-wide settings shared by command recording, replay and pipeline creation.
+ * Set these before creating the first context. */
+typedef struct {
+    uint32_t maxDrawsPerBatch;
+    uint32_t maxBatchCount;
+    uint32_t indexRangeScanLimit;
+    BOOL uniformVersions;
+    BOOL bindNoFlush;
+    BOOL hazardMapFastPath;
+    BOOL streamMerge;
+    BOOL parallelEncode;
+    BOOL mdi;
+    BOOL icbPipelines;
+    BOOL icbBatch;
+    BOOL reusePipelineDescriptors;
+    BOOL sparseVertexSignature;
+} MGLDrawOptions;
+
+const MGLDrawOptions *mglDrawOptions(void);
+
 /* Diagnostic switches traditionally use presence, including a value of 0. */
 typedef struct {
     BOOL captureFrames;
@@ -20,6 +40,7 @@ typedef struct {
     BOOL traceEncoderFailure;
     BOOL debugStructPack;
     BOOL verifyBufferContents;
+    BOOL traceTextureHazards;
 } MGLDiagnostics;
 
 const MGLDiagnostics *mglDiagnostics(void);
