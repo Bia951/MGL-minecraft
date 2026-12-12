@@ -145,15 +145,29 @@ int main(void)
         "#version 460 core\n"
         "flat out int base;\n"
         "void main() {\n"
-        "  int i = gl_VertexID % 3;\n"
-        "  float dx = i == 0 ? 0.0 : (i == 1 ? 1.0 : 0.5);\n"
-        "  gl_Position = vec4((gl_InstanceID + dx) / 4.0 - 1.0, i == 2 ? 1.0 : -1.0, 0, 1);\n"
+        "  int x = gl_VertexID + 4 * gl_InstanceID;\n"
+        "  gl_Position = vec4((x + 0.5) / 4.0 - 1.0, 0, 0, 1);\n"
         "  base = 0;\n"
         "}\n");
     if (!implicit) return 2;
     glUseProgram(implicit);
-    glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, 3, 2, 4);
-    pass &= check("implicit base", 0x03, 0);
+    glDrawArraysInstancedBaseInstance(GL_POINTS, 0, 1, 2, 4);
+    pass &= check("implicit base", 0x11, 0);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_POINT);
+    glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 1, 3, 2, 4);
+    pass &= check("array polygon points", 0xee, 0);
+    glDrawElementsInstancedBaseVertexBaseInstance(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, offset, 2, -3, 4);
+    pass &= check("indexed polygon points", 0x77, 0);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDrawArraysInstancedBaseInstance(GL_LINE_LOOP, 1, 3, 2, 4);
+    pass &= check("array loop", 0xee, 0);
+    glDrawElementsInstancedBaseVertexBaseInstance(GL_LINE_LOOP, 3, GL_UNSIGNED_SHORT, offset, 2, -3, 4);
+    pass &= check("indexed loop", 0x77, 0);
+    const GLubyte bytes[] = {0, 0, 3, 4, 5};
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(bytes), bytes, GL_STATIC_DRAW);
+    glDrawElementsInstancedBaseVertexBaseInstance(GL_POINTS, 3, GL_UNSIGNED_BYTE,
+                                                  (const void *)(uintptr_t)2, 2, -3, 4);
+    pass &= check("byte index offset", 0x77, 0);
     glDeleteProgram(implicit);
 
     glDeleteVertexArrays(1, &vao);

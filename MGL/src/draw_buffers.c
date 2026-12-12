@@ -1493,8 +1493,7 @@ static void mglDrawDispatch(GLMContext ctx, const MGLDrawCommand *cmd)
                                                     cmd->instanceCount);
             break;
         case MGL_CMD_DRAW_ELEMENTS_BASE_VERTEX:
-            /* DrawRangeElementsBaseVertex also lands here (start/end ignored
-             * by Metal backend — verified at MGLRenderer.m:32670). */
+            /* DrawRangeElementsBaseVertex validates the range before dispatch. */
             ctx->mtl_funcs.mtlDrawElementsBaseVertex(ctx, cmd->mode, cmd->count, cmd->indexType,
                                                      (const void *)(uintptr_t)cmd->indexBufferOffset,
                                                      cmd->baseVertex);
@@ -1564,8 +1563,7 @@ void mglDrawElements(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, co
 
 void mglDrawRangeElements(GLMContext ctx, GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices)
 {
-    /* Range-specific validation (start/end not stored in MGLDrawCommand;
-     * Metal backend ignores them — verified at MGLRenderer.m:32670). */
+    /* Metal takes no range hint. Validate it before recording the draw. */
     if (end < start) { ERROR_RETURN(GL_INVALID_VALUE); return; }
 
     MGLDrawCommand cmd;
