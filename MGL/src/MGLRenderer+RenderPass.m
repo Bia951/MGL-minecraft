@@ -5091,14 +5091,7 @@ create_new_command_buffer:
                                                 mappedCommandBufferForStateSync:mappedCommandBufferForThisStateSync]);
 
     Program *fragmentProgram = mglResolveProgramForStageFromState(ctx, _FRAGMENT_SHADER);
-    BOOL useFragCoordParams;
-    if (_mslCacheEnabled && fragmentProgram && fragmentProgram->mslCacheValid) {
-        useFragCoordParams = (fragmentProgram->usesFragCoordParams == GL_TRUE);
-    } else {
-        const char *fragmentMSL = fragmentProgram ? fragmentProgram->spirv[_FRAGMENT_SHADER].msl_str : NULL;
-        useFragCoordParams = (fragmentMSL && strstr(fragmentMSL, kMGLFragCoordParamsMSLName));
-    }
-    if (useFragCoordParams) {
+    if (fragmentProgram && fragmentProgram->usesFragCoordParams) {
         NSUInteger passHeight = _renderPassDescriptor ? _renderPassDescriptor.renderTargetHeight : 0;
         if (passHeight == 0 && _renderPassDescriptor) {
             for (int i = 0; i < MAX_COLOR_ATTACHMENTS && passHeight == 0; i++) {

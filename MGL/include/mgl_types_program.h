@@ -298,8 +298,8 @@ typedef struct Program_t {
     GLboolean uses_vertex_id;
     GLboolean uses_primitive_id;
     /* MSL query result cache (MGL_MSL_CACHE, default ON).
-     * Vertex input locations come from SPIRV-Cross. Injected parameters
-     * are checked against the final MSL before publishing the cache. */
+     * Vertex input locations come from SPIRV-Cross. MSL patches record
+     * their parameter bindings when they modify the entry point. */
     GLboolean mslCacheValid;
     GLboolean usesFragCoordParams;   /* FS: gl_FragCoord params present?  */
     uint32_t vertexAttribUsageMask;  /* VS: bit N set => [[attribute(N)]] */

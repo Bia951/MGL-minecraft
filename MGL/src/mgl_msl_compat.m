@@ -44,13 +44,10 @@ static const BOOL kMGLMSLDiagnosticLogs = NO;
 
 /* === Shader stage queries === */
 
-bool mglStageUsesPointSizeParams(const Program *program, int stage, bool useCache)
+bool mglStageUsesPointSizeParams(const Program *program, int stage)
 {
-    if (!program || stage < 0 || stage >= _MAX_SHADER_TYPES) return false;
-    if (useCache && program->mslCacheValid)
-        return (program->pointSizeStageUsageMask & (1u << stage)) != 0;
-    const char *msl = program->spirv[stage].msl_str;
-    return msl && strstr(msl, "_mgl_point_size_params");
+    return program && stage >= 0 && stage < _MAX_SHADER_TYPES &&
+           (program->pointSizeStageUsageMask & (1u << stage)) != 0;
 }
 
 const char *mglShaderStageName(int stage)

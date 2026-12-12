@@ -364,7 +364,6 @@ NSRange mglRendererFindMSLEntryParameterClose(NSString *msl, const char *entryPo
 // constants (FragCoordParams, CullDistance*) resolve to the header's enum
 // values automatically.
 /* kMGLPointSizeParamBufferIndex, kMGLTCSStageInReplBufferIndex moved to MGLRenderer_Private.h */
-/* kMGLFragCoordParamsMSLName moved to MGLRenderer_Private.h */
 // Metal validation requires bound stage buffers to satisfy argument byte length.
 // Keep a conservative minimum for low-index base/resource slots.
 /* kMGLMinimumStageBindingSize, kMGLDefaultStageFallbackBufferSize, kMGLStageBindingStackScratchSize moved to MGLRenderer_Private.h */

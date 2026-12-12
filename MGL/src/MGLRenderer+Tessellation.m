@@ -196,7 +196,7 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                                     program:(Program *)program
                                       stage:(int)stage
 {
-    if (!computeEncoder || !mglStageUsesPointSizeParams(program, stage, _mslCacheEnabled)) return;
+    if (!computeEncoder || !mglStageUsesPointSizeParams(program, stage)) return;
     GLuint psSlot = program->spirv[stage].point_size_buffer_slot;
     if (psSlot >= kMGLMaxMetalVertexBufferCount) {
         return;

@@ -174,13 +174,36 @@ static void checkBindings(GLMContext ctx)
     STATE(vao) = NULL;
 }
 
+static void checkInjectedParams(void)
+{
+    Program *p = calloc(1, sizeof(*p));
+    assert(p);
+    MSLPatchContext patch = {.program = p, .stage = _VERTEX_SHADER};
+    char *vs = strdup("struct V { float4 pos [[position]]; };\n"
+        "vertex V main0(float user_mgl_point_size_params [[buffer(15)]]) { V out; return out; }");
+    assert(mglPatchInjectPointSizeBuiltin(&patch, &vs));
+    assert(strstr(vs, "constant float2& _mgl_point_size_params [[buffer("));
+    assert(p->spirv[_VERTEX_SHADER].point_size_buffer_slot != 15);
+    assert(p->pointSizeStageUsageMask == (1u << _VERTEX_SHADER));
+    free(vs);
+
+    patch.stage = _FRAGMENT_SHADER;
+    char *fs = strdup("fragment float4 main0(float4 gl_FragCoord [[position]]) {"
+                      "float user_mglFragCoordParams = 0; return gl_FragCoord; }");
+    assert(mglPatchFragCoordOriginFix(&patch, &fs));
+    assert(p->usesFragCoordParams && strstr(fs, "gl_FragCoord.y = _mglFragCoordParams.x"));
+    free(fs);
+    free(p);
+}
+
 static void checkReflection(GLMContext ctx)
 {
     GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER);
     GLuint program = glCreateProgram();
-    const char *frag = "#version 450 core\nout vec4 c; void main(){c=vec4(1);}";
-    glShaderSource(fs, 1, &frag, NULL);
-    glCompileShader(fs);
+    const char *frag[] = {
+        "#version 450 core\nout vec4 c; void main(){c=gl_FragCoord;}",
+        "#version 450 core\nout vec4 c; void main(){c=vec4(1);}"
+    };
     glAttachShader(program, vs);
     glAttachShader(program, fs);
     const char *sources[] = {
@@ -191,6 +214,8 @@ static void checkReflection(GLMContext ctx)
         "void main(){gl_Position=m[0]*m[1]*p+d+vec4(data[1].rot*p.xy, data[0].offset);}"
     };
     for (unsigned i = 0; i < 2; ++i) {
+        glShaderSource(fs, 1, &frag[i], NULL);
+        glCompileShader(fs);
         glShaderSource(vs, 1, &sources[i], NULL);
         glCompileShader(vs);
         glLinkProgram(program);
@@ -200,6 +225,8 @@ static void checkReflection(GLMContext ctx)
         Program *p = searchHashTable(&STATE(program_table), program);
         assert(p && p->uses_vertex_id == (i == 0) && !p->uses_primitive_id);
         assert(p->vertexAttribUsageMask == (i ? 2u : 8u));
+        assert(p->usesFragCoordParams == (i == 0));
+        assert(p->pointSizeStageUsageMask == (1u << _VERTEX_SHADER));
         if (!i) {
             p->tess_gen_spacing = GL_FRACTIONAL_EVEN;
             p->tess_gen_vertex_order = GL_CW;
@@ -272,6 +299,7 @@ int main(void)
         if (!ctx || !CppCreateMGLRendererHeadless(ctx)) return 2;
         MGLsetCurrentContext(ctx);
         checkBindings(ctx);
+        checkInjectedParams();
         checkReflection(ctx);
         checkStrideRepair(ctx);
         assert(glGetError() == GL_NO_ERROR);

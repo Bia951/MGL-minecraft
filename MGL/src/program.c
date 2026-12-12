@@ -1161,24 +1161,8 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     pptr->linked_glsl_program = (glslang_program_t *)pptr;
     pptr->dirty_bits |= DIRTY_PROGRAM;
 
-    /* These parameters are injected after SPIR-V reflection. */
-    {
-        const char *fs_msl = pptr->spirv[_FRAGMENT_SHADER].msl_str;
-        pptr->usesFragCoordParams =
-            (fs_msl && strstr(fs_msl, MGL_FRAG_COORD_PARAMS_MSL_NAME))
-                ? GL_TRUE : GL_FALSE;
-
-        uint32_t point_size_stage_mask = 0u;
-        for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++) {
-            const char *stage_msl = pptr->spirv[stage].msl_str;
-            if (stage_msl && strstr(stage_msl, "_mgl_point_size_params")) {
-                point_size_stage_mask |= (1u << stage);
-            }
-        }
-        pptr->pointSizeStageUsageMask = point_size_stage_mask;
-        pptr->mslCacheValid = GL_TRUE;
-        mglBuildResourceBindingPlan(pptr);
-    }
+    pptr->mslCacheValid = GL_TRUE;
+    mglBuildResourceBindingPlan(pptr);
 
     /* Only call mtlBindProgram if Metal functions are initialized */
     if (ctx->mtl_funcs.mtlBindProgram) {

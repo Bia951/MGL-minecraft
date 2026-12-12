@@ -32,9 +32,6 @@ static const BOOL kMGLDisableSharedEventSync = YES;
 static const BOOL kMGLVerboseFrameLoopLogs = NO;
 static const BOOL kMGLVerbosePipelineLogs = NO;
 
-/* MSL identifier constant. */
-static const char *kMGLFragCoordParamsMSLName = "_mglFragCoordParams";
-
 static inline GLfloat mglPointSizeOverride(const GLMState *state)
 {
     if (state->caps.program_point_size) return 0.0f;

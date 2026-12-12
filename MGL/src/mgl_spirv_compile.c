@@ -965,7 +965,7 @@ GLboolean mglInsertStringAt(char **pstr, const char *position, const char *inser
     *pstr = out;
     return GL_TRUE;
 }
-void applyMSLFragCoordOriginFix(int stage, char **msl_ptr)
+GLboolean applyMSLFragCoordOriginFix(int stage, char **msl_ptr)
 {
     static const char position_parameter[] = "float4 gl_FragCoord [[position]]";
     /* Build the injected parameter with the buffer slot sourced from
@@ -980,18 +980,16 @@ void applyMSLFragCoordOriginFix(int stage, char **msl_ptr)
         "\n    if (" MGL_FRAG_COORD_PARAMS_MSL_NAME ".y > 0.5) "
         "gl_FragCoord.y = " MGL_FRAG_COORD_PARAMS_MSL_NAME ".x - gl_FragCoord.y;";
 
-    if (stage != _FRAGMENT_SHADER || !msl_ptr || !*msl_ptr ||
-        strstr(*msl_ptr, MGL_FRAG_COORD_PARAMS_MSL_NAME)) {
-        return;
-    }
+    if (stage != _FRAGMENT_SHADER || !msl_ptr || !*msl_ptr) return GL_FALSE;
+    if (strstr(*msl_ptr, injected_parameter)) return GL_TRUE;
 
     const char *position = strstr(*msl_ptr, position_parameter);
     if (!position) {
-        return;
+        return GL_FALSE;
     }
 
     if (!mglInsertStringAt(msl_ptr, position, injected_parameter)) {
-        return;
+        return GL_FALSE;
     }
 
     position = strstr(*msl_ptr, position_parameter);
@@ -999,6 +997,7 @@ void applyMSLFragCoordOriginFix(int stage, char **msl_ptr)
     if (!body || !mglInsertStringAt(msl_ptr, body + 1, injected_body)) {
         fprintf(stderr, "MGL WARNING: failed to inject gl_FragCoord origin conversion\n");
     }
+    return GL_TRUE;
 }
 
 GLboolean mglFindMSLIdentifierBefore(const char *start,
@@ -1032,16 +1031,22 @@ GLboolean mglFindMSLIdentifierBefore(const char *start,
 
 GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot)
 {
-    if (!msl_ptr || !*msl_ptr || strstr(*msl_ptr, "_mgl_point_size_params")) {
-        if (out_slot) *out_slot = kMGLPointSizeBufferIndex;
-        return GL_TRUE;
-    }
+    if (!msl_ptr || !*msl_ptr) return GL_FALSE;
 
     const char *param_open = mglFindMSLEntryParameterOpen(*msl_ptr);
     const char *param_close = mglFindMSLEntryParameterClose(*msl_ptr);
     if (!param_open || !param_close || param_open >= param_close) {
         if (out_slot) *out_slot = kMGLPointSizeBufferIndex;
         return GL_FALSE;
+    }
+
+    const char *injected = strstr(param_open, "constant float2& _mgl_point_size_params [[buffer(");
+    if (injected && injected < param_close) {
+        unsigned slot;
+        if (sscanf(injected, "constant float2& _mgl_point_size_params [[buffer(%u", &slot) != 1 ||
+            slot >= kMGLMaxMetalVertexBufferCount) return GL_FALSE;
+        if (out_slot) *out_slot = slot;
+        return GL_TRUE;
     }
 
     GLboolean has_existing_params = GL_FALSE;
@@ -1143,18 +1148,18 @@ static GLboolean mglInjectMSLPointSizeConstant(char **msl_ptr)
  *
  * Point-size state uses an internal buffer when a slot is available. A
  * function constant supplies the fixed-function value for saturated stages. */
-void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
+GLboolean mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
 {
     if (spirv) spirv->point_size_buffer_slot = kMGLPointSizeBufferIndex;
     if (!msl_ptr || !*msl_ptr) {
-        return;
+        return GL_FALSE;
     }
 
     /* Only vertex-producing stages need point_size. */
     if (stage != _VERTEX_SHADER &&
         stage != _TESS_EVALUATION_SHADER &&
         stage != _GEOMETRY_SHADER) {
-        return;
+        return GL_FALSE;
     }
 
     GLboolean has_point_size = strstr(*msl_ptr, "[[point_size]]") != NULL;
@@ -1163,7 +1168,7 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
     /* Find the [[position]] qualifier in the output struct. */
     const char *pos_qualifier = strstr(*msl_ptr, "[[position]]");
     if (!pos_qualifier) {
-        return;
+        return GL_FALSE;
     }
 
     if (has_point_size) {
@@ -1172,29 +1177,29 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
                                         ps_qualifier,
                                         point_size_name,
                                         sizeof(point_size_name))) {
-            return;
+            return GL_FALSE;
         }
     } else {
         /* Find the end of the line containing [[position]] (the terminating ';'). */
         const char *stmt_end = strchr(pos_qualifier, ';');
         if (!stmt_end) {
-            return;
+            return GL_FALSE;
         }
 
         /* Insert the point_size field right after the position field. */
         static const char point_size_field[] = "\n    float mgl_injected_point_size [[point_size]];";
         if (!mglInsertStringAt(msl_ptr, stmt_end + 1, point_size_field)) {
-            return;
+            return GL_FALSE;
         }
     }
 
     GLuint slot;
     if (!mglInjectMSLPointSizeParams(msl_ptr, &slot)) {
-        return;
+        return GL_FALSE;
     }
     bool use_function_constant = slot == UINT32_MAX;
     if (use_function_constant && !mglInjectMSLPointSizeConstant(msl_ptr)) {
-        return;
+        return GL_FALSE;
     }
     if (spirv) spirv->point_size_buffer_slot = slot;
 
@@ -1203,7 +1208,7 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
     size_t return_len = strlen(return_pattern);
     size_t cursor_offset = 0;
     const char *cursor = mglFindMSLEntryParameterClose(*msl_ptr);
-    if (!cursor) return;
+    if (!cursor) return !use_function_constant;
     while ((cursor = strstr(cursor, return_pattern)) != NULL) {
         cursor_offset = (size_t)(cursor - *msl_ptr);
         char point_size_assign[256];
@@ -1231,6 +1236,7 @@ void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv)
         /* Move past the inserted text + the return pattern for the next search. */
         cursor = *msl_ptr + cursor_offset + strlen(point_size_assign) + return_len;
     }
+    return !use_function_constant;
 }
 /* SPIRV-Cross lowers GLSL image2DRect to Metal texture2d, but emits
  * imageSize(g_image_rect) as `int2(tex.get_width())` — a single-argument
@@ -3903,7 +3909,8 @@ GLboolean mglPatchLowerDoubleTypes(MSLPatchContext *ctx, char **msl_ptr)
 
 GLboolean mglPatchFragCoordOriginFix(MSLPatchContext *ctx, char **msl_ptr)
 {
-    applyMSLFragCoordOriginFix(ctx->stage, msl_ptr);
+    if (ctx->stage == _FRAGMENT_SHADER)
+        ctx->program->usesFragCoordParams = applyMSLFragCoordOriginFix(ctx->stage, msl_ptr);
     return GL_TRUE;
 }
 
@@ -3957,10 +3964,10 @@ GLboolean mglPatchInjectPointSizeBuiltin(MSLPatchContext *ctx, char **msl_ptr)
      * the GS is skipped at bind time — but injecting [[point_size]] into
      * the VS would cause GL_POINTS draws to rasterize even though the
      * (skipped) geometry shader is supposed to re-emit the vertices. */
-    if (!(stage == _VERTEX_SHADER &&
-          ptr->shader_slots[_GEOMETRY_SHADER])) {
-        mglInjectMSLPointSizeBuiltin(stage, msl_ptr, &ptr->spirv[stage]);
-    }
+    ptr->pointSizeStageUsageMask &= ~(1u << stage);
+    if (!(stage == _VERTEX_SHADER && ptr->shader_slots[_GEOMETRY_SHADER]) &&
+        mglInjectMSLPointSizeBuiltin(stage, msl_ptr, &ptr->spirv[stage]))
+        ptr->pointSizeStageUsageMask |= 1u << stage;
     return GL_TRUE;
 }
 

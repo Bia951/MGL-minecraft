@@ -1180,7 +1180,7 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
     for (NSUInteger ps = 0; ps < sizeof(pointSizeStages) / sizeof(pointSizeStages[0]); ps++) {
         int psStage = pointSizeStages[ps];
         Program *pointProgram = mglResolveProgramForStageFromState(ctx, psStage);
-        if (mglStageUsesPointSizeParams(pointProgram, psStage, _mslCacheEnabled)) {
+        if (mglStageUsesPointSizeParams(pointProgram, psStage)) {
             /* Use the exact slot selected when the MSL was generated. */
             GLuint psSlot = pointProgram->spirv[psStage].point_size_buffer_slot;
             if (psSlot >= kMGLMaxMetalVertexBufferCount) {

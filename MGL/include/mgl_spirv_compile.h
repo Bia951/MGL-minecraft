@@ -133,10 +133,12 @@ const char *mglFindMSLEntryParameterClose(const char *msl);
 
 /* ---- Group B.3: MSL Fix/Patch Functions ---- */
 
-void applyMSLFragCoordOriginFix(int stage, char **msl_ptr);
+/* Returns whether the entry point takes the injected parameter buffer. */
+GLboolean applyMSLFragCoordOriginFix(int stage, char **msl_ptr);
 #define MGL_POINT_SIZE_CONSTANT_NAME "_mgl_point_size_override"
 GLboolean mglInjectMSLPointSizeParams(char **msl_ptr, GLuint *out_slot);
-void mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv);
+/* Function-constant point size needs no parameter buffer. */
+GLboolean mglInjectMSLPointSizeBuiltin(int stage, char **msl_ptr, Spirv *spirv);
 void mglFixMSLImage2DRectImageSize(char **msl_ptr);
 void mglFixMSLTcsStageIn(char **msl_ptr);
 void mglEnsurePatchId3Param(char **msl_ptr);
