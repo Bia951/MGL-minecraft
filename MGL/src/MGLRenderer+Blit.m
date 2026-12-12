@@ -1622,20 +1622,6 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                                 count:(NSUInteger)count
 {
     if (!textures && count != 0u) return NO;
-    if (!mglEnvFlagEnabled("MGL_RT_SAMPLE_MRT")) {
-        for (NSUInteger i = 0; i < count; i++) {
-            Texture *tex = textures[i];
-            id<MTLTexture> source = tex && tex->mtl_data
-                ? (__bridge id<MTLTexture>)tex->mtl_data : nil;
-            if (![self updateGLSampledRenderTargetCopyForTexture:tex
-                                                           source:source
-                                                           reason:"sampled_copy_mrt_disabled"]) {
-                return NO;
-            }
-        }
-        return YES;
-    }
-
     if (count == 0u) return YES;
     if (count > NSUIntegerMax / sizeof(MGLSampledCopyMRTItem) ||
         count > NSUIntegerMax / (32u * sizeof(MGLSampledCopyMRTTask))) {
