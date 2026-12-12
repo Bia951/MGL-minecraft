@@ -209,7 +209,17 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                                                      GLenum *mode,
                                                      const char *label);
 
-@interface MGLRenderer (Draw)
+static inline int mglSampleFlipResourceIndex(Program *program, const SpirvResource *resource)
+{
+    if (!program || !resource) return -1;
+    Spirv *stage = &program->spirv[_FRAGMENT_SHADER];
+    for (GLuint i = 0; i < stage->sample_flip_resource_count && i < 64u; i++) {
+        if (stage->sample_flip_resources[i].resource_id == resource->_id) return (int)i;
+    }
+    return -1;
+}
+
+@interface MGLRenderer (TextureBindings)
 - (bool)bindTexturesToCurrentRenderEncoder;
 @end
 
@@ -331,6 +341,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
                              reason:(NSString *)reason
                                 hit:(uint64_t)hit;
 - (bool)processBuffer:(Buffer *)ptr;
+- (bool)mapGLBuffersToMTLBufferMap:(BufferMapList *)bufferMap stage:(int)stage;
+@end
+
+@interface MGLRenderer (Tessellation)
 - (bool)dispatchTessControlShader:(GLMContext)glm_ctx
                           program:(Program *)tcsProgram
                             first:(GLint)first
