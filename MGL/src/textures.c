@@ -5591,9 +5591,7 @@ void mglGetTexImage(GLMContext ctx, GLenum target, GLint level, GLenum format, G
     }
 
     bool render_target_needs_readback =
-        (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
-        tex->metal_data_authoritative ||
-        lvl->metal_data_authoritative;
+        mglTextureLevelNeedsGPUReadback(tex, lvl);
 
     if (!render_target_needs_readback &&
         mglCopyTextureLevelToPackBuffer(lvl, tex->internalformat, width, height, depth, format, type, &pack_layout, pixels, ctx->state.pack.swap_bytes == GL_TRUE)) {
@@ -5751,8 +5749,7 @@ void mglGetTextureImage(GLMContext ctx, GLuint texture, GLint level, GLenum form
     }
 
     bool needs_gpu_readback =
-        (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
-        tex->metal_data_authoritative || lvl->metal_data_authoritative;
+        mglTextureLevelNeedsGPUReadback(tex, lvl);
     if (!needs_gpu_readback &&
         mglCopyTextureLevelToPackBuffer(lvl, tex->internalformat, width, height, 1, format, type, &pack_layout, pixels, ctx->state.pack.swap_bytes == GL_TRUE)) {
         return;
@@ -5891,8 +5888,7 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
 
     mglFlushPendingDrawsForTexture(ctx, tex);
     bool needs_gpu_readback =
-        (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
-        tex->metal_data_authoritative || lvl->metal_data_authoritative;
+        mglTextureLevelNeedsGPUReadback(tex, lvl);
     if (!needs_gpu_readback && mglCopyTextureSubRectToPackBuffer(lvl,
                                           tex->internalformat,
                                           xoffset,

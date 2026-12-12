@@ -26,11 +26,6 @@
 
 #import "MGLRenderer_Private.h"
 
-/* === Texture upload diagnostic constants === */
-static const BOOL kMGLSynchronizeTextureUploads = NO;
-static const NSTimeInterval kMGLTextureUploadWaitTimeoutSeconds = 0.25;
-static const BOOL kMGLUseDedicatedTextureUploadCommandBuffer = NO;
-
 /* === C functions defined in MGLRenderer.m, used by MGLRenderer+Texture.m === */
 void mglMetalCopyRows(const uint8_t *src,
                       NSUInteger srcBytesPerRow,
@@ -43,7 +38,7 @@ void mglMetalCopyRows(const uint8_t *src,
 @interface MGLRenderer ()
 
 // === Texture upload ===
-- (bool)copyTextureUploadWithDedicatedCommandBuffer:(id<MTLBuffer>)sourceBuffer
+- (bool)encodeOrderedTextureUpload:(id<MTLBuffer>)sourceBuffer
                                         sourceOffset:(NSUInteger)sourceOffset
                                    sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
                                  sourceBytesPerImage:(NSUInteger)sourceBytesPerImage

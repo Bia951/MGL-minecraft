@@ -47,6 +47,111 @@ static int check_partial_framebuffer_copy(GLuint fbo)
     return failed;
 }
 
+static GLuint link_compute(const char *source)
+{
+    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    glShaderSource(shader, 1, &source, NULL);
+    glCompileShader(shader);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        char log[2048] = {0};
+        glGetShaderInfoLog(shader, sizeof(log), NULL, log);
+        fprintf(stderr, "compute shader compile failed: %s\n", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, shader);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[2048] = {0};
+        glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        fprintf(stderr, "compute program link failed: %s\n", log);
+        glDeleteProgram(program);
+        program = 0;
+    }
+    glDeleteShader(shader);
+    return program;
+}
+
+static int check_cube_array_mip_gpu_copy(void)
+{
+    /* Write one mip and face in cube 1 on the GPU, then copy it into a
+     * different cube/face. The destination copy is deliberately smaller than
+     * the mip so surrounding texels must retain their CPU-uploaded value. */
+    const char *computeSource =
+        "#version 450 core\n"
+        "layout(local_size_x=1, local_size_y=1) in;\n"
+        "layout(rgba8, binding=0) uniform writeonly image2D targetImage;\n"
+        "void main() { ivec2 p=ivec2(gl_GlobalInvocationID.xy);\n"
+        "  if (p.x >= 1 && p.x < 3 && p.y >= 1 && p.y < 3)\n"
+        "    imageStore(targetImage,p,vec4(0.8,0.4,0.2,1.0)); }\n";
+    GLuint program = link_compute(computeSource);
+    if (!program) return 1;
+
+    GLuint textures[2];
+    glCreateTextures(GL_TEXTURE_CUBE_MAP_ARRAY, 2, textures);
+    for (int t = 0; t < 2; ++t)
+        glTextureStorage3D(textures[t], 2, GL_RGBA8, 8, 8, 12);
+
+    GLubyte initial[4 * 4 * 12 * 4];
+    memset(initial, 23, sizeof(initial));
+    memset(initial + 7 * 64, 29, 64);
+    glTextureSubImage3D(textures[0], 1, 0, 0, 0, 4, 4, 12,
+                        GL_RGBA, GL_UNSIGNED_BYTE, initial);
+    memset(initial, 17, sizeof(initial));
+    glTextureSubImage3D(textures[1], 1, 0, 0, 0, 4, 4, 12,
+                        GL_RGBA, GL_UNSIGNED_BYTE, initial);
+
+    GLubyte pixels[4 * 4 * 4] = {0};
+    glCopyImageSubData(textures[0], GL_TEXTURE_CUBE_MAP_ARRAY, 1, 0, 0, 7,
+                       textures[1], GL_TEXTURE_CUBE_MAP_ARRAY, 1, 0, 0, 8, 4, 4, 1);
+    glGetTextureSubImage(textures[1], 1, 0, 0, 8, 4, 4, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+    int failed = glGetError() != GL_NO_ERROR;
+    for (size_t i = 0; i < sizeof(pixels); ++i) failed |= pixels[i] != 29;
+    fprintf(stderr, "[%s] cube-array CPU copy layer 7 to 8\n", failed ? "FAIL" : "PASS");
+
+    glUseProgram(program);
+    glBindImageTexture(0, textures[0], 1, GL_FALSE, 7, GL_WRITE_ONLY, GL_RGBA8);
+    glDispatchCompute(4, 4, 1);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glCopyImageSubData(textures[0], GL_TEXTURE_CUBE_MAP_ARRAY, 1, 1, 1, 7,
+                       textures[1], GL_TEXTURE_CUBE_MAP_ARRAY, 1, 0, 0, 1,
+                       2, 2, 1);
+
+    memset(pixels, 0, sizeof(pixels));
+    glGetTextureSubImage(textures[1], 1, 0, 0, 1, 4, 4, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+    failed |= glGetError() != GL_NO_ERROR;
+    const GLubyte changed[4] = {204, 102, 51, 255};
+    const GLubyte untouched[4] = {17, 17, 17, 17};
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const GLubyte *expected = (x < 2 && y < 2) ? changed : untouched;
+            const GLubyte *pixel = &pixels[(y * 4 + x) * 4];
+            if (memcmp(pixel, expected, 4)) {
+                if (!failed) fprintf(stderr, "cube (%d,%d) got %u,%u,%u,%u expected red %u\n",
+                    x, y, pixel[0], pixel[1], pixel[2], pixel[3], expected[0]);
+                failed = 1;
+            }
+        }
+    }
+    glGetTextureSubImage(textures[1], 1, 0, 0, 8, 4, 4, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+    for (size_t i = 0; i < sizeof(pixels); ++i) failed |= pixels[i] != 29;
+    failed |= glGetError() != GL_NO_ERROR;
+    fprintf(stderr, "[%s] cube-array cross-cube mip imageStore copy preserves outside region\n",
+            failed ? "FAIL" : "PASS");
+    glUseProgram(0);
+    glDeleteProgram(program);
+    glDeleteTextures(2, textures);
+    return failed;
+}
+
 int main(void) {
     GLMContext ctx=createGLMContext(GL_BGRA,GL_UNSIGNED_INT_8_8_8_8_REV,GL_DEPTH_COMPONENT,GL_FLOAT,0,0);
     if(!ctx || !CppCreateMGLRendererHeadless(ctx)) return 1;
@@ -70,6 +175,7 @@ int main(void) {
     glGetTextureImage(textures[0],1,GL_RGBA,GL_UNSIGNED_BYTE,16,pixels);
     check_pixels("derived mip after GPU generation",pixels,4);
     failures += check_partial_framebuffer_copy(fbo);
+    failures += check_cube_array_mip_gpu_copy();
     glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, textures[0], 0);
     /* Resize sequence: delete an attached color texture, then replace depth
      * before attaching the replacement color texture. */

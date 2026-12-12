@@ -348,9 +348,6 @@ NSRange mglRendererFindMSLEntryParameterClose(NSString *msl, const char *entryPo
 // kMGLDiagnosticStateLogs moved to MGLRenderer_Private.h
 // kMGLSwapPresentDiagnostics moved to MGLRenderer_Private.h
 // kMGLDrawSubmitDiagnostics moved to MGLRenderer_Private.h
-// kMGLSynchronizeTextureUploads moved to MGLRenderer_Private.h
-// kMGLTextureUploadWaitTimeoutSeconds moved to MGLRenderer_Private.h
-// kMGLUseDedicatedTextureUploadCommandBuffer moved to MGLRenderer_Private.h
 // Keep vertex attribute buffers in a dedicated high slot range so they do not collide
 // with UBO/SSBO bindings that are expected at low indices.
 // NOTE: This is the Metal buffer index where vertex attrib buffers start, NOT the
@@ -7752,28 +7749,13 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
 /* ensureWritableCommandBufferLocked: moved to MGLRenderer+RenderPass.m */
 
 /*
- * copyTextureUploadWithDedicatedCommandBuffer:... — texture upload blit path
- *
- * Texture upload is a GL command and must preserve call ordering with draws on the
- * same context; an independent CB must not leapfrog an uncommitted render CB
- * (otherwise the upload may complete before an already-encoded draw, breaking GL implicit ordering).
- *
- * Default mode (!kMGLUseDedicatedTextureUploadCommandBuffer): endRenderEncoding closes the open
- *   render encoder, then encodes the blit (copyFromBuffer:toTexture:) on the current CB, ensuring
- *   GPU-side ordering between the upload and draws within the same CB.
- * Dedicated mode (kMGLUseDedicatedTextureUploadCommandBuffer): encodes the blit on an independent CB,
- *   optionally using addCompletedHandler + semaphore for synchronous wait; this mode is only enabled
- *   when asynchronous upload is genuinely required.
- */
-
-/*
  * uploadTextureSliceViaBlit:... — single-slice texture upload dispatch
  *
  * Selects the upload path based on Metal texture type:
  *   - 1D / 1DArray: low frequency, uses replaceRegion (see the 1D branch comment below).
  *   - 3D: uses replaceRegion to avoid the AGX driver's copyFromBuffer slice OOB assertion (see the 3D branch comment below).
  *   - 2D / Array / Cube: must not use replaceRegion (unsafe when sampled by an in-flight CB); must take the blit
- *     path (allocates uploadBuffer below and calls copyTextureUploadWithDedicatedCommandBuffer),
+ *     path (allocates uploadBuffer below and calls encodeOrderedTextureUpload),
  *     relying on GPU-side CB ordering to guarantee visibility ordering between upload and sampling.
  * A replaceRegion failure for 1D/3D falls back to the blit path.
  */
@@ -8195,13 +8177,25 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
             RETURN_FALSE_ON_FAILURE([self copyComputeImageFromTexture:staging level:0u
                 toTexture:destination level:binding->level]);
         }
-        object->metal_data_authoritative = GL_TRUE;
-        if (object->faces[0].levels && binding->level < object->num_levels) {
-            object->faces[0].levels[binding->level].metal_data_authoritative = GL_TRUE;
-        }
+        mglMarkImageUnitWritten(binding);
         if (object->is_render_target) mglInvalidateSampledCopiesForTextureLevel(object, binding->level);
     }
     return true;
+}
+
+// A non-layered image binding selects one face or array slice, even at mip 0.
+static id<MTLTexture> mglComputeImageView(id<MTLTexture> texture, const ImageUnit *binding)
+{
+    MTLTextureType type = texture.textureType;
+    BOOL cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
+    BOOL single = !binding->layered && (cube || type == MTLTextureType2DArray);
+    if (!single && !binding->level) return texture;
+    NSUInteger slices = texture.arrayLength * (cube ? 6u : 1u);
+    if (binding->level >= texture.mipmapLevelCount ||
+        (single && (NSUInteger)binding->layer >= slices)) return nil;
+    return [texture newTextureViewWithPixelFormat:texture.pixelFormat
+        textureType:single ? MTLTextureType2D : type levels:NSMakeRange(binding->level, 1)
+        slices:single ? NSMakeRange(binding->layer, 1) : NSMakeRange(0, slices)];
 }
 
 - (bool)bindTexturesToComputeEncoder:(id<MTLComputeCommandEncoder>)computeCommandEncoder
@@ -8327,26 +8321,9 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
                         continue;
                     }
 
-                    /* For storage images bound to a non-zero mipmap level, create
-                     * a level-specific texture view so imageSize() returns the
-                     * dimensions at the bound level (matches the fragment-stage
-                     * path).  Sampled textures are not affected. */
                     if (gl_texture_type == _IMAGE_TEXTURE && !images[glUnit]) {
-                        GLuint imgLevel = STATE(image_units[glUnit].level);
-                        if (imgLevel > 0u) {
-                            NSUInteger sliceCount = texture.arrayLength;
-                            if (texture.textureType == MTLTextureTypeCube ||
-                                texture.textureType == MTLTextureTypeCubeArray) {
-                                sliceCount = texture.arrayLength * 6u;
-                            }
-                            id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
-                                                                                   textureType:texture.textureType
-                                                                                        levels:NSMakeRange(imgLevel, 1)
-                                                                                        slices:NSMakeRange(0, sliceCount)];
-                            if (levelView) {
-                                texture = levelView;
-                            }
-                        }
+                        texture = mglComputeImageView(texture, &STATE(image_units[glUnit]));
+                        if (!texture) return false;
                     }
 
                     id<MTLSamplerState> sampler;
@@ -8500,22 +8477,9 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
 
                 id<MTLTexture> texture = images[glUnit] ?: (__bridge id<MTLTexture>)ptr->mtl_data;
 
-                /* For storage images bound to a non-zero mipmap level, create
-                 * a level-specific texture view (matches element 0 path). */
-                GLuint imgLevel = STATE(image_units[glUnit].level);
-                if (imgLevel > 0u && !images[glUnit]) {
-                    NSUInteger sliceCount = texture.arrayLength;
-                    if (texture.textureType == MTLTextureTypeCube ||
-                        texture.textureType == MTLTextureTypeCubeArray) {
-                        sliceCount = texture.arrayLength * 6u;
-                    }
-                    id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
-                                                                           textureType:texture.textureType
-                                                                                levels:NSMakeRange(imgLevel, 1)
-                                                                                slices:NSMakeRange(0, sliceCount)];
-                    if (levelView) {
-                        texture = levelView;
-                    }
+                if (!images[glUnit]) {
+                    texture = mglComputeImageView(texture, &STATE(image_units[glUnit]));
+                    if (!texture) return false;
                 }
 
                 [computeCommandEncoder setTexture:texture atIndex:metalSlot];

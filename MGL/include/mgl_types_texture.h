@@ -198,6 +198,37 @@ typedef struct Texture_t {
     char debug_label[128];
 } Texture;
 
+static inline TextureLevel *mglTextureLevelForFace(Texture *tex, GLuint face, GLuint level)
+{
+    if (!tex || face >= _CUBE_MAP_MAX_FACE || level >= tex->num_levels ||
+        level >= tex->mipmap_levels || !tex->faces[face].levels) {
+        return NULL;
+    }
+    return &tex->faces[face].levels[level];
+}
+
+static inline GLboolean mglTextureLevelNeedsGPUReadback(const Texture *tex, const TextureLevel *level)
+{
+    return (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
+        tex->metal_data_authoritative || (level && level->metal_data_authoritative);
+}
+
+/* A non-cube texture keeps all its layers in the same level record. */
+static inline void mglMarkTextureGPUWritten(Texture *tex, GLuint level,
+                                           GLuint firstLayer, GLuint layerCount)
+{
+    if (!tex || !layerCount) return;
+    if (tex->target != GL_TEXTURE_CUBE_MAP) {
+        firstLayer = 0;
+        layerCount = 1;
+    }
+    if (firstLayer >= _CUBE_MAP_MAX_FACE) return;
+    for (GLuint i = 0; i < layerCount && i < _CUBE_MAP_MAX_FACE - firstLayer; ++i) {
+        TextureLevel *image = mglTextureLevelForFace(tex, firstLayer + i, level);
+        if (image) image->metal_data_authoritative = GL_TRUE;
+    }
+}
+
 typedef struct TextureUnit_t {
     Texture *textures[_MAX_TEXTURE_TYPES];
 } TextureUnit;
@@ -214,6 +245,14 @@ typedef struct ImageUnit_t {
     GLenum internalformat;
     Texture *tex;
 } ImageUnit;
+
+static inline void mglMarkImageUnitWritten(const ImageUnit *binding)
+{
+    if (!binding->tex || binding->access == GL_READ_ONLY) return;
+    mglMarkTextureGPUWritten(binding->tex, binding->level,
+        binding->layered ? 0u : (GLuint)binding->layer,
+        binding->layered ? _CUBE_MAP_MAX_FACE : 1u);
+}
 
 typedef struct ProxyTextureQueryState_t {
     GLint width;

@@ -6,7 +6,7 @@
 
 @implementation MGLRenderer (Texture)
 
-- (bool)copyTextureUploadWithDedicatedCommandBuffer:(id<MTLBuffer>)sourceBuffer
+- (bool)encodeOrderedTextureUpload:(id<MTLBuffer>)sourceBuffer
                                         sourceOffset:(NSUInteger)sourceOffset
                                    sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
                                  sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
@@ -17,135 +17,32 @@
                                     destinationOrigin:(MTLOrigin)destinationOrigin
                                                reason:(const char *)reason
 {
-    if (!sourceBuffer || !texture || !_commandQueue) {
-        NSLog(@"MGL ERROR: dedicated texture upload prerequisites missing (source=%p texture=%p queue=%p)",
-              sourceBuffer, texture, _commandQueue);
-        return false;
-    }
+    if (!sourceBuffer || !texture) return false;
+    // Keep uploads ordered with previously encoded draws on the same GL context.
+    [self endRenderEncoding];
+    if (![self ensureWritableCommandBuffer:reason ?: "texture_upload"]) return false;
 
-    if (!kMGLUseDedicatedTextureUploadCommandBuffer) {
-        /*
-         * Texture uploads are GL commands and must stay ordered with draws in the
-         * same context.  Committing a standalone upload command buffer here can
-         * leapfrog an open render command buffer, so encode the blit into the
-         * current command buffer after closing the active render encoder.
-         */
-        [self endRenderEncoding];
-
-        if (![self ensureWritableCommandBuffer:reason ? reason : "texture_upload"]) {
-            NSLog(@"MGL ERROR: failed to obtain current command buffer for %s",
-                  reason ? reason : "texture_upload");
-            return false;
-        }
-
-        id<MTLBlitCommandEncoder> blitEncoder = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
-        if (!blitEncoder) {
-            NSLog(@"MGL ERROR: failed to create ordered upload blit encoder for %s",
-                  reason ? reason : "texture_upload");
-            [self recordGPUError];
-            return false;
-        }
-
-        @try {
-            [blitEncoder copyFromBuffer:sourceBuffer
-                           sourceOffset:sourceOffset
-                       sourceBytesPerRow:sourceBytesPerRow
-                     sourceBytesPerImage:sourceBytesPerImage
-                              sourceSize:sourceSize
-                               toTexture:texture
-                        destinationSlice:destinationSlice
-                        destinationLevel:destinationLevel
-                       destinationOrigin:destinationOrigin];
-            [blitEncoder endEncoding];
-        } @catch (NSException *exception) {
-            NSLog(@"MGL ERROR: ordered upload encode failed (%s): %@",
-                  reason ? reason : "texture_upload", exception.reason);
-            @try {
-                [blitEncoder endEncoding];
-            } @catch (NSException *endException) {
-                NSLog(@"MGL WARNING: ordered upload endEncoding failed (%s): %@",
-                      reason ? reason : "texture_upload", endException.reason);
-            }
-            [self recordGPUError];
-            return false;
-        }
-
-        return true;
-    }
-
-    id<MTLCommandBuffer> uploadCB = [_commandQueue commandBuffer];
-    if (!uploadCB) {
-        NSLog(@"MGL ERROR: failed to create dedicated upload command buffer for %s",
-              reason ? reason : "texture_upload");
-        [self recordGPUError];
-        return false;
-    }
-
-    if (reason) {
-        uploadCB.label = [NSString stringWithFormat:@"MGL.%s", reason];
-    } else {
-        uploadCB.label = @"MGL.texture_upload";
-    }
-
-    id<MTLBlitCommandEncoder> blitEncoder = mglProfileBlit(uploadCB, __func__, __LINE__);
-    if (!blitEncoder) {
-        NSLog(@"MGL ERROR: failed to create dedicated upload blit encoder for %s",
-              reason ? reason : "texture_upload");
-        [self recordGPUError];
-        return false;
-    }
-
+    BOOL array = texture.textureType == MTLTextureTypeCubeArray ||
+                 texture.textureType == MTLTextureType2DArray;
+    NSUInteger slices = array ? sourceSize.depth : 1;
+    if (array) sourceSize.depth = 1;
+    id<MTLBlitCommandEncoder> encoder = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
+    if (!encoder) return false;
     @try {
-        [blitEncoder copyFromBuffer:sourceBuffer
-                       sourceOffset:sourceOffset
-                   sourceBytesPerRow:sourceBytesPerRow
-                 sourceBytesPerImage:sourceBytesPerImage
-                          sourceSize:sourceSize
-                           toTexture:texture
-                    destinationSlice:destinationSlice
-                    destinationLevel:destinationLevel
-                   destinationOrigin:destinationOrigin];
-        [blitEncoder endEncoding];
+        for (NSUInteger i = 0; i < slices; ++i) {
+            [encoder copyFromBuffer:sourceBuffer sourceOffset:sourceOffset + i * sourceBytesPerImage
+                sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+                sourceSize:sourceSize toTexture:texture destinationSlice:destinationSlice + i
+                destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
+        }
     } @catch (NSException *exception) {
-        NSLog(@"MGL ERROR: dedicated upload encode failed (%s): %@",
-              reason ? reason : "texture_upload", exception.reason);
-        [blitEncoder endEncoding];
+        NSLog(@"MGL ERROR: texture upload failed (%s): %@", reason ?: "texture_upload", exception.reason);
         [self recordGPUError];
         return false;
+    } @finally {
+        [encoder endEncoding];
     }
-
-    dispatch_semaphore_t completionSemaphore = kMGLSynchronizeTextureUploads
-        ? dispatch_semaphore_create(0)
-        : NULL;
-    __weak typeof(self) weakSelf = self;
-    [uploadCB addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        if (cb.error) {
-            NSLog(@"MGL ERROR: dedicated upload command buffer failed (%s): %@",
-                  reason ? reason : "texture_upload", cb.error);
-            [weakSelf recordGPUError];
-        }
-
-        if (completionSemaphore) {
-            dispatch_semaphore_signal(completionSemaphore);
-        }
-    }];
-
-    [uploadCB commit];
-
-    if (!kMGLSynchronizeTextureUploads) {
-        // Keep uploads ordered on the same queue but avoid stalling the render thread.
-        return true;
-    }
-
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW,
-                                             (int64_t)(kMGLTextureUploadWaitTimeoutSeconds * NSEC_PER_SEC));
-    if (dispatch_semaphore_wait(completionSemaphore, deadline) != 0) {
-        NSLog(@"MGL WARNING: dedicated upload wait timed out (%s), continuing asynchronously",
-              reason ? reason : "texture_upload");
-        return true;
-    }
-
-    return uploadCB.error == nil;
+    return true;
 }
 
 - (bool)uploadTextureSliceViaBlit:(id<MTLTexture>)texture
@@ -301,17 +198,7 @@
         }
     }
 
-    /* 2D / 2DArray / Cube texture upload via blit path (dedicated CB + completion handler):
-     * - replaceRegion must not be used: when the texture is being sampled by an in-flight
-     *   command buffer, replaceRegion's CPU direct writes are not subject to GPU-side
-     *   ordering constraints, causing data races with in-flight sampling draws (this
-     *   previously caused Minecraft GUI item rendering corruption);
-     * - The blit path is required to guarantee GPU-side ordering: copyTextureUploadWithDedicatedCommandBuffer
-     *   calls endRenderEncoding to close the current render encoder, and encodes
-     *   copyFromBuffer:toTexture: on a dedicated CB, with the Metal command queue
-     *   guaranteeing submission order relative to existing render CBs;
-     * - The 1D/3D branches do not hit this precondition (low-frequency or driver bug
-     *   workaround) and have already returned earlier. */
+    // Queue writes after in-flight draws that may still sample this texture.
     if (copyDepth > 0 && safeBytesPerImage > (NSUIntegerMax / copyDepth)) {
         NSLog(@"MGL WARNING: Rejecting texture upload with overflowing buffer size: bpi=%lu depth=%lu",
               (unsigned long)safeBytesPerImage,
@@ -332,7 +219,7 @@
         return false;
     }
 
-    bool uploaded = [self copyTextureUploadWithDedicatedCommandBuffer:uploadBuffer
+    bool uploaded = [self encodeOrderedTextureUpload:uploadBuffer
                                                          sourceOffset:0
                                                     sourceBytesPerRow:bytesPerRow
                                                   sourceBytesPerImage:safeBytesPerImage
@@ -2244,51 +2131,26 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     }
 
     MTLTextureType textureType = texture.textureType;
-    NSUInteger destinationSlice = 0;
-    MTLOrigin destinationOrigin = MTLOriginMake(xoffset, yoffset, 0);
-    NSUInteger copyDepth = 1;
-
-    if (textureType == MTLTextureType3D) {
-        destinationSlice = 0;
-        destinationOrigin = MTLOriginMake(xoffset, yoffset, zoffset);
-        copyDepth = MAX(depth, (NSUInteger)1);
-    } else if (textureType == MTLTextureTypeCube ||
-               textureType == MTLTextureTypeCubeArray ||
-               textureType == MTLTextureType2DArray ||
-               textureType == MTLTextureType1DArray ||
-               textureType == MTLTextureType2DMultisampleArray) {
-        destinationSlice = slice;
-        destinationOrigin = MTLOriginMake(xoffset, yoffset, 0);
-        copyDepth = 1;
-    }
-
-    NSUInteger copyHeight = (textureType == MTLTextureType1DArray ||
-                             tex->target == GL_TEXTURE_1D_ARRAY)
-        ? 1UL
-        : MAX(height, (NSUInteger)1);
-    NSUInteger expectedBytesPerImage = sourceBytesPerRow * copyHeight;
-    NSUInteger copyBytesPerImage = sourceBytesPerImage;
-    if (textureType == MTLTextureTypeCube ||
-        textureType == MTLTextureTypeCubeArray ||
-        textureType == MTLTextureType2DArray ||
-        textureType == MTLTextureType1DArray ||
-        textureType == MTLTextureType2DMultisampleArray) {
-        copyBytesPerImage = expectedBytesPerImage;
-    } else if (textureType == MTLTextureType3D) {
-        if (copyBytesPerImage < expectedBytesPerImage) {
-            copyBytesPerImage = expectedBytesPerImage;
-        }
-    } else {
-        copyBytesPerImage = expectedBytesPerImage;
-    }
-
+    BOOL volume = textureType == MTLTextureType3D;
+    BOOL array = textureType == MTLTextureTypeCubeArray || textureType == MTLTextureType2DArray;
+    NSUInteger destinationSlice = array ? zoffset : (volume ? 0 : slice);
+    MTLOrigin destinationOrigin = MTLOriginMake(xoffset, yoffset, volume ? zoffset : 0);
+    NSUInteger copyDepth = (array || volume) ? MAX(depth, 1UL) : 1;
+    NSUInteger copyHeight = textureType == MTLTextureType1DArray ||
+                            tex->target == GL_TEXTURE_1D_ARRAY ? 1 : height;
+    NSUInteger rows = mglMetalUploadRowsForPixelFormat(texture.pixelFormat, copyHeight);
+    if (!rows || sourceBytesPerRow > NSUIntegerMax / rows) return false;
+    NSUInteger expectedBytesPerImage = sourceBytesPerRow * rows;
+    NSUInteger copyBytesPerImage = (array || volume) ? MAX(sourceBytesPerImage, expectedBytesPerImage)
+                                                    : expectedBytesPerImage;
     NSUInteger maxDestinationSlices = texture.arrayLength;
-    if (textureType == MTLTextureTypeCube) {
-        maxDestinationSlices = 6UL;
-    } else if (textureType == MTLTextureTypeCubeArray) {
-        maxDestinationSlices = texture.arrayLength * 6UL;
+    if (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray)
+        maxDestinationSlices *= 6;
+    if (array) {
+        if (destinationSlice >= maxDestinationSlices || copyDepth > maxDestinationSlices - destinationSlice ||
+            sourceOffset >= buffer.length ||
+            copyDepth - 1 > (buffer.length - sourceOffset - 1) / copyBytesPerImage) return false;
     }
-
     if (level >= texture.mipmapLevelCount ||
         destinationSlice >= maxDestinationSlices ||
         destinationOrigin.x > texture.width ||
@@ -2311,7 +2173,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
         return false;
     }
 
-    bool uploaded = [self copyTextureUploadWithDedicatedCommandBuffer:buffer
+    bool uploaded = [self encodeOrderedTextureUpload:buffer
                                                 sourceOffset:sourceOffset
                                            sourceBytesPerRow:sourceBytesPerRow
                                          sourceBytesPerImage:copyBytesPerImage
@@ -3357,7 +3219,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
 
                                     } else {
 
-                                        BOOL uploaded = [self copyTextureUploadWithDedicatedCommandBuffer:tempBuffer
+                                        BOOL uploaded = [self encodeOrderedTextureUpload:tempBuffer
 
                                                                                               sourceOffset:0
 

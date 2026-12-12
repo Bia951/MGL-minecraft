@@ -2094,6 +2094,25 @@ static bool mglCopyImageCompressedBlockDims(GLenum internalformat, GLuint *bw, G
 	}
 }
 
+static bool mglCopyRegionFits(const Texture *tex, GLenum target, GLint level,
+                              GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d)
+{
+    if (level < 0 || level >= 32 || x < 0 || y < 0 || z < 0) return false;
+    GLuint width = MAX(1u, tex->width >> level);
+    GLuint height = MAX(1u, tex->height >> level);
+    GLuint layers = 1;
+    switch (target) {
+        case GL_TEXTURE_1D_ARRAY: layers = tex->height; height = 1; break;
+        case GL_TEXTURE_1D: height = 1; break;
+        case GL_TEXTURE_3D: layers = MAX(1u, tex->depth >> level); break;
+        case GL_TEXTURE_CUBE_MAP: layers = 6; break;
+        case GL_TEXTURE_CUBE_MAP_ARRAY:
+        case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+        case GL_TEXTURE_2D_ARRAY: layers = tex->depth; break;
+    }
+    return (uint64_t)x + w <= width && (uint64_t)y + h <= height && (uint64_t)z + d <= layers;
+}
+
 void mglCopyImageSubData(GLMContext ctx, GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth)
 {
 	/* Validate target enums first — invalid targets produce GL_INVALID_ENUM. */
@@ -2160,89 +2179,10 @@ void mglCopyImageSubData(GLMContext ctx, GLuint srcName, GLenum srcTarget, GLint
 		}
 	}
 
-	/* Validate source region is within bounds.
-	 *
-	 * For array textures (GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY),
-	 * the array size dimension must NOT be scaled by mip level — only
-	 * the spatial dimensions (width, and for 2D arrays, height) are
-	 * halved at each level.  MGL stores the 1D-array size in height
-	 * and the 2D-array size in depth. */
-	{
-		GLuint src_w = srcTex->width;
-		GLuint src_h = srcTex->height;
-		GLuint src_d = srcTex->depth;
-		bool src_is_2d_array = (srcTarget == GL_TEXTURE_2D_ARRAY);
-		bool src_is_1d_array = (srcTarget == GL_TEXTURE_1D_ARRAY);
-		if (srcLevel > 0) {
-			src_w >>= srcLevel;
-			if (!src_is_1d_array)
-				src_h >>= srcLevel;
-			if (!src_is_2d_array)
-				src_d >>= srcLevel;
-			if (src_w == 0) src_w = 1;
-			if (src_h == 0) src_h = 1;
-			if (src_d == 0) src_d = 1;
-		}
-		if (srcTarget == GL_TEXTURE_CUBE_MAP) {
-			src_d = 6;
-		}
-		if (srcTarget == GL_RENDERBUFFER) {
-			src_d = 1;
-		}
-		/* For 1D array textures, MGL stores the array size in height.
-		 * CopyImageSubData interprets srcY as the texel y coordinate
-		 * (must be 0 for 1D) and srcZ as the layer index. */
-		if (src_is_1d_array) {
-			src_d = src_h;
-			src_h = 1;
-		}
-		if (srcTarget == GL_TEXTURE_1D) {
-			src_h = 1;
-		}
-		if ((GLint)src_w < srcX + srcWidth ||
-		    (GLint)src_h < srcY + srcHeight ||
-		    (GLint)src_d < srcZ + srcDepth) {
-			ERROR_RETURN(GL_INVALID_VALUE);
-			return;
-		}
-	}
-
-	/* Validate destination region is within bounds */
-	{
-		GLuint dst_w = dstTex->width;
-		GLuint dst_h = dstTex->height;
-		GLuint dst_d = dstTex->depth;
-		bool dst_is_2d_array = (dstTarget == GL_TEXTURE_2D_ARRAY);
-		bool dst_is_1d_array = (dstTarget == GL_TEXTURE_1D_ARRAY);
-		if (dstLevel > 0) {
-			dst_w >>= dstLevel;
-			if (!dst_is_1d_array)
-				dst_h >>= dstLevel;
-			if (!dst_is_2d_array)
-				dst_d >>= dstLevel;
-			if (dst_w == 0) dst_w = 1;
-			if (dst_h == 0) dst_h = 1;
-			if (dst_d == 0) dst_d = 1;
-		}
-		if (dstTarget == GL_TEXTURE_CUBE_MAP) {
-			dst_d = 6;
-		}
-		if (dstTarget == GL_RENDERBUFFER) {
-			dst_d = 1;
-		}
-		if (dst_is_1d_array) {
-			dst_d = dst_h;
-			dst_h = 1;
-		}
-		if (dstTarget == GL_TEXTURE_1D) {
-			dst_h = 1;
-		}
-		if ((GLint)dst_w < dstX + srcWidth ||
-		    (GLint)dst_h < dstY + srcHeight ||
-		    (GLint)dst_d < dstZ + srcDepth) {
-			ERROR_RETURN(GL_INVALID_VALUE);
-			return;
-		}
+	if (!mglCopyRegionFits(srcTex, srcTarget, srcLevel, srcX, srcY, srcZ, srcWidth, srcHeight, srcDepth) ||
+	    !mglCopyRegionFits(dstTex, dstTarget, dstLevel, dstX, dstY, dstZ, srcWidth, srcHeight, srcDepth)) {
+		ERROR_RETURN(GL_INVALID_VALUE);
+		return;
 	}
 
 	/* Validate compressed format alignment — for compressed formats,

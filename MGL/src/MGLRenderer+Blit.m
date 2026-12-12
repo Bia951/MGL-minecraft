@@ -3971,7 +3971,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         return;
     }
 
-    bool uploaded = [self copyTextureUploadWithDedicatedCommandBuffer:uploadBuffer
+    bool uploaded = [self encodeOrderedTextureUpload:uploadBuffer
                                                          sourceOffset:0u
                                                     sourceBytesPerRow:bgraRowBytes
                                                   sourceBytesPerImage:bgraSize
@@ -3997,6 +3997,23 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
 
 #pragma mark C interface to mtlCopyImageSubData
 
+static GLuint mglCopyImageFace(MTLTextureType type, GLuint layer)
+{
+    return type == MTLTextureTypeCube ? layer : 0u;
+}
+
+static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
+                                           GLuint level, GLuint firstLayer, GLuint layerCount)
+{
+    for (GLuint layer = firstLayer; layer - firstLayer < layerCount; ++layer) {
+        const TextureLevel *image = mglTextureLevelForFace(tex, mglCopyImageFace(type, layer), level);
+        if (!image || !image->data || mglTextureLevelNeedsGPUReadback(tex, image)) return NO;
+        if (type != MTLTextureTypeCube) break;
+    }
+    return YES;
+}
+
+
 /* CPU-to-CPU copy path for mtlCopyImageSubData.
  * Raw memcpy between matching-format textures that both have CPU data.
  * Returns YES if the copy succeeded (caller should return). */
@@ -4013,22 +4030,12 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                             dstX:(GLint)dstX dstY:(GLint)dstY dstZ:(GLint)dstZ
                            width:(GLsizei)width height:(GLsizei)height depth:(GLsizei)depth
 {
-    /* CPU-to-CPU copy path.
-     * Only for same Metal pixel format — raw bit copy between different
-     * formats would corrupt CPU data (the bits would be interpreted
-     * incorrectly during CPU-path readback).  Different-format copies
-     * fall through to the Metal format-conversion path below, which
-     * sets metal_data_authoritative so the direct Metal readback paths
-     * (identity operations for matching format/type) are used.
-     * Avoids Metal blit entirely, so no metal_data_authoritative flag
-     * is needed — this prevents "wrong mipmap level" and "modified
-     * contents" errors.  Requires both textures to have CPU data and
-     * source must not be metal_data_authoritative (otherwise CPU data
-     * is stale). */
-    if (!srcTex->metal_data_authoritative && !srcTex->is_render_target &&
-        srcTex->faces && dstTex->faces &&
-        (NSUInteger)srcLevel < srcTex->num_levels &&
-        (NSUInteger)dstLevel < dstTex->num_levels) {
+    if (srcTex != dstTex && !srcTex->is_render_target && !dstTex->is_render_target &&
+        srcLevel >= 0 && dstLevel >= 0 &&
+        (NSUInteger)srcLevel < srcTexture.mipmapLevelCount &&
+        (NSUInteger)dstLevel < dstTexture.mipmapLevelCount &&
+        mglCopyImageHasCurrentCPULevels(srcTex, srcType, srcLevel, srcZ, depth) &&
+        mglCopyImageHasCurrentCPULevels(dstTex, dstType, dstLevel, dstZ, depth)) {
 
             GLuint srcPixelSize = sizeForInternalFormat(srcTex->internalformat, 0, 0);
             GLuint dstPixelSize = sizeForInternalFormat(dstTex->internalformat, 0, 0);
@@ -4041,21 +4048,10 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
 
                 bool cpuCopyOK = true;
                 for (NSUInteger s = 0; s < numSlices && cpuCopyOK; s++) {
-                    /* Determine src face/level */
-                    GLuint srcFace = 0;
-                    if (srcType == MTLTextureTypeCube || srcType == MTLTextureTypeCubeArray) {
-                        srcFace = ((GLuint)srcZ + s) % 6;
-                    }
-                    TextureLevel *srcLvl = (srcFace < 6 && srcTex->faces[srcFace].levels) ?
-                        &srcTex->faces[srcFace].levels[srcLevel] : NULL;
-
-                    /* Determine dst face/level */
-                    GLuint dstFace = 0;
-                    if (dstType == MTLTextureTypeCube || dstType == MTLTextureTypeCubeArray) {
-                        dstFace = ((GLuint)dstZ + s) % 6;
-                    }
-                    TextureLevel *dstLvl = (dstFace < 6 && dstTex->faces[dstFace].levels) ?
-                        &dstTex->faces[dstFace].levels[dstLevel] : NULL;
+                    GLuint srcFace = mglCopyImageFace(srcType, (GLuint)srcZ + s);
+                    GLuint dstFace = mglCopyImageFace(dstType, (GLuint)dstZ + s);
+                    TextureLevel *srcLvl = mglTextureLevelForFace(srcTex, srcFace, srcLevel);
+                    TextureLevel *dstLvl = mglTextureLevelForFace(dstTex, dstFace, dstLevel);
 
                     if (!srcLvl || !dstLvl || !srcLvl->data || !dstLvl->data ||
                         srcLvl->width <= 0 || dstLvl->width <= 0) {
@@ -4070,9 +4066,11 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                     size_t srcSlicePitch = srcLvl->pitch * MAX(srcLvl->height, 1u);
                     size_t dstSlicePitch = dstLvl->pitch * MAX(dstLvl->height, 1u);
                     bool srcSliced = (srcType == MTLTextureType3D ||
-                                      srcType == MTLTextureType2DArray);
+                                      srcType == MTLTextureType2DArray ||
+                                      srcType == MTLTextureTypeCubeArray);
                     bool dstSliced = (dstType == MTLTextureType3D ||
-                                      dstType == MTLTextureType2DArray);
+                                      dstType == MTLTextureType2DArray ||
+                                      dstType == MTLTextureTypeCubeArray);
                     size_t srcSliceOff = srcSliced ?
                         ((NSUInteger)srcZ + s) * srcSlicePitch : 0;
                     size_t dstSliceOff = dstSliced ?
@@ -4096,160 +4094,18 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                rowBytes);
                     }
 
-                    /* Update Metal texture for this slice.
-                     * For Private storage textures (e.g. renderbuffers),
-                     * replaceRegion doesn't work — use a blit-from-buffer
-                     * instead. */
-                    if (cpuCopyOK) {
-                        NSUInteger mtlSlice = 0;
-                        MTLRegion region;
-                        if (dstType == MTLTextureType3D) {
-                            mtlSlice = 0;
-                            region = MTLRegionMake3D((NSUInteger)dstX,
-                                                      (NSUInteger)dstY,
-                                                      (NSUInteger)dstZ + s,
-                                                      copyWidth, copyHeight, 1);
-                        } else {
-                            mtlSlice = (dstType == MTLTextureTypeCube ||
-                                        dstType == MTLTextureTypeCubeArray) ?
-                                dstFace : ((NSUInteger)dstZ + s);
-                            region = MTLRegionMake2D((NSUInteger)dstX,
-                                                      (NSUInteger)dstY,
-                                                      copyWidth, copyHeight);
-                        }
-                        if (dstTexture.storageMode != MTLStorageModePrivate) {
-                            /* For CPU-backed RGB8-family / RGB16 / RGB32 family destinations,
-                             * CPU bpp (3/6/12) != Metal bpp (4/8/16).  The CPU memcpy
-                             * above preserved the CPU layout, so expand the copied
-                             * region to Metal texel layout before replaceRegion,
-                             * otherwise N-byte rows are uploaded to a 4/8/16-byte
-                             * Metal texture (pixel shift / stripes).  Mirrors the
-                             * private-storage sibling below. */
-                            NSUInteger dstMetalBpp = mglMetalReadbackBytesPerPixel(dstTexture.pixelFormat);
-                            size_t dstCpuBpp = (dstLvl->width > 0) ?
-                                (dstLvl->pitch / dstLvl->width) : 0;
-
-                            const void *upSrcPtr = (const uint8_t *)(uintptr_t)dstLvl->data + dstSliceOff;
-                            NSUInteger upBytesPerRow = dstLvl->pitch;
-                            NSUInteger upBytesPerImage = dstSlicePitch;
-                            void *expandedData = NULL;
-                            if (dstMetalBpp > 0 && dstCpuBpp != dstMetalBpp) {
-                                if (mglTextureInternalFormatNeedsRGBA8Expansion(
-                                        dstTex->internalformat, dstTexture.pixelFormat)) {
-                                    NSUInteger expandedBPR = 0, expandedBPI = 0;
-                                    expandedData = mglCreateRGBA8ExpandedUpload(
-                                        dstTex, (const uint8_t *)upSrcPtr,
-                                        copyWidth, copyHeight, upBytesPerRow,
-                                        &expandedBPR, &expandedBPI);
-                                    if (expandedData) {
-                                        upSrcPtr = expandedData;
-                                        upBytesPerRow = expandedBPR;
-                                        upBytesPerImage = expandedBPI;
-                                    }
-                                } else if (mglTextureNeedsChannelExpansion(
-                                        dstTex->internalformat, dstTexture.pixelFormat)) {
-                                    NSUInteger expandedBPR = 0, expandedBPI = 0;
-                                    expandedData = mglCreateChannelExpandedUpload(
-                                        dstTex, dstTexture.pixelFormat,
-                                        (const uint8_t *)upSrcPtr,
-                                        copyWidth, copyHeight, upBytesPerRow,
-                                        &expandedBPR, &expandedBPI);
-                                    if (expandedData) {
-                                        upSrcPtr = expandedData;
-                                        upBytesPerRow = expandedBPR;
-                                        upBytesPerImage = expandedBPI;
-                                    }
-                                }
-                            }
-                            @try {
-                                [dstTexture replaceRegion:region
-                                              mipmapLevel:(NSUInteger)dstLevel
-                                                    slice:mtlSlice
-                                                withBytes:upSrcPtr
-                                              bytesPerRow:upBytesPerRow
-                                            bytesPerImage:upBytesPerImage];
-                            } @catch (NSException *exception) {
-                                NSLog(@"MGL WARNING: CPU-to-CPU Metal update failed: %@",
-                                      exception);
-                                cpuCopyOK = false;
-                            }
-                            free(expandedData);
-                        } else {
-                            /* Private storage: blit from a staging buffer.
-                             * For bpp mismatch formats (CPU bpp != Metal bpp),
-                             * expand CPU data to Metal format before blitting,
-                             * otherwise sourceBytesPerRow won't match the
-                             * Metal texture's expected row stride. */
-                            NSUInteger dstMetalBpp = mglMetalReadbackBytesPerPixel(dstTexture.pixelFormat);
-                            size_t dstCpuBpp = (dstLvl->width > 0) ?
-                                (dstLvl->pitch / dstLvl->width) : 0;
-
-                            const void *srcPtr = (const uint8_t *)(uintptr_t)dstLvl->data + dstSliceOff;
-                            NSUInteger srcBytesPerRow = dstLvl->pitch;
-                            NSUInteger srcImageBytes = srcBytesPerRow * copyHeight;
-
-                            void *expandedData = NULL;
-                            if (dstMetalBpp > 0 && dstCpuBpp != dstMetalBpp) {
-                                if (mglTextureInternalFormatNeedsRGBA8Expansion(
-                                        dstTex->internalformat, dstTexture.pixelFormat)) {
-                                    NSUInteger expandedBPR = 0, expandedBPI = 0;
-                                    expandedData = mglCreateRGBA8ExpandedUpload(
-                                        dstTex, (const uint8_t *)srcPtr,
-                                        copyWidth, copyHeight, srcBytesPerRow,
-                                        &expandedBPR, &expandedBPI);
-                                    if (expandedData) {
-                                        srcPtr = expandedData;
-                                        srcBytesPerRow = expandedBPR;
-                                        srcImageBytes = expandedBPI;
-                                    }
-                                } else if (mglTextureNeedsChannelExpansion(
-                                        dstTex->internalformat, dstTexture.pixelFormat)) {
-                                    NSUInteger expandedBPR = 0, expandedBPI = 0;
-                                    expandedData = mglCreateChannelExpandedUpload(
-                                        dstTex, dstTexture.pixelFormat,
-                                        (const uint8_t *)srcPtr,
-                                        copyWidth, copyHeight, srcBytesPerRow,
-                                        &expandedBPR, &expandedBPI);
-                                    if (expandedData) {
-                                        srcPtr = expandedData;
-                                        srcBytesPerRow = expandedBPR;
-                                        srcImageBytes = expandedBPI;
-                                    }
-                                }
-                            }
-
-                            id<MTLBuffer> stagingBuf = [_device newBufferWithBytes:srcPtr
-                                                                            length:srcImageBytes
-                                                                           options:MTLResourceStorageModeShared];
-                            if (stagingBuf) {
-                                id<MTLBlitCommandEncoder> uploadEncoder = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
-                                if (uploadEncoder) {
-                                    [uploadEncoder copyFromBuffer:stagingBuf
-                                                    sourceOffset:0
-                                               sourceBytesPerRow:srcBytesPerRow
-                                             sourceBytesPerImage:srcImageBytes
-                                                      sourceSize:MTLSizeMake(copyWidth, copyHeight, 1)
-                                                        toTexture:dstTexture
-                                                 destinationSlice:mtlSlice
-                                                 destinationLevel:(NSUInteger)dstLevel
-                                                destinationOrigin:region.origin];
-                                    [uploadEncoder endEncoding];
-                                } else {
-                                    cpuCopyOK = false;
-                                }
-                            } else {
-                                cpuCopyOK = false;
-                            }
-                            free(expandedData);
-                        }
-                    }
+                    if (!cpuCopyOK) break;
+                    // Reuse subimage packing and queue the upload after any pending writes.
+                    size_t offset = dstSliceOff + (NSUInteger)dstY * dstLvl->pitch +
+                                    (NSUInteger)dstX * dstPixelSize;
+                    cpuCopyOK = [self mtlTexSubImageBytes:glm_ctx tex:dstTex
+                        bytes:(const void *)(uintptr_t)dstLvl->data bytesSize:dstLvl->data_size
+                        src_offset:offset src_pitch:dstLvl->pitch src_image_size:dstSlicePitch
+                        slice:dstFace level:dstLevel width:copyWidth height:copyHeight depth:1
+                        xoffset:dstX yoffset:dstY zoffset:(NSUInteger)dstZ + s];
                 }
 
                 if (cpuCopyOK) {
-                    /* CPU data is now authoritative for dst level */
-                    if (dstTex->faces[0].levels) {
-                        dstTex->faces[0].levels[dstLevel].metal_data_authoritative = GL_FALSE;
-                    }
                     mglInvalidateSampledCopiesForTextureLevel(dstTex, (GLuint)dstLevel);
                     return YES;
                 }
@@ -4314,7 +4170,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                                      copyWidth, copyHeight, 1);
                     } else if (srcType == MTLTextureTypeCube ||
                                srcType == MTLTextureTypeCubeArray) {
-                        srcMtlSlice = ((NSUInteger)srcZ + s) % 6;
+                        srcMtlSlice = (NSUInteger)srcZ + s;
                         srcRegion = MTLRegionMake2D((NSUInteger)srcX,
                                                      (NSUInteger)srcY,
                                                      copyWidth, copyHeight);
@@ -4326,15 +4182,9 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                     }
 
                     bool srcReadFromCPU = false;
-                    if (!srcTex->metal_data_authoritative && srcTex->faces &&
-                        (NSUInteger)srcLevel < srcTex->num_levels) {
-                        GLuint srcFace = 0;
-                        if (srcType == MTLTextureTypeCube ||
-                            srcType == MTLTextureTypeCubeArray) {
-                            srcFace = ((GLuint)srcZ + s) % 6;
-                        }
-                        TextureLevel *srcLvl = (srcFace < 6 && srcTex->faces[srcFace].levels) ?
-                            &srcTex->faces[srcFace].levels[srcLevel] : NULL;
+                    if (mglCopyImageHasCurrentCPULevels(srcTex, srcType, srcLevel, srcZ + s, 1u)) {
+                        GLuint srcFace = mglCopyImageFace(srcType, (GLuint)srcZ + s);
+                        TextureLevel *srcLvl = mglTextureLevelForFace(srcTex, srcFace, srcLevel);
                         if (srcLvl && srcLvl->data && srcLvl->pitch > 0 &&
                             srcLvl->width > 0) {
                             size_t srcCpuBpp = srcLvl->pitch / srcLvl->width;
@@ -4349,8 +4199,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                 } else if (srcType == MTLTextureType2DArray ||
                                            srcType == MTLTextureTypeCubeArray) {
                                     /* 2D array: all slices in one TextureLevel */
-                                    GLuint arraySlice = (srcType == MTLTextureTypeCubeArray) ?
-                                        ((GLuint)srcZ + s) / 6 : ((GLuint)srcZ + s);
+                                    GLuint arraySlice = (GLuint)srcZ + s;
                                     srcCpuOff = arraySlice * srcCpuImgSize +
                                                 (NSUInteger)srcY * srcCpuPitch +
                                                 (NSUInteger)srcX * srcCpuBpp;
@@ -4399,7 +4248,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                                          copyWidth, copyHeight, 1);
                         } else if (dstType == MTLTextureTypeCube ||
                                    dstType == MTLTextureTypeCubeArray) {
-                            dstMtlSlice = ((NSUInteger)dstZ + s) % 6;
+                            dstMtlSlice = (NSUInteger)dstZ + s;
                             dstRegion = MTLRegionMake2D((NSUInteger)dstX,
                                                          (NSUInteger)dstY,
                                                          copyWidth, copyHeight);
@@ -4422,23 +4271,23 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                         mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
                     }
 
-                    /* Also update dst CPU data if available */
-                    if (dstTex->faces && (NSUInteger)dstLevel < dstTex->num_levels) {
-                        GLuint dstFace = 0;
-                        if (dstType == MTLTextureTypeCube || dstType == MTLTextureTypeCubeArray) {
-                            dstFace = ((GLuint)dstZ + s) % 6;
-                        }
-                        TextureLevel *curDstLvl = (dstFace < 6 && dstTex->faces[dstFace].levels) ?
-                            &dstTex->faces[dstFace].levels[dstLevel] : NULL;
+                    /* Keep a current CPU shadow in sync. A partial write cannot
+                     * repair a shadow invalidated by an earlier GPU write. */
+                    if (metalCopyOK) {
+                        GLuint dstFace = mglCopyImageFace(dstType, (GLuint)dstZ + s);
+                        TextureLevel *curDstLvl = mglTextureLevelForFace(dstTex, dstFace, dstLevel);
+                        BOOL updatedShadow = NO;
                         if (curDstLvl && curDstLvl->data && curDstLvl->pitch > 0 &&
                             curDstLvl->width > 0) {
                             size_t dstCpuBpp = curDstLvl->pitch / curDstLvl->width;
                             if (dstCpuBpp == dstMetalBpp) {
                                 size_t dstSlicePitch = curDstLvl->pitch * MAX(curDstLvl->height, 1u);
                                 bool dstSliced = (dstType == MTLTextureType3D ||
-                                                  dstType == MTLTextureType2DArray);
+                                                  dstType == MTLTextureType2DArray ||
+                                                  dstType == MTLTextureTypeCubeArray);
                                 size_t dstSliceOff = dstSliced ?
                                     ((NSUInteger)dstZ + s) * dstSlicePitch : 0;
+                                updatedShadow = YES;
                                 for (NSUInteger y = 0; y < copyHeight; y++) {
                                     size_t dstOff = dstSliceOff +
                                                     ((NSUInteger)dstY + y) * curDstLvl->pitch +
@@ -4447,10 +4296,13 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                         memcpy((uint8_t *)(uintptr_t)curDstLvl->data + dstOff,
                                                (const uint8_t *)stagingBuf + y * rowBytes,
                                                rowBytes);
+                                    } else {
+                                        updatedShadow = NO;
                                     }
                                 }
                             }
                         }
+                        if (!updatedShadow) mglMarkTextureGPUWritten(dstTex, dstLevel, dstZ + s, 1u);
                     }
                 }
                 free(stagingBuf);
@@ -4526,13 +4378,9 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
          * bpp, the data can be used directly.  When they differ (e.g.
          * GL_RGB12 → RGBA16Unorm), we convert source data to CPU format
          * for the RMW, then expand back to Metal format for replaceRegion. */
-        TextureLevel *earlyDstLevelInfo = NULL;
-        if (dstTex->faces && dstTex->faces[0].levels &&
-            (NSUInteger)dstLevel < dstTex->num_levels) {
-            earlyDstLevelInfo = &dstTex->faces[0].levels[dstLevel];
-        }
+        TextureLevel *earlyDstLevelInfo = mglTextureLevelForFace(dstTex, 0, dstLevel);
         if (!earlyDstLevelInfo || !earlyDstLevelInfo->data ||
-            dstTex->metal_data_authoritative) {
+            mglTextureLevelNeedsGPUReadback(dstTex, earlyDstLevelInfo)) {
             /* No CPU data or Metal is authoritative — can't do RMW */
             return NO;  /* fall through to blit path */
         }
@@ -4571,78 +4419,24 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
          * to avoid Metal getBytes/blit issues with certain texture types.
          * Fall back to Metal readback for Private textures or when Metal
          * data is authoritative (e.g. renderbuffers). */
-        bool srcReadFromCPU = false;
-        if (!srcTex->metal_data_authoritative && srcTex->faces &&
-            srcTex->faces[0].levels &&
-            (NSUInteger)srcLevel < srcTex->num_levels) {
-            TextureLevel *srcLevelInfo = &srcTex->faces[0].levels[srcLevel];
-            if (srcLevelInfo->data && srcLevelInfo->width > 0 &&
-                srcLevelInfo->height > 0 && srcLevelInfo->pitch > 0) {
-                size_t srcBpp = srcLevelInfo->pitch / srcLevelInfo->width;
-                if (srcBpp == bpp) {
-                    /* Read source pixels from CPU data */
-                    size_t srcPitch = srcLevelInfo->pitch;
-                    size_t srcImageBytes = srcPitch * srcLevelInfo->height;
-                    if (srcType == MTLTextureType3D) {
-                        /* 3D source: srcZ is depth origin */
-                        for (NSUInteger z = 0; z < copyDepth3D; z++) {
-                            for (NSUInteger y = 0; y < copyHeight; y++) {
-                                NSUInteger srcOff = ((NSUInteger)srcZ + z) * srcImageBytes +
-                                                    ((NSUInteger)srcY + y) * srcPitch +
-                                                    (NSUInteger)srcX * bpp;
-                                NSUInteger dstOff = z * imageBytes + y * rowBytes;
-                                if (srcOff + rowBytes <= srcImageBytes * srcLevelInfo->depth &&
-                                    dstOff + rowBytes <= totalBytes) {
-                                    memcpy((uint8_t *)stagingBytes + dstOff,
-                                           (const uint8_t *)srcLevelInfo->data + srcOff,
-                                           rowBytes);
-                                }
-                            }
-                        }
-                    } else {
-                        /* Non-3D source (2D array, cube, etc.): srcZ is slice */
-                        for (NSUInteger z = 0; z < copyDepth3D; z++) {
-                            NSUInteger face = 0;
-                            if (srcType == MTLTextureTypeCube ||
-                                srcType == MTLTextureTypeCubeArray) {
-                                face = (NSUInteger)srcZ + z;
-                            }
-                            TextureLevel *sliceLevel = (face < 6 && srcTex->faces[face].levels) ?
-                                &srcTex->faces[face].levels[srcLevel] : srcLevelInfo;
-                            if (!sliceLevel || !sliceLevel->data) {
-                                srcReadFromCPU = false;
-                                break;
-                            }
-                            size_t sPitch = sliceLevel->pitch;
-                            size_t sBpp = (sliceLevel->width > 0) ?
-                                (sPitch / sliceLevel->width) : 0;
-                            if (sBpp != bpp) {
-                                srcReadFromCPU = false;
-                                break;
-                            }
-                            /* For 2D array, all slices are in one
-                             * TextureLevel; add slice offset. */
-                            size_t srcSliceOff = 0;
-                            if (srcType == MTLTextureType2DArray) {
-                                srcSliceOff = ((NSUInteger)srcZ + z) *
-                                    sPitch * MAX(sliceLevel->height, 1u);
-                            }
-                            for (NSUInteger y = 0; y < copyHeight; y++) {
-                                NSUInteger srcOff = srcSliceOff +
-                                    ((NSUInteger)srcY + y) * sPitch +
-                                    (NSUInteger)srcX * bpp;
-                                NSUInteger dstOff = z * imageBytes + y * rowBytes;
-                                if (srcOff + rowBytes <= sliceLevel->data_size &&
-                                    dstOff + rowBytes <= totalBytes) {
-                                    memcpy((uint8_t *)stagingBytes + dstOff,
-                                           (const uint8_t *)sliceLevel->data + srcOff,
-                                           rowBytes);
-                                }
-                            }
-                        }
-                    }
-                    srcReadFromCPU = true;
+        bool srcReadFromCPU = mglCopyImageHasCurrentCPULevels(srcTex, srcType, srcLevel, srcZ, depth);
+        for (NSUInteger z = 0; srcReadFromCPU && z < copyDepth3D; ++z) {
+            GLuint layer = (GLuint)srcZ + z;
+            TextureLevel *image = mglTextureLevelForFace(srcTex, mglCopyImageFace(srcType, layer), srcLevel);
+            if (!image || !image->width || image->pitch / image->width != bpp) {
+                srcReadFromCPU = false;
+                break;
+            }
+            size_t plane = srcType == MTLTextureTypeCube ? 0 : layer;
+            size_t offset = (plane * MAX(image->height, 1u) + (NSUInteger)srcY) * image->pitch +
+                            (NSUInteger)srcX * bpp;
+            for (NSUInteger y = 0; y < copyHeight; ++y, offset += image->pitch) {
+                if (offset > image->data_size || rowBytes > image->data_size - offset) {
+                    srcReadFromCPU = false;
+                    break;
                 }
+                memcpy((uint8_t *)stagingBytes + z * imageBytes + y * rowBytes,
+                       (const uint8_t *)(uintptr_t)image->data + offset, rowBytes);
             }
         }
 
@@ -4930,14 +4724,14 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
      * Skip readback for 3D destinations (AGX getBytes bug on 3D textures,
      * tracked via MGLCapabilityHasBug(MGL_BUG_3D_GETBYTES_SLICE_OOB))
      * and fall back to per-level authoritative instead. */
+    if (!mglCopyImageHasCurrentCPULevels(dstTex, dstType, dstLevel, dstZ, depth) ||
+        dstType == MTLTextureType3D || dstType == MTLTextureType1DArray) return NO;
     bool readbackDone = false;
-    bool skip3DReadback = MGLCapabilityHasBug(&_capability, MGL_BUG_3D_GETBYTES_SLICE_OOB);
     NSUInteger dstLevelHeight = MAX((NSUInteger)1u,
                                     dstTexture.height >> (NSUInteger)dstLevel);
     BOOL dstBottomOrigin = NO;
     NSUInteger dstPhysicalY = 0u;
-    if ((!skip3DReadback || dstType != MTLTextureType3D) &&
-        dstTexture.storageMode != MTLStorageModePrivate &&
+    if (dstTexture.storageMode != MTLStorageModePrivate &&
         dstTex->faces && (NSUInteger)dstLevel < dstTex->num_levels) {
 
         /* Check that dst has CPU data for this level */
@@ -4972,8 +4766,8 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
 
                         if (dstType == MTLTextureTypeCube ||
                             dstType == MTLTextureTypeCubeArray) {
-                            dstMtlSlice = ((NSUInteger)dstZ + s) % 6;
-                            dstFace = (GLuint)dstMtlSlice;
+                            dstMtlSlice = (NSUInteger)dstZ + s;
+                            dstFace = mglCopyImageFace(dstType, (GLuint)dstMtlSlice);
                             dstRegion = MTLRegionMake2D((NSUInteger)dstX,
                                                         dstPhysicalY,
                                                         copyWidth, copyHeight);
@@ -5016,7 +4810,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                 size_t slicePitch = curDstLvl->pitch *
                                                     MAX(curDstLvl->height, 1u);
                                 size_t dstSliceOff = 0;
-                                if (dstType == MTLTextureType2DArray) {
+                                if (dstType == MTLTextureType2DArray || dstType == MTLTextureTypeCubeArray) {
                                     dstSliceOff = ((NSUInteger)dstZ + s) * slicePitch;
                                 }
                                 for (NSUInteger y = 0; y < copyHeight; y++) {
@@ -5036,12 +4830,6 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                     free(stagingBuf);
 
                     if (readbackOK) {
-                        /* CPU data is now correct — clear authoritative flag */
-                        for (int f = 0; f < 6; f++) {
-                            if (dstTex->faces[f].levels) {
-                                dstTex->faces[f].levels[dstLevel].metal_data_authoritative = GL_FALSE;
-                            }
-                        }
                         readbackDone = true;
                     }
                 }
@@ -5094,7 +4882,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                             MTLRegion dstRegion;
                             if (dstType == MTLTextureTypeCube ||
                                 dstType == MTLTextureTypeCubeArray) {
-                                dstMtlSlice = ((NSUInteger)dstZ + s) % 6;
+                                dstMtlSlice = (NSUInteger)dstZ + s;
                                 dstRegion = MTLRegionMake2D((NSUInteger)dstX,
                                                             dstPhysicalY,
                                                             copyWidth, copyHeight);
@@ -5140,14 +4928,8 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                             }
 
                             /* Write to dst CPU data for this slice */
-                            GLuint dstFace = 0;
-                            if (dstType == MTLTextureTypeCube ||
-                                dstType == MTLTextureTypeCubeArray) {
-                                dstFace = (GLuint)(((NSUInteger)dstZ + s) % 6);
-                            }
-                            TextureLevel *curDstLvl = (dstFace < 6 &&
-                                dstTex->faces[dstFace].levels) ?
-                                &dstTex->faces[dstFace].levels[dstLevel] : NULL;
+                            GLuint dstFace = mglCopyImageFace(dstType, (GLuint)dstZ + s);
+                            TextureLevel *curDstLvl = mglTextureLevelForFace(dstTex, dstFace, dstLevel);
                             if (curDstLvl && curDstLvl->data && curDstLvl->pitch > 0 &&
                                 curDstLvl->width > 0) {
                                 size_t curCpuBpp = curDstLvl->pitch / curDstLvl->width;
@@ -5155,7 +4937,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                     size_t slicePitch = curDstLvl->pitch *
                                                         MAX(curDstLvl->height, 1u);
                                     size_t dstSliceOff = 0;
-                                    if (dstType == MTLTextureType2DArray) {
+                                    if (dstType == MTLTextureType2DArray || dstType == MTLTextureTypeCubeArray) {
                                         dstSliceOff = ((NSUInteger)dstZ + s) * slicePitch;
                                     }
                                     for (NSUInteger y = 0; y < copyHeight; y++) {
@@ -5174,11 +4956,6 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                         }
 
                         if (fmtReadbackOK) {
-                            for (int f = 0; f < 6; f++) {
-                                if (dstTex->faces[f].levels) {
-                                    dstTex->faces[f].levels[dstLevel].metal_data_authoritative = GL_FALSE;
-                                }
-                            }
                             readbackDone = true;
                         }
                     }
@@ -5508,22 +5285,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                                               dstX:dstX dstY:dstY dstZ:dstZ
                                                              width:width height:height depth:depth];
 
-    /* Fallback: set per-texture authoritative for 3D destinations or
-     * readback failure (e.g. bpp mismatch between CPU and Metal formats).
-     * For 3D destinations with bpp mismatch, use per-level authoritative
-     * instead of per-texture — the 3D texture's CPU data was uploaded to
-     * Metal with format expansion at creation time, so non-blitted regions
-     * can be correctly read back from Metal.  Per-level avoids corrupting
-     * other mipmap levels ("wrong mipmap level" error). */
-    if (!readbackDone) {
-        if (dstType == MTLTextureType3D &&
-            dstTex->faces && (NSUInteger)dstLevel < dstTex->num_levels &&
-            dstTex->faces[0].levels) {
-            dstTex->faces[0].levels[dstLevel].metal_data_authoritative = GL_TRUE;
-        } else {
-            dstTex->metal_data_authoritative = GL_TRUE;
-        }
-    }
+    if (!readbackDone) mglMarkTextureGPUWritten(dstTex, (GLuint)dstLevel, dstZ, depth);
 }
 
 @end
