@@ -1491,6 +1491,7 @@ void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
                           ptr->target == GL_TEXTURE_CUBE_MAP) ? 1u : d;
             lvl->pitch = pixel_size * lvl->width;
             lvl->mtl_format = ptr->faces[face].levels[0].mtl_format;
+            lvl->internalformat = ptr->faces[face].levels[0].internalformat;
             lvl->data_size = lvl->pitch * MAX(lvl->height, 1u) * MAX(lvl->depth, 1u);
             lvl->has_initialized_data = GL_FALSE;
             lvl->ever_written = GL_FALSE;
@@ -2607,8 +2608,10 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
      * CubeMap face uploads) with a compressed internalformat: without this
      * early remap, the second call would see internalformat=compressed but
      * tex->internalformat=uncompressed and invalidate the whole texture. */
+    GLenum compressedImageFormat = 0;
     if (mglTexLevelInternalFormatCompressed(internalformat))
     {
+        compressedImageFormat = internalformat;
         tex->compressed_internalformat = internalformat;
         internalformat = mglCompressedInternalFormatToSizedUncompressed(internalformat);
     }
@@ -2714,6 +2717,8 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
     tex->faces[face].levels[level].width = width;
     tex->faces[face].levels[level].height = height;
     tex->faces[face].levels[level].depth = depth;
+    tex->faces[face].levels[level].internalformat = mglTexLevelCanonicalInternalFormat(
+        compressedImageFormat ? compressedImageFormat : (internalformat ? internalformat : tex->internalformat));
 
     // Proxy textures are capability probes: validate and store metadata only.
     // Do not allocate backing storage or upload data.

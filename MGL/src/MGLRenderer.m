@@ -6561,15 +6561,19 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     }
 
     bool mipmapped = params->min_filter != GL_NEAREST && params->min_filter != GL_LINEAR;
-    if (tex->target == GL_TEXTURE_RECTANGLE && mipmapped) {
+    if (tex->target == GL_TEXTURE_RECTANGLE &&
+        (mipmapped ||
+         (params->wrap_s != GL_CLAMP_TO_EDGE && params->wrap_s != GL_CLAMP_TO_BORDER) ||
+         (params->wrap_t != GL_CLAMP_TO_EDGE && params->wrap_t != GL_CLAMP_TO_BORDER))) {
         return NULL;
     }
+    GLuint levels = MIN(tex->num_levels, tex->mipmap_levels);
     if (tex->immutable_storage) {
-        return tex->num_levels ? tex : NULL;
+        return levels ? tex : NULL;
     }
 
     GLuint base = tex->params.base_level;
-    if (base >= tex->num_levels || !tex->faces[0].levels ||
+    if (base >= levels || !tex->faces[0].levels ||
         (mipmapped && base > tex->params.max_level)) {
         return NULL;
     }
@@ -6583,11 +6587,12 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
     bool halveHeight = tex->target != GL_TEXTURE_1D && tex->target != GL_TEXTURE_1D_ARRAY;
     bool halveDepth = tex->target == GL_TEXTURE_3D;
-    for (GLuint level = base; level < tex->num_levels; ++level) {
+    for (GLuint level = base; level < levels; ++level) {
         for (GLuint face = 0; face < faces; ++face) {
             const TextureLevel *images = tex->faces[face].levels;
             if (!images || !images[level].complete || images[level].width != width ||
                 images[level].height != height || images[level].depth != depth ||
+                images[level].internalformat != baseImage->internalformat ||
                 images[level].mtl_format != baseImage->mtl_format) {
                 return NULL;
             }
@@ -6620,6 +6625,9 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     }
 
     const Sampler *sampler = STATE(texture_samplers[textureUnit]);
+    // Both sampler2D and sampler2DRect lower to Metal texture2d.
+    if (sampledResource && sampledResource->has_image_type && sampledResource->image_dim == SpvDimRect)
+        return mglTextureIfSamplingComplete(STATE(texture_units[textureUnit].textures[_TEXTURE_RECTANGLE]), sampler);
     if (expectedType == 0) {
         return mglTextureIfSamplingComplete(STATE(active_textures[textureUnit]), sampler);
     }

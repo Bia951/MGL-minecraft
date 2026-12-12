@@ -89,6 +89,7 @@ typedef struct TextureLevel_t {
     GLuint depth;
     size_t pitch;
     GLuint mtl_format;
+    GLenum internalformat;
     size_t  data_size;
     vm_address_t data;
     GLboolean has_initialized_data;

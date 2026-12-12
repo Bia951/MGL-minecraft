@@ -62,6 +62,13 @@ static int check_incomplete_sampling(void)
         fprintf(stderr, "incomplete mip chain sampler override=%u actual=%u expected=%u error=0x%x\n",
                 i == 1, pixel[0], expected[i], error);
     }
+    /* This compressed format shares the RGBA8 Metal backing but does not
+     * match the base level's GL internal format. */
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGBA_BPTC_UNORM, 2, 2, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    failed |= check(0, 1, 0);
+    fill_level(1, 2, 93);
+    failed |= check(0, 1, 55);
     glDeleteSamplers(1, &sampler);
     glDeleteTextures(1, &texture);
     return failed;
@@ -89,6 +96,55 @@ static int check_sparse_mip_framebuffer(void)
             status, pixel[0], error);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &framebuffer);
+    glDeleteTextures(1, &texture);
+    return failed;
+}
+
+static int check_rectangle_sampling(GLuint vertexShader)
+{
+    GLuint texture, sampler;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_RECTANGLE, texture);
+    const GLubyte data[] = {73, 0, 0, 255};
+    glTexImage2D(GL_TEXTURE_RECTANGLE, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, data);
+    const GLuint fragmentShader = compile(GL_FRAGMENT_SHADER,
+        "#version 450 core\nlayout(binding=0) uniform sampler2DRect t;"
+        "layout(location=0) out vec4 colour;"
+        "void main(){colour=texture(t,vec2(0.5));}");
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vertexShader);
+    glAttachShader(program, fragmentShader);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    int failed = !linked;
+    if (linked) {
+        glUseProgram(program);
+        glGenSamplers(1, &sampler);
+        glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glBindSampler(0, sampler);
+        const GLenum wrap[] = {GL_REPEAT, GL_CLAMP_TO_EDGE};
+        for (unsigned i = 0; i < sizeof(wrap) / sizeof(wrap[0]); ++i) {
+            glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, wrap[i]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            GLubyte pixel[4] = {0};
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            const GLubyte expected = i == 0 ? 0 : 73;
+            GLenum error = glGetError();
+            failed |= error != GL_NO_ERROR || pixel[0] != expected ||
+                      pixel[1] != 0 || pixel[2] != 0 || pixel[3] != 255;
+            fprintf(stderr, "rectangle wrap=0x%x actual=%u expected=%u error=0x%x\n",
+                    wrap[i], pixel[0], expected, error);
+        }
+        glBindSampler(0, 0);
+        glDeleteSamplers(1, &sampler);
+        glUseProgram(0);
+    }
+    glDeleteProgram(program);
+    glDeleteShader(fragmentShader);
     glDeleteTextures(1, &texture);
     return failed;
 }
@@ -207,6 +263,7 @@ int main(void)
     failed |= check(1, 1, 213);
     failed |= check(0, 0, 79);
     failed |= check_incomplete_sampling();
+    failed |= check_rectangle_sampling(vs);
     failed |= check_render_target_sampling(fbo, vs);
     failed |= check_sparse_mip_framebuffer();
     glDeleteShader(vs);
