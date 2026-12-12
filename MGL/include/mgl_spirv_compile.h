@@ -163,6 +163,10 @@ GLboolean mglReplaceMSLUserLocationForResourceName(char **msl_ptr,
                                                    GLuint desired_location,
                                                    char *matched_name,
                                                    size_t matched_name_size);
+const char *mglSkipGLSLSpaceAndComments(const char *p, const char *end);
+GLboolean mglReadGLSLIdentifier(const char **cursor, const char *end,
+                                const char **word, size_t *length);
+GLboolean mglUnitPatchPassthrough(const Program *program);
 GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char *token);
 
 /* ---- Group B.4: MSL Uniform Buffer Packing Helpers ---- */

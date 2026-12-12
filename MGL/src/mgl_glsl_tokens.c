@@ -1,0 +1,143 @@
+#include "mgl_spirv_compile.h"
+#include <ctype.h>
+#include <string.h>
+
+const char *mglSkipGLSLSpaceAndComments(const char *p, const char *end)
+{
+    for (;;) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (end - p > 1 && p[0] == '/' && p[1] == '/') {
+            p += 2;
+            while (p < end && *p != '\n') p++;
+        } else if (end - p > 1 && p[0] == '/' && p[1] == '*') {
+            const char *close = p + 2;
+            while (end - close > 1 && !(close[0] == '*' && close[1] == '/')) close++;
+            p = end - close > 1 ? close + 2 : end;
+        } else {
+            return p;
+        }
+    }
+}
+
+GLboolean mglReadGLSLIdentifier(const char **cursor, const char *end,
+                                const char **word, size_t *length)
+{
+    const char *p = mglSkipGLSLSpaceAndComments(*cursor, end);
+    if (p == end || !(isalpha((unsigned char)*p) || *p == '_')) return GL_FALSE;
+    *word = p++;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
+    *length = (size_t)(p - *word);
+    *cursor = p;
+    return GL_TRUE;
+}
+
+GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char *token)
+{
+    if (!start || !end || !token || start >= end) return GL_FALSE;
+    size_t n = strlen(token);
+    const char *p = start;
+    while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
+        const char *word;
+        size_t length;
+        if (!mglReadGLSLIdentifier(&p, end, &word, &length)) {
+            ++p;
+        } else if (length == n && !memcmp(word, token, n)) {
+            return GL_TRUE;
+        }
+    }
+    return GL_FALSE;
+}
+
+/* Reflection supplies the patch size and primitive. Only accelerate complete
+ * identity bodies. Extra statements or preprocessing require normal dispatch. */
+static bool mainBody(const char *src, char *out, size_t capacity)
+{
+    if (!src) return false;
+    const char *end = src + strlen(src);
+    const char *p = src;
+    bool body = false;
+    size_t n = 0;
+    while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
+        if (*p == '#') {
+            if (body || (strncmp(p, "#version", 8) && strncmp(p, "#extension", 10)))
+                return false;
+            while (p < end && *p != '\n') ++p;
+        } else if (!body) {
+            const char *word;
+            size_t length;
+            if (!mglReadGLSLIdentifier(&p, end, &word, &length)) {
+                ++p;
+            } else if (length == 4 && !memcmp(word, "main", 4)) {
+                body = true;
+            }
+        } else {
+            if (n + 1 >= capacity) return false;
+            out[n++] = *p++;
+        }
+    }
+    if (!body || !n || out[n - 1] != '}') return false;
+    out[n - 1] = 0;
+    size_t prefix = !strncmp(out, "(){", 3) ? 3 : !strncmp(out, "(void){", 7) ? 7 : 0;
+    if (!prefix) return false;
+    memmove(out, out + prefix, n - prefix);
+    return true;
+}
+
+static bool consume(const char **cursor, const char *statement)
+{
+    size_t n = strlen(statement);
+    if (strncmp(*cursor, statement, n)) return false;
+    *cursor += n;
+    return true;
+}
+
+GLboolean mglUnitPatchPassthrough(const Program *program)
+{
+    if (!program) return GL_FALSE;
+    const GLuint size = program->tess_control_output_vertices;
+    const Shader *control = program->shader_slots[_TESS_CONTROL_SHADER];
+    const Shader *evaluation = program->shader_slots[_TESS_EVALUATION_SHADER];
+    if (!control || !evaluation || size < 1 || size > 3 ||
+        program->attached_shader_counts[_TESS_CONTROL_SHADER] > 1 ||
+        program->attached_shader_counts[_TESS_EVALUATION_SHADER] > 1 ||
+        (size == 1) != !!program->tess_gen_point_mode ||
+        (size == 2 && program->tess_gen_mode != GL_ISOLINES) ||
+        (size == 3 && program->tess_gen_mode != GL_TRIANGLES) ||
+        program->tess_gen_spacing == GL_FRACTIONAL_EVEN)
+        return GL_FALSE;
+
+    char tcs[1024], tes[512];
+    if (!mainBody(control->src, tcs, sizeof(tcs)) ||
+        !mainBody(evaluation->src, tes, sizeof(tes))) return GL_FALSE;
+
+    const char *p = tcs;
+    static const char *const statements[] = {
+        "gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position;",
+        "gl_TessLevelOuter[0]=1.0;", "gl_TessLevelOuter[1]=1.0;",
+        "gl_TessLevelOuter[2]=1.0;", "gl_TessLevelInner[0]=1.0;"
+    };
+    unsigned seen = 0;
+    bool guarded = false;
+    while (*p) {
+        if (!guarded && consume(&p, "if(gl_InvocationID==0){")) {
+            guarded = true;
+            continue;
+        }
+        if (guarded && consume(&p, "}")) {
+            guarded = false;
+            continue;
+        }
+        unsigned i = 0;
+        while (i < 5 && !consume(&p, statements[i])) ++i;
+        if (i == 5 || (i == 0 && guarded) || (seen & (1u << i))) return GL_FALSE;
+        seen |= 1u << i;
+    }
+    unsigned required = size == 3 ? 31u : 7u;
+    if (guarded || (seen & required) != required) return GL_FALSE;
+
+    if (size == 1) return !strcmp(tes, "gl_Position=gl_in[0].gl_Position;");
+    if (size == 2)
+        return !strcmp(tes, "gl_Position=mix(gl_in[0].gl_Position,gl_in[1].gl_Position,gl_TessCoord.x);") ||
+               !strcmp(tes, "gl_Position=gl_in[0].gl_Position*(1.0-gl_TessCoord.x)+gl_in[1].gl_Position*gl_TessCoord.x;");
+    return !strcmp(tes, "gl_Position=gl_in[0].gl_Position*gl_TessCoord.x+gl_in[1].gl_Position*gl_TessCoord.y+gl_in[2].gl_Position*gl_TessCoord.z;");
+}

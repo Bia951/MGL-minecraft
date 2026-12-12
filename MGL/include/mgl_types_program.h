@@ -285,6 +285,7 @@ typedef struct Program_t {
     GLenum tess_gen_spacing;     /* GL_EQUAL / GL_FRACTIONAL_EVEN / GL_FRACTIONAL_ODD */
     GLenum tess_gen_vertex_order;/* GL_CW / GL_CCW */
     GLboolean tess_gen_point_mode;/* GL_TRUE / GL_FALSE */
+    GLboolean unit_patch_passthrough;
     GLint sampler_units[TEXTURE_UNITS];
     GLint sampler_units_by_stage[_MAX_SHADER_TYPES][TEXTURE_UNITS];
     GLboolean sampler_units_explicit[TEXTURE_UNITS];
@@ -300,12 +301,9 @@ typedef struct Program_t {
     uint8_t sampler_uniform_cache_next;
     GLboolean uses_vertex_id;
     GLboolean uses_primitive_id;
-    /* MSL query result cache (env-gated by MGL_MSL_CACHE, default ON; =0 off).
-     * mslCacheValid is GL_FALSE until mglLinkProgram scans the generated MSL
-     * once and populates usesFragCoordParams / vertexAttribUsageMask; while
-     * GL_FALSE the per-draw paths fall back to their original strstr() scan.
-     * Invalidated at the start of every mglLinkProgram and repopulated on
-     * successful link, so the cache always reflects the current MSL. */
+    /* MSL query result cache (MGL_MSL_CACHE, default ON).
+     * Vertex input locations come from SPIRV-Cross. Injected parameters
+     * are checked against the final MSL before publishing the cache. */
     GLboolean mslCacheValid;
     GLboolean usesFragCoordParams;   /* FS: gl_FragCoord params present?  */
     uint32_t vertexAttribUsageMask;  /* VS: bit N set => [[attribute(N)]] */
