@@ -1,6 +1,7 @@
 /* Focused GL API regressions for the adapted upstream state fixes.
  * Build against libmgl, then run with DYLD_LIBRARY_PATH=build. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define GL_GLEXT_PROTOTYPES 1
 #include <GL/glcorearb.h>
@@ -32,6 +33,41 @@ static GLuint shader(GLenum type, const char *src)
     check(ok, "shader compilation");
     return sh;
 }
+static void limits_and_lists(void)
+{
+    const GLenum counts[] = {GL_NUM_COMPRESSED_TEXTURE_FORMATS, GL_NUM_SHADER_BINARY_FORMATS,
+                             GL_NUM_PROGRAM_BINARY_FORMATS};
+    const GLenum lists[] = {GL_COMPRESSED_TEXTURE_FORMATS, GL_SHADER_BINARY_FORMATS,
+                            GL_PROGRAM_BINARY_FORMATS};
+    for (int k = 0; k < 3; ++k) {
+        GLint n = -1;
+        glGetIntegerv(counts[k], &n);
+        check(n >= 0 && n < 65536, "valid format count");
+        if (n < 0 || n >= 65536) continue;
+        GLint *values = calloc(n + 1, sizeof(*values));
+        GLint64 *wide = calloc(n + 1, sizeof(*wide));
+        if (!values || !wide) exit(2);
+        values[n] = wide[n] = -1;
+        glGetIntegerv(lists[k], values);
+        glGetInteger64v(lists[k], wide);
+        for (int i = 0; i < n; ++i)
+            check(values[i] > 0 && values[i] == wide[i], "all formats returned");
+        check(values[n] == -1 && wide[n] == -1, "query respects list length");
+        free(wide);
+        free(values);
+    }
+    GLfloat bounds[3] = {0, 0, 123};
+    glGetFloatv(GL_VIEWPORT_BOUNDS_RANGE, bounds);
+    check(bounds[0] < 0 && bounds[1] > 0 && bounds[2] == 123, "viewport bounds pair");
+    GLint size, after;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &size);
+    for (int i = 0; i < 32; ++i)
+        glColorMask(i & 1, GL_TRUE, GL_TRUE, GL_TRUE);
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &after);
+    check(size >= 1024 && size == after, "color mask leaves limits unchanged");
+    error(GL_NO_ERROR, "limits and format lists");
+}
+
 static void buffers(void)
 {
     GLuint names[2];
@@ -143,6 +179,7 @@ int main(void)
     if (!ctx || !CppCreateMGLRendererHeadless(ctx)) return 2;
     MGLsetCurrentContext(ctx);
     while (glGetError() != GL_NO_ERROR) {}
+    limits_and_lists();
     buffers(); stages(); framebuffers();
     printf("upstream_state_api_test: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

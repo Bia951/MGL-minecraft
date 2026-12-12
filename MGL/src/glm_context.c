@@ -243,57 +243,30 @@ GLMContext createGLMContext(GLenum format, GLenum type,
     // use a CGL context to read guestimates of gl params for installed GPU
     getMacOSDefaults(ctx);
 
-    if (STATE(max_color_attachments) == 0 ||
-        STATE(max_color_attachments) > MAX_COLOR_ATTACHMENTS ||
-        STATE(max_color_attachments) == 0x01010101u)
-    {
-        fprintf(stderr,
-                "MGL WARNING: GL_MAX_COLOR_ATTACHMENTS state value suspicious (%u), using fallback %u\n",
-                STATE(max_color_attachments),
-                MAX_COLOR_ATTACHMENTS);
+    /* Normalize provider limits once, including the no-CGL path. */
+    GLMParams *limits = &STATE(var);
+    if (limits->max_texture_size <= 1024 || limits->max_texture_size > 16384)
+        limits->max_texture_size = 16384;
+    if (!limits->max_texture_buffer_size || limits->max_texture_buffer_size > (1u << 28))
+        limits->max_texture_buffer_size = 1u << 20;
+    if (!limits->texture_buffer_offset_alignment || limits->texture_buffer_offset_alignment > 4096)
+        limits->texture_buffer_offset_alignment = 16;
+    limits->max_vertex_attrib_bindings = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
+    if (limits->max_vertex_attrib_relative_offset < 2047u)
+        limits->max_vertex_attrib_relative_offset = 2047u;
+    if (!limits->max_compute_texture_image_units || limits->max_compute_texture_image_units > 16u)
+        limits->max_compute_texture_image_units = 16u;
+    if (!STATE(max_color_attachments) || STATE(max_color_attachments) > MAX_COLOR_ATTACHMENTS)
         STATE(max_color_attachments) = MAX_COLOR_ATTACHMENTS;
-    }
-    STATE(var.max_color_attachments) = STATE(max_color_attachments);
+    limits->max_color_attachments = STATE(max_color_attachments);
+    if (!limits->max_draw_buffers || limits->max_draw_buffers > MAX_COLOR_ATTACHMENTS)
+        limits->max_draw_buffers = MAX_COLOR_ATTACHMENTS;
+    if (!limits->max_clip_distances || limits->max_clip_distances > MAX_CLIP_DISTANCES)
+        limits->max_clip_distances = MAX_CLIP_DISTANCES;
+    limits->max_clip_planes = limits->max_clip_distances;
 
-    if (STATE(var.max_draw_buffers) == 0 ||
-        STATE(var.max_draw_buffers) > MAX_COLOR_ATTACHMENTS ||
-        STATE(var.max_draw_buffers) == 0x01010101u)
-    {
-        fprintf(stderr,
-                "MGL WARNING: GL_MAX_DRAW_BUFFERS state value suspicious (%u), using fallback %u\n",
-                STATE(var.max_draw_buffers),
-                MAX_COLOR_ATTACHMENTS);
-        STATE(var.max_draw_buffers) = MAX_COLOR_ATTACHMENTS;
-    }
-
-    if (STATE(var.max_clip_distances) == 0 ||
-        STATE(var.max_clip_distances) > MAX_CLIP_DISTANCES ||
-        STATE(var.max_clip_distances) == 0x01010101u)
-    {
-        fprintf(stderr,
-                "MGL WARNING: GL_MAX_CLIP_DISTANCES state value suspicious (%u), using fallback %u\n",
-                STATE(var.max_clip_distances),
-                MAX_CLIP_DISTANCES);
-        STATE(var.max_clip_distances) = MAX_CLIP_DISTANCES;
-    }
-    STATE(var.max_clip_planes) = STATE(var.max_clip_distances);
-
-    if (STATE(max_color_attachments) > MAX_COLOR_ATTACHMENTS) {
-        fprintf(stderr,
-                "MGL WARNING: max_color_attachments %u exceeds backend cap %u; clamping\n",
-                STATE(max_color_attachments),
-                MAX_COLOR_ATTACHMENTS);
-        STATE(max_color_attachments) = MAX_COLOR_ATTACHMENTS;
-        STATE(var.max_color_attachments) = MAX_COLOR_ATTACHMENTS;
-    }
-    if (STATE(max_vertex_attribs) > MAX_ATTRIBS) {
-        fprintf(stderr,
-                "MGL WARNING: max_vertex_attribs %u exceeds backend cap %u; clamping\n",
-                STATE(max_vertex_attribs),
-                MAX_ATTRIBS);
-        STATE(max_vertex_attribs) = MAX_ATTRIBS;
-        STATE(var.max_vertex_attribs) = MAX_ATTRIBS;
-    }
+    STATE(max_vertex_attribs) = MAX_ATTRIBS;
+    limits->max_vertex_attribs = MAX_ATTRIBS;
 
     /*
      * The current Metal backend does not allocate true multisample textures or
@@ -301,11 +274,6 @@ GLMContext createGLMContext(GLenum format, GLenum type,
      * tests pass; actual multisample rendering may be silently downgraded to
      * single-sample by the backend.
      */
-    if (STATE(var.max_compute_texture_image_units) == 0 ||
-        STATE(var.max_compute_texture_image_units) == 0x01010101u ||
-        STATE(var.max_compute_texture_image_units) > 16u) {
-        STATE(var.max_compute_texture_image_units) = 16u;
-    }
     if (STATE(var.max_sample_mask_words) < 1) {
         STATE(var.max_sample_mask_words) = 1;
     }
@@ -917,6 +885,9 @@ void destroyGLMContext(GLMContext ctx)
     }
 
     printf("MGL INFO: Context cleanup completed successfully\n");
+    free(STATE(var.compressed_texture_formats));
+    free(STATE(var.shader_binary_formats));
+    free(STATE(var.program_binary_formats));
     free(ctx);
 }
 

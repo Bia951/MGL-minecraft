@@ -92,62 +92,7 @@ static GLint mglClampGetInteger64ToInt(GLint64 value, const char *label)
 
 GLsizei mglSafeMaxTextureSize(GLMContext ctx)
 {
-    const GLsizei kFallback = 16384;
-    GLint maxTex = 0;
-
-    if (!ctx) {
-        return kFallback;
-    }
-
-    maxTex = ctx->state.var.max_texture_size;
-    if (maxTex == 0x01010101 || maxTex <= 1024 || maxTex > 32768) {
-        fprintf(stderr,
-                "MGL WARNING: GL_MAX_TEXTURE_SIZE state value suspicious (%u), using safe fallback %d\n",
-                (unsigned)maxTex, (int)kFallback);
-        // Self-heal corrupted/uninitialized state so repeated queries stay stable.
-        ctx->state.var.max_texture_size = kFallback;
-        return kFallback;
-    }
-
-    return (GLsizei)maxTex;
-}
-
-static GLsizei mglSafeMaxTextureBufferSize(GLMContext ctx)
-{
-    const GLsizei kFallback = 1 << 20; // texels, conservative but useful for Minecraft cloud buffers
-    GLuint value = ctx ? ctx->state.var.max_texture_buffer_size : 0u;
-
-    if (value == 0u || value == 0x01010101u || value > (1u << 28)) {
-        if (ctx) {
-            fprintf(stderr,
-                    "MGL WARNING: GL_MAX_TEXTURE_BUFFER_SIZE state value suspicious (%u), using safe fallback %d\n",
-                    value,
-                    (int)kFallback);
-            ctx->state.var.max_texture_buffer_size = (GLuint)kFallback;
-        }
-        return kFallback;
-    }
-
-    return (GLsizei)value;
-}
-
-static GLsizei mglSafeTextureBufferOffsetAlignment(GLMContext ctx)
-{
-    const GLsizei kFallback = 16;
-    GLuint value = ctx ? ctx->state.var.texture_buffer_offset_alignment : 0u;
-
-    if (value == 0u || value == 0x01010101u || value > 4096u) {
-        if (ctx) {
-            fprintf(stderr,
-                    "MGL WARNING: GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT state value suspicious (%u), using safe fallback %d\n",
-                    value,
-                    (int)kFallback);
-            ctx->state.var.texture_buffer_offset_alignment = (GLuint)kFallback;
-        }
-        return kFallback;
-    }
-
-    return (GLsizei)value;
+    return ctx ? (GLsizei)STATE_VAR(max_texture_size) : 0;
 }
 
 static GLuint mglSafeMaxViewports(GLMContext ctx)
@@ -157,31 +102,6 @@ static GLuint mglSafeMaxViewports(GLMContext ctx)
         value = MGL_MAX_VIEWPORTS;
     }
     return value ? value : 1u;
-}
-
-static GLuint mglSafeMaxVertexAttribBindings(GLMContext ctx)
-{
-    GLuint value = ctx ? ctx->state.var.max_vertex_attrib_bindings : 0u;
-    if (value == 0u || value == 0x01010101u || value > MGL_MAX_VERTEX_ATTRIB_BINDINGS) {
-        value = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
-        if (ctx) {
-            ctx->state.var.max_vertex_attrib_bindings = value;
-        }
-    }
-    return value;
-}
-
-static GLuint mglSafeMaxVertexAttribRelativeOffset(GLMContext ctx)
-{
-    const GLuint kFallback = 2047u;
-    GLuint value = ctx ? ctx->state.var.max_vertex_attrib_relative_offset : 0u;
-    if (value < kFallback || value == 0x01010101u) {
-        value = kFallback;
-        if (ctx) {
-            ctx->state.var.max_vertex_attrib_relative_offset = value;
-        }
-    }
-    return value;
 }
 
 static GLuint mglSafeMaxVertexAttribStride(GLMContext ctx)
@@ -416,16 +336,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
 
         case 0x0C23: RET_TYPE_VAR_COUNT(type, color_writemask[0], 4); break; // GL_COLOR_WRITEMASK
 
-        case 0x0D33: { // GL_MAX_TEXTURE_SIZE
-            GLsizei maxTex = mglSafeMaxTextureSize(ctx);
-            switch(type) {
-                case kBool: RET_BOOL(maxTex);
-                case kInt: RET_INT(maxTex);
-                case kFloat: RET_FLOAT(maxTex);
-                case kDouble: RET_DOUBLE(maxTex);
-            }
-            break;
-        }
+        case GL_MAX_TEXTURE_SIZE: RET_TYPE_VAR(type, max_texture_size); break;
         case 0x0D3A: RET_TYPE_VAR_COUNT(type, max_viewport_dims, 2); break; // GL_MAX_VIEWPORT_DIMS
         case 0x0D50: RET_TYPE_VAR(type, subpixel_bits); break; // GL_SUBPIXEL_BITS
         case 0x0B00: RET_TYPE_VAR(type, current_color); break; // GL_CURRENT_COLOR
@@ -565,7 +476,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x8514: RET_TYPE_VAR(type, texture_binding_cube_map); break; // GL_TEXTURE_BINDING_CUBE_MAP
         case 0x851C: RET_TYPE_VAR(type, max_cube_map_texture_size); break; // GL_MAX_CUBE_MAP_TEXTURE_SIZE
         case 0x86A2: RET_TYPE_VAR(type, num_compressed_texture_formats); break; // GL_NUM_COMPRESSED_TEXTURE_FORMATS
-        case 0x86A3: RET_TYPE_VAR(type, compressed_texture_formats); break; // GL_COMPRESSED_TEXTURE_FORMATS
+        case 0x86A3: RET_TYPE_VAR_COUNT(type, compressed_texture_formats, (GLsizei)STATE_VAR(num_compressed_texture_formats)); break; // GL_COMPRESSED_TEXTURE_FORMATS
 
         case 0x80C8: RET_TYPE_VAR(type, blend_dst_rgb[0]); break; // GL_BLEND_DST_RGB
         case 0x80C9: RET_TYPE_VAR(type, blend_src_rgb[0]); break; // GL_BLEND_SRC_RGB
@@ -668,14 +579,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
             }
             break;
         case 0x85B5: RET_TYPE_VAR(type, vertex_array_binding); break; // GL_VERTEX_ARRAY_BINDING
-        case 0x8C2B: // GL_MAX_TEXTURE_BUFFER_SIZE
-            switch(type) {
-                case kBool: RET_BOOL(mglSafeMaxTextureBufferSize(ctx));
-                case kInt: RET_INT(mglSafeMaxTextureBufferSize(ctx));
-                case kFloat: RET_FLOAT(mglSafeMaxTextureBufferSize(ctx));
-                case kDouble: RET_DOUBLE(mglSafeMaxTextureBufferSize(ctx));
-            }
-            break;
+        case GL_MAX_TEXTURE_BUFFER_SIZE: RET_TYPE_VAR(type, max_texture_buffer_size); break;
         case 0x8C2C: RET_TYPE_VAR(type, texture_binding_buffer); break; // GL_TEXTURE_BINDING_BUFFER
         case 0x84F6: RET_TYPE_VAR(type, texture_binding_rectangle); break; // GL_TEXTURE_BINDING_RECTANGLE
         case 0x84F8: RET_TYPE_VAR(type, max_rectangle_texture_size); break; // GL_MAX_RECTANGLE_TEXTURE_SIZE
@@ -776,13 +680,13 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x8E8A: RET_TYPE_VAR(type, max_tess_evaluation_uniform_blocks); break; // GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS
         case 0x8DFA: RET_TYPE_VAR(type, shader_compiler); break; // GL_SHADER_COMPILER
         case 0x91B0: RET_TYPE_VAR(type, max_shader_compiler_threads); break; // GL_MAX_SHADER_COMPILER_THREADS_KHR (parallel_shader_compile)
-        case 0x8DF8: RET_TYPE_VAR(type, shader_binary_formats); break; // GL_SHADER_BINARY_FORMATS
+        case 0x8DF8: RET_TYPE_VAR_COUNT(type, shader_binary_formats, (GLsizei)STATE_VAR(num_shader_binary_formats)); break; // GL_SHADER_BINARY_FORMATS
         case 0x8DF9: RET_TYPE_VAR(type, num_shader_binary_formats); break; // GL_NUM_SHADER_BINARY_FORMATS
         case 0x8DFB: RET_TYPE_VAR(type, max_vertex_uniform_vectors); break; // GL_MAX_VERTEX_UNIFORM_VECTORS
         case 0x8DFC: RET_TYPE_VAR(type, max_varying_vectors); break; // GL_MAX_VARYING_VECTORS
         case 0x8DFD: RET_TYPE_VAR(type, max_fragment_uniform_vectors); break; // GL_MAX_FRAGMENT_UNIFORM_VECTORS
         case 0x87FE: RET_TYPE_VAR(type, num_program_binary_formats); break; // GL_NUM_PROGRAM_BINARY_FORMATS
-        case 0x87FF: RET_TYPE_VAR(type, program_binary_formats); break; // GL_PROGRAM_BINARY_FORMATS
+        case 0x87FF: RET_TYPE_VAR_COUNT(type, program_binary_formats, (GLsizei)STATE_VAR(num_program_binary_formats)); break; // GL_PROGRAM_BINARY_FORMATS
         case 0x825A: RET_TYPE_VAR(type, program_pipeline_binding); break; // GL_PROGRAM_PIPELINE_BINDING
         case GL_TRANSFORM_FEEDBACK_BINDING: {
             GLuint binding = (ctx && ctx->state.transform_feedback) ? ctx->state.transform_feedback->name : 0u;
@@ -796,7 +700,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         }
         case 0x825B: RET_TYPE_VAR(type, max_viewports); break; // GL_MAX_VIEWPORTS
         case 0x825C: RET_TYPE_VAR(type, viewport_subpixel_bits); break; // GL_VIEWPORT_SUBPIXEL_BITS
-        case 0x825D: RET_TYPE_VAR(type, viewport_bounds_range); break; // GL_VIEWPORT_BOUNDS_RANGE
+        case 0x825D: RET_TYPE_VAR_COUNT(type, viewport_bounds_range, 2); break; // GL_VIEWPORT_BOUNDS_RANGE
         case 0x825E: RET_TYPE_VAR(type, layer_provoking_vertex); break; // GL_LAYER_PROVOKING_VERTEX
         case 0x825F: RET_TYPE_VAR(type, viewport_index_provoking_vertex); break; // GL_VIEWPORT_INDEX_PROVOKING_VERTEX
         case GL_CLIP_ORIGIN: RET_TYPE_VAR(type, clip_origin); break;
@@ -864,33 +768,12 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x90DD: RET_TYPE_VAR(type, max_shader_storage_buffer_bindings); break; // GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS
         case 0x90DE: RET_TYPE_VAR(type, max_shader_storage_block_size); break; // GL_MAX_SHADER_STORAGE_BLOCK_SIZE
         case 0x90DF: RET_TYPE_VAR(type, shader_storage_buffer_offset_alignment); break; // GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT
-        case 0x919F: // GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT
-            switch(type) {
-                case kBool: RET_BOOL(mglSafeTextureBufferOffsetAlignment(ctx));
-                case kInt: RET_INT(mglSafeTextureBufferOffsetAlignment(ctx));
-                case kFloat: RET_FLOAT(mglSafeTextureBufferOffsetAlignment(ctx));
-                case kDouble: RET_DOUBLE(mglSafeTextureBufferOffsetAlignment(ctx));
-            }
-            break;
+        case GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT: RET_TYPE_VAR(type, texture_buffer_offset_alignment); break;
         case 0x82D6: RET_TYPE_VAR(type, vertex_binding_divisor); break; // GL_VERTEX_BINDING_DIVISOR
         case 0x82D7: RET_TYPE_VAR(type, vertex_binding_offset); break; // GL_VERTEX_BINDING_OFFSET
         case 0x82D8: RET_TYPE_VAR(type, vertex_binding_stride); break; // GL_VERTEX_BINDING_STRIDE
-        case 0x82D9: // GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET
-            switch(type) {
-                case kBool: RET_BOOL(mglSafeMaxVertexAttribRelativeOffset(ctx));
-                case kInt: RET_INT(mglSafeMaxVertexAttribRelativeOffset(ctx));
-                case kFloat: RET_FLOAT(mglSafeMaxVertexAttribRelativeOffset(ctx));
-                case kDouble: RET_DOUBLE(mglSafeMaxVertexAttribRelativeOffset(ctx));
-            }
-            break;
-        case 0x82DA: // GL_MAX_VERTEX_ATTRIB_BINDINGS
-            switch(type) {
-                case kBool: RET_BOOL(mglSafeMaxVertexAttribBindings(ctx));
-                case kInt: RET_INT(mglSafeMaxVertexAttribBindings(ctx));
-                case kFloat: RET_FLOAT(mglSafeMaxVertexAttribBindings(ctx));
-                case kDouble: RET_DOUBLE(mglSafeMaxVertexAttribBindings(ctx));
-            }
-            break;
+        case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET: RET_TYPE_VAR(type, max_vertex_attrib_relative_offset); break;
+        case GL_MAX_VERTEX_ATTRIB_BINDINGS: RET_TYPE_VAR(type, max_vertex_attrib_bindings); break;
         case 0x82E5: // GL_MAX_VERTEX_ATTRIB_STRIDE
             switch(type) {
                 case kBool: RET_BOOL(mglSafeMaxVertexAttribStride(ctx));
@@ -1041,6 +924,22 @@ void mglGetInteger64v(GLMContext ctx, GLenum pname, GLint64 *data)
         return;
     }
 
+    /* Variable-length lists need not fit the fixed-size query scratch space. */
+    switch (pname) {
+        case GL_COMPRESSED_TEXTURE_FORMATS:
+            for (GLuint i = 0; i < STATE_VAR(num_compressed_texture_formats); ++i)
+                data[i] = STATE_VAR(compressed_texture_formats)[i];
+            return;
+        case GL_SHADER_BINARY_FORMATS:
+            for (GLuint i = 0; i < STATE_VAR(num_shader_binary_formats); ++i)
+                data[i] = STATE_VAR(shader_binary_formats)[i];
+            return;
+        case GL_PROGRAM_BINARY_FORMATS:
+            for (GLuint i = 0; i < STATE_VAR(num_program_binary_formats); ++i)
+                data[i] = STATE_VAR(program_binary_formats)[i];
+            return;
+    }
+
     GLint tmp[16] = {0};
     GLsizei count = mglGetParameterCount(pname);
     if (count > (GLsizei)(sizeof(tmp) / sizeof(tmp[0]))) {
@@ -1180,7 +1079,7 @@ void mglGetInteger64i_v(GLMContext ctx, GLenum target, GLuint index, GLint64 *da
         case GL_VERTEX_BINDING_STRIDE:
         case GL_VERTEX_BINDING_DIVISOR:
         {
-            GLuint maxBindings = mglSafeMaxVertexAttribBindings(ctx);
+            GLuint maxBindings = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
             if (index >= maxBindings || index >= MGL_MAX_VERTEX_ATTRIB_BINDINGS) {
                 ERROR_RETURN(GL_INVALID_VALUE);
                 return;
@@ -1404,7 +1303,7 @@ void mglGetIntegeri_v(GLMContext ctx, GLenum target, GLuint index, GLint *data)
         case GL_VERTEX_BINDING_STRIDE:
         case GL_VERTEX_BINDING_DIVISOR:
         {
-            GLuint maxBindings = mglSafeMaxVertexAttribBindings(ctx);
+            GLuint maxBindings = MGL_MAX_VERTEX_ATTRIB_BINDINGS;
             if (index >= maxBindings || index >= MGL_MAX_VERTEX_ATTRIB_BINDINGS) {
                 ERROR_RETURN(GL_INVALID_VALUE);
                 return;
@@ -2265,7 +2164,7 @@ static GLboolean mglInternalFormatTargetLayered(GLenum target)
 
 static GLint64 mglPositiveStateOrFallback(GLuint value, GLint64 fallback)
 {
-    if (value == 0u || value == 0x01010101u || value > (GLuint)INT_MAX) {
+    if (value == 0u || value > (GLuint)INT_MAX) {
         return fallback;
     }
     return (GLint64)value;
@@ -2277,7 +2176,7 @@ static GLint64 mglInternalFormatMaxWidth(GLMContext ctx, GLenum target)
         case GL_RENDERBUFFER:
             return mglPositiveStateOrFallback(ctx ? ctx->state.var.max_renderbuffer_size : 0u, 16384);
         case GL_TEXTURE_BUFFER:
-            return mglSafeMaxTextureBufferSize(ctx);
+            return ctx ? STATE_VAR(max_texture_buffer_size) : 0;
         case GL_TEXTURE_RECTANGLE:
             return mglPositiveStateOrFallback(ctx ? ctx->state.var.max_rectangle_texture_size : 0u, 16384);
         case GL_TEXTURE_CUBE_MAP:
