@@ -1,39 +1,68 @@
-# MGL (Metal-GL)
+# MGL
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)]()
-[![OpenGL](https://img.shields.io/badge/OpenGL-4.6-green.svg)]()
-[![Metal](https://img.shields.io/badge/Metal-3.0-orange.svg)]()
+## OpenGL 4.6 and ES 3.x on Metal
 
-**MGL** is a general-purpose OpenGL 4.6 and OpenGL ES 3.x driver backed by Apple Metal, allowing OpenGL applications to run on macOS without modifying their rendering code.
+MGL is an implementation of OpenGL 4.6 Core and OpenGL ES 3.x on top of Apple Metal for macOS.
 
-> **Project note:** This repository is a fork of [openglonmetal/MGL](https://github.com/openglonmetal/MGL) developed primarily through AI-assisted coding. If you prefer not to use AI-generated code, this project is not for you.
+## Supported Functionality
 
-## Overview
+- Vertex Arrays (VAOs) and Buffers (VBOs, EBOs, UBOs, SSBOs, PBOs, mapped buffers, fences)
+- Textures (1D/2D/3D/array/cube/rectangle/multisample, compressed formats, mipmaps) and Samplers
+- Shaders and Programs (Vertex, Fragment, Compute, Tessellation)
+- Transform Feedback
+- Framebuffer Objects (FBOs), Renderbuffers, and Drawbuffers (MRT)
+- Alpha Blending, Depth Testing, and Stencil Testing
+- Direct, Element, Instanced, Multi-Draw, Indirect, and Conditional Rendering
+- Uniforms, UBOs, and SSBOs
+- Optional MetalFX spatial and temporal upscaling C API (`MGL/include/mgl_fx.h`, macOS 13.0+)
 
-Apple deprecated OpenGL on macOS at WWDC 2018, leaving the system driver frozen at OpenGL 4.1 with a `GL_MAX_VERTEX_ATTRIBS` limit of 16. MGL translates modern OpenGL 4.6 features — including compute shaders, SSBOs, DSA, indirect parameters, and `GL_MAX_VERTEX_ATTRIBS = 30` — onto Apple Metal.
+## GLFW Support
 
-**Current priority:** GL46CTS specification conformance. Complex real-world workloads (such as Minecraft with modern shader/rendering mods) are used as integration tests and may regress intermittently while conformance fixes land.
+A modified version of GLFW is maintained in `external/glfw` to create MGL-backed Metal contexts in place of the default macOS OpenGL context. `make` builds it as `build/libglfw.dylib` linked against `libmgl.dylib`.
 
----
+## How MGL Works
 
-## Requirements
+### Dispatch & State Machine
 
-- macOS 14 or newer (Apple Silicon / ARM64)
+Each OpenGL entry point starts in `MGL/src/gl_core.c` (or `MGL/src/gl_es.c` for ES), looks up the current `GLMContext`, and dispatches through `ctx->dispatch.*` into the `mgl*` implementation in `MGL/src/`.
+
+`mgl*` functions validate parameters, update the GL state machine, and mark dirty bits on `STATE(dirty_bits)`.
+
+### Mapping OpenGL State to Metal
+
+State changes are evaluated lazily on GPU-issuing commands (draws, compute dispatches, copies, clears, blits). Those paths cross from C into the Objective-C Metal backend (`MGL/src/MGLRenderer.m` and its categories such as `MGLRenderer+RenderPass.m`, `MGLRenderer+FX.m`, etc.) via `ctx->mtl_funcs.*`.
+
+Before encoding a command, `processGLState` flushes dirty GL state into Metal objects (`MTLRenderPipelineState`, `MTLDepthStencilState`, `MTLRenderCommandEncoder`, vertex/fragment/compute buffers, textures, and samplers).
+
+### Shader Pipeline (GLSL to Metal)
+
+GLSL shaders are compiled and translated to Metal Shading Language (MSL) at compile/link time:
+
+```text
+GLSL
+  -> glslang (preprocess & compile)
+  -> SPIR-V (reflection & optional SPIRV-Tools optimization)
+  -> SPIRV-Cross (MSL code generation)
+  -> Metal shader library
+```
+
+## Build
+
+### Requirements
+
+- macOS (optional MetalFX support requires macOS 13.0+ and is weakly linked via `-weak_framework MetalFX`)
 - Xcode Command Line Tools
 - Homebrew
 - CMake
 
-## Quick Start
-
-### 1. Clone the repository
+### 1. Clone
 
 ```bash
 git clone https://github.com/Bia951/MGL-minecraft.git
 cd MGL-minecraft
 ```
 
-### 2. Install and build external dependencies
+### 2. Build external dependencies
 
 ```bash
 make install-pkgdeps
@@ -43,31 +72,27 @@ cd external
 cd ..
 ```
 
+`external/clone_external.sh` clones `OpenGL-Registry`, `r58Playz/SPIRV-Cross` (`uniform-constants` branch), `SPIRV-Headers`, `SPIRV-Tools`, `ezxml`, and `glslang`. `external/glfw` is maintained directly in this repository.
+
 ### 3. Build MGL
 
 ```bash
 make
 ```
 
-### Build Outputs
-
-Artifacts are written to `build/`:
+The default target (`make lib`) builds:
 
 | Artifact | Description |
 | --- | --- |
-| `build/libmgl.dylib` | OpenGL 4.6 Core dynamic library |
-| `build/libmgl_es.dylib` | OpenGL ES 3.x dynamic library |
-| `build/libglfw.dylib` | Modified GLFW library bound to MGL |
-
----
+| `build/libmgl.dylib` | OpenGL 4.6 Core dynamic library (also symlinked as `./libmgl.dylib`) |
+| `build/libmgl_es.dylib` | OpenGL ES 3.x dynamic library (also symlinked as `./libmgl_es.dylib`) |
+| `build/libglfw.dylib` | Modified GLFW dynamic library bound to MGL |
 
 ## Usage
 
 Link against `libmgl.dylib` (and `libglfw.dylib` for GLFW-based applications), or override dynamic library loading at runtime.
 
-### Example: LWJGL / JVM Applications
-
-Pass the following JVM arguments to route LWJGL through MGL:
+For LWJGL / JVM applications:
 
 ```text
 -Dorg.lwjgl.opengl.libname="/path/to/build/libmgl.dylib"
@@ -75,106 +100,52 @@ Pass the following JVM arguments to route LWJGL through MGL:
 -Dorg.lwjgl.opengles.libname="/path/to/build/libmgl_es.dylib"
 ```
 
----
-
-## Architecture Overview
-
-```text
-MGL-minecraft/
-├── MGL/
-│   ├── include/          # OpenGL, MGL, and optional MetalFX C headers
-│   └── src/              # C / C++ / Objective-C Metal backend & GL state
-├── external/             # glslang, SPIRV-Cross, SPIRV-Tools, modified GLFW
-├── benchmark/            # Generic GL workload benchmark harness
-├── test_regression/      # Headless draw, API, VBO, compute, and MetalFX tests
-├── test_mgl/             # Local smoke and functional tests
-├── MGL_Golden_Images/    # Image regression baselines
-├── scripts/              # Regression, stress, ABI, and GL 4.6 indirect test runners
-├── tools/                # Offline SPIR-V/MSL/binding inspection and audit utilities
-├── docs/                 # Profiling and environment variable documentation
-├── config.mk.example     # Optional local build overlay (ASan / UBSan)
-└── Makefile              # Primary build and test entry point
-```
-
-### Shader Pipeline
-
-GLSL shaders are translated to Metal Shading Language (MSL) at compile/link time:
-
-```text
-GLSL (140 / 330 / 420 / 450 / 460)
-  -> glslang (preprocess & compile)
-  -> SPIR-V (reflection & optional private transforms)
-  -> SPIRV-Cross (MSL code generation)
-  -> Metal shader library
-```
-
-Legacy shaders (140/330) are upgraded where needed, with automatic UBO/SSBO binding assignment and extension compatibility handling.
-
-### State Management & Rendering
-
-- **Dirty-bit synchronization:** GL state mutations mark dirty bits (`STATE(dirty_bits)`) and flush to Metal lazily before draw/dispatch via `processGLState()`.
-- **Metal backend (`MGLRenderer.m`):** Manages command buffers, render/compute/blit encoders, pipeline state caching, and render-target/depth sampling mirrors.
-- **MetalFX upscaling (optional):** MGL exposes an experimental C API for spatial upscaling, temporal upscaling, and native-resolution temporal antialiasing. See [MGL/include/mgl_fx.h](MGL/include/mgl_fx.h) for ABI, texture format, and motion-vector contracts.
-
----
-
 ## Testing & Verification
 
-Common `Makefile` targets:
+`Makefile` targets:
 
 ```bash
-make test-regression      # Build headless draw-pipeline regression suite
-make test-mapped-vertex   # Build mapped VBO and fence synchronization tests
-make test-upstream-api    # Build & run headless GL API conformance tests
-make test-packed-uniforms # Build & run packed uniform tests
-make test-point-size      # Build & run point-size saturation tests
-make test-metalfx         # Build & run MetalFX C API tests
-make bench                # Build generic GL benchmark harness
+make test-regression          # Build headless draw-pipeline regression suite
+make test-mapped-vertex       # Build mapped VBO and fence synchronization test
+make test-upstream-api        # Build & run headless GL API regression tests
+make test-renderer-invariants # Build & run renderer invariant tests
+make test-packed-uniforms     # Build & run packed uniform tests
+make test-point-size          # Build & run point-size saturation tests
+make test-draw-variants       # Build & run draw-path variant tests
+make test-metalfx             # Build & run MetalFX C API tests
+make bench                    # Build generic GL benchmark harness (MGL)
+make bench-system             # Build generic GL benchmark harness (system Apple OpenGL)
 ```
 
-Additional runner scripts:
+Runner scripts:
 
 ```bash
-scripts/test_gl46_indirect.sh   # 11 headless compute / SSBO / indirect / Hi-Z tests
-scripts/check_glfw_abi.sh       # Verify exported GLFW 3.4 symbols in libglfw.dylib
-scripts/stress_loop.sh 50       # Repeat regression suite to catch nondeterminism
+scripts/test_gl46_indirect.sh
+scripts/check_glfw_abi.sh
+scripts/run_regression_tests.sh
+scripts/stress_loop.sh 50
 ```
 
-### Sanitizers (ASan / UBSan)
-
-Copy `config.mk.example` to `config.mk` to instrument both `libmgl.dylib` and the test host with AddressSanitizer and UndefinedBehaviorSanitizer. Both binaries must be instrumented together; see `config.mk.example` for the exact invocation.
-
----
+To build with AddressSanitizer and UndefinedBehaviorSanitizer, copy `config.mk.example` to `config.mk` and follow the instructions in that file.
 
 ## Debugging
 
-Enable internal trace logging with `MGL_TRACE_LOG=1`. Logs are written next to `libmgl.dylib` as `mgl-trace-<pid>.log` and are not echoed to `stderr` by default.
+Enable internal trace logging with `MGL_TRACE_LOG=1`. Logs are written next to `libmgl.dylib` as `mgl-trace-<pid>.log` and are not echoed to `stderr` unless `MGL_TRACE_LOG_STDERR=1` is set.
 
 ```bash
 MGL_TRACE_LOG=1 MGL_TRACE_LOG_DRAW=1 MGL_TRACE_LOG_PROGRAMS=91,92
 ```
 
-For the complete list of trace, profiling, and renderer environment variables, see [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
-
----
-
-## Documentation
-
-- [docs/README.md](docs/README.md) — Documentation index
-- [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) — Runtime environment variables and renderer switches
-- [docs/GPU_PROFILING.md](docs/GPU_PROFILING.md) — GPU timing, frame statistics, and measurement methodology
-- [benchmark/README.md](benchmark/README.md) — Generic GL benchmark harness and workload definitions
-
----
-
-## Acknowledgements
-
-- [Khronos Group](https://www.khronos.org/) — SPIRV-Cross, glslang, SPIRV-Tools, VK-GL-CTS
-- [GLFW](https://www.glfw.org/) — Window and context management
-- [openglonmetal/MGL](https://github.com/openglonmetal/MGL) — Upstream MGL framework
-- [Hexeption/MCP-Reborn](https://github.com/Hexeption/MCP-Reborn)
-- [apitrace](https://github.com/apitrace/apitrace)
+See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for all runtime environment variables and [docs/GPU_PROFILING.md](docs/GPU_PROFILING.md) for GPU profiling documentation.
 
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+## Acknowledgements
+
+- [openglonmetal/MGL](https://github.com/openglonmetal/MGL)
+- [53453450/MGL-minecraft](https://github.com/53453450/MGL-minecraft)
+- [Khronos Group](https://www.khronos.org/) — OpenGL Registry, glslang, SPIRV-Cross, SPIRV-Tools, VK-GL-CTS
+- [GLFW](https://www.glfw.org/)
+- [apitrace](https://github.com/apitrace/apitrace)
