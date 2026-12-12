@@ -102,7 +102,8 @@ GLboolean mglUnitPatchPassthrough(const Program *program)
         program->attached_shader_counts[_TESS_EVALUATION_SHADER] > 1 ||
         (size == 1) != !!program->tess_gen_point_mode ||
         (size == 2 && program->tess_gen_mode != GL_ISOLINES) ||
-        (size == 3 && program->tess_gen_mode != GL_TRIANGLES) ||
+        (size == 3 && (program->tess_gen_mode != GL_TRIANGLES ||
+                       program->tess_gen_vertex_order == GL_CW)) ||
         program->tess_gen_spacing == GL_FRACTIONAL_EVEN)
         return GL_FALSE;
 

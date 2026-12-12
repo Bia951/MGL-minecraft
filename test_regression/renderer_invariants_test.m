@@ -4,6 +4,7 @@
 #import "mgl_msl_compat.h"
 #include <assert.h>
 #include "mgl_spirv_compile.h"
+#include "mgl_spirv_optimize.h"
 #include "mgl_ir_postprocess.h"
 
 static void checkLayout(void)
@@ -17,6 +18,8 @@ static void checkLayout(void)
     assert(mglComputeMSLOutputStructSize(
         "struct main0_out { spvUnsafeArray<float2, 1> uv; float2x2 matrix; float4 position; };") == 48);
     assert(!mglComputeMSLOutputStructSize("struct a_out { float4 a[18446744073709551615]; };"));
+    assert(mglComputeMSLOutputStructSize(
+        "struct main0_out { metal::array<metal::float2, 3> p; };") == 24);
     MGLMSLStageInput inputs[3];
     NSUInteger n;
     const char *src = "struct main0_in { char4 unused; float2x3 m /*mgl_attribute(2)*/;"
@@ -45,7 +48,55 @@ static void checkPatchDetection(void)
     eval.src = "void main(){gl_Position=mix(gl_in[0].gl_Position,gl_in[1].gl_Position,gl_TessCoord.x);"
                "gl_Position.x+=1.0;}";
     assert(!mglUnitPatchPassthrough(p));
+    control.src = "layout(vertices=3) out; void main(){"
+        "gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position;"
+        "if(gl_InvocationID==0){gl_TessLevelOuter[0]=1.0;gl_TessLevelOuter[1]=1.0;"
+        "gl_TessLevelOuter[2]=1.0;gl_TessLevelInner[0]=1.0;}}";
+    eval.src = "void main(){gl_Position=gl_in[0].gl_Position*gl_TessCoord.x+"
+        "gl_in[1].gl_Position*gl_TessCoord.y+gl_in[2].gl_Position*gl_TessCoord.z;}";
+    p->tess_control_output_vertices = 3;
+    p->tess_gen_mode = GL_TRIANGLES;
+    p->tess_gen_spacing = GL_EQUAL;
+    p->tess_gen_vertex_order = GL_CCW;
+    assert(mglUnitPatchPassthrough(p));
+    p->tess_gen_vertex_order = GL_CW;
+    assert(!mglUnitPatchPassthrough(p));
     free(p);
+}
+
+static void checkInstanceInterface(void)
+{
+    unsigned *words = NULL;
+    size_t count = 0;
+    assert(!mglLowerInstanceID(NULL, &count));
+    assert(!mglLowerInstanceID(&words, NULL));
+    assert(!mglLowerInstanceID(&words, &count));
+
+    // The entry-point name "main" uses a separate NUL word.
+    const unsigned module[] = {
+        SpvMagicNumber, 0x00010300u, 0, 10, 0,
+        (7u << 16) | SpvOpEntryPoint, SpvExecutionModelVertex, 1, 0x6e69616du, 0, 2, 3,
+        (4u << 16) | SpvOpDecorate, 2, SpvDecorationBuiltIn, SpvBuiltInInstanceId,
+        (4u << 16) | SpvOpDecorate, 3, SpvDecorationBuiltIn, SpvBuiltInBaseInstance,
+        (4u << 16) | SpvOpVariable, 4, 2, SpvStorageClassInput,
+        (4u << 16) | SpvOpVariable, 4, 3, SpvStorageClassInput,
+        (4u << 16) | SpvOpLoad, 5, 6, 2,
+    };
+    for (unsigned listed = 0; listed <= 1; ++listed) {
+        count = sizeof(module) / sizeof(*module) - !listed;
+        words = malloc(count * sizeof(*words));
+        assert(words);
+        if (listed) {
+            memcpy(words, module, sizeof(module));
+        } else {
+            memcpy(words, module, 11 * sizeof(*words));
+            words[5] -= 1u << 16;
+            memcpy(words + 11, module + 12, (count - 11) * sizeof(*words));
+        }
+        assert(mglLowerInstanceID(&words, &count));
+        assert(words[5] >> 16 == 7 && words[10] == 2 && words[11] == 3);
+        free(words);
+    }
 }
 
 static void checkBindings(GLMContext ctx)
@@ -99,6 +150,12 @@ static void checkReflection(GLMContext ctx)
         Program *p = searchHashTable(&STATE(program_table), program);
         assert(p && p->uses_vertex_id == (i == 0) && !p->uses_primitive_id);
         assert(p->vertexAttribUsageMask == (i ? 2u : 8u));
+        if (!i) {
+            p->tess_gen_spacing = GL_FRACTIONAL_EVEN;
+            p->tess_gen_vertex_order = GL_CW;
+        } else {
+            assert(!p->tess_gen_spacing && !p->tess_gen_vertex_order);
+        }
     }
     assert(glGetUniformLocation(program, "m[0]") == 6);
     assert(glGetUniformLocation(program, "m[1]") == 7);
@@ -159,6 +216,7 @@ int main(void)
     @autoreleasepool {
         checkLayout();
         checkPatchDetection();
+        checkInstanceInterface();
         GLMContext ctx = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT, 0, 0);
         if (!ctx || !CppCreateMGLRendererHeadless(ctx)) return 2;
         MGLsetCurrentContext(ctx);

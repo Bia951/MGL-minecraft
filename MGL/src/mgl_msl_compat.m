@@ -242,7 +242,9 @@ static bool mglMSLMemberLayout(const char *member, MGLMSLMemberLayout *layout)
     NSUInteger count = 1;
     const char *p = member;
     unsigned depth = 0;
-    while (!strncmp(p, "spvUnsafeArray<", 15) || !strncmp(p, "array<", 6)) {
+    for (;;) {
+        if (!strncmp(p, "metal::", 7)) p += 7;
+        if (strncmp(p, "spvUnsafeArray<", 15) && strncmp(p, "array<", 6)) break;
         p = strchr(p, '<') + 1;
         while (isspace((unsigned char)*p)) ++p;
         ++depth;
