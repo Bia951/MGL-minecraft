@@ -63,6 +63,7 @@ API_AVAILABLE(macos(13.0))
     BOOL reversedDepth;
     BOOL hasMask;
     BOOL needsReset;
+    BOOL bottomOrigin;
 }
 @end
 
@@ -340,7 +341,10 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     [self endRenderEncodingLocked];
     if (![self ensureWritableCommandBufferLocked:"MetalFX temporal upscale"]) return MGL_FX_ENCODING_FAILED;
 
-    // Normalize row order so jitter and vector signs always follow the public ABI.
+    // History stays in the first frame's row order until the next reset.
+    BOOL reset = stream->needsReset || (frame->flags & MGL_FX_TEMPORAL_RESET) != 0;
+    if (reset) stream->bottomOrigin = mglFXBottomOrigin(objects[MGLFXColor]);
+    float ySign = stream->bottomOrigin ? -1.0f : 1.0f;
     id<MTLFXTemporalScaler> scaler = stream->scaler;
     MTLTextureUsage maskUsage = 0;
 #if MGL_FX_HAS_REACTIVE_MASK
@@ -354,7 +358,7 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     for (NSUInteger role = 0; role < MGLFXTextureCount; ++role) {
         id<MTLTexture> texture = textures[role];
         if (!texture) continue;
-        BOOL reverseRows = mglFXBottomOrigin(objects[role]);
+        BOOL reverseRows = mglFXBottomOrigin(objects[role]) != stream->bottomOrigin;
         BOOL output = role == MGLFXOutput;
         if (!reverseRows && (texture.usage & usages[role]) == usages[role] &&
             (!output || texture.storageMode == MTLStorageModePrivate)) {
@@ -376,11 +380,11 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     }
 
     scaler.depthReversed = reversedDepth;
-    scaler.reset = stream->needsReset || (frame->flags & MGL_FX_TEMPORAL_RESET) != 0;
+    scaler.reset = reset;
     scaler.motionVectorScaleX = frame->motionScaleX;
-    scaler.motionVectorScaleY = frame->motionScaleY;
+    scaler.motionVectorScaleY = ySign * frame->motionScaleY;
     scaler.jitterOffsetX = frame->jitterX;
-    scaler.jitterOffsetY = frame->jitterY;
+    scaler.jitterOffsetY = ySign * frame->jitterY;
     scaler.preExposure = 1.0f;
     scaler.inputContentWidth = inputs[MGLFXColor].width;
     scaler.inputContentHeight = inputs[MGLFXColor].height;
@@ -411,7 +415,7 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     id<MTLTexture> resolved = inputs[MGLFXOutput];
     BOOL destinationBottom = mglFXBottomOrigin(objects[MGLFXOutput]);
     if (destination != resolved) {
-        BOOL copied = destinationBottom
+        BOOL copied = destinationBottom != stream->bottomOrigin
             ? [self copyComputeImageFromTexture:resolved level:0 toTexture:destination level:0]
             : [self blitFXColorFrom:resolved to:destination];
         if (!copied) return MGL_FX_ENCODING_FAILED;

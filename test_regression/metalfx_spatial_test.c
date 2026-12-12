@@ -62,6 +62,19 @@ static void upload(GLuint texture, unsigned size, GLenum channels, const float *
     glTextureSubImage2D(texture, 0, 0, 0, size, size, channels, GL_FLOAT, data);
 }
 
+static void draw_split(GLuint input_fbo, unsigned split)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, input_fbo);
+    glViewport(0, 0, 32, 32);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, split);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+}
+
 static int check_temporal(uint32_t capabilities, int hdr)
 {
     uint32_t stream = mglFXCreateTemporal(MGL_FX_ABI_VERSION_1);
@@ -72,6 +85,8 @@ static int check_temporal(uint32_t capabilities, int hdr)
     float color[32 * 32 * 4];
     GLenum format = hdr ? GL_RGBA16F : GL_RGBA8;
     GLuint source = create_storage(format, 32, 1);
+    GLuint rendered = create_storage(format, 32, 1);
+    GLuint input_fbo = attach(rendered);
     GLuint depth_texture = create_storage(hdr ? GL_DEPTH_COMPONENT32F : GL_R32F, 32, 1);
     GLuint motion = create_storage(GL_RG16F, 32, 1);
     GLuint mask = (capabilities & MGL_FX_CAP_REACTIVE_MASK) ? create_storage(GL_R8, 32, 1) : 0;
@@ -110,7 +125,15 @@ static int check_temporal(uint32_t capabilities, int hdr)
                 depth[index] = lower ? 0.4f : 0.6f;
                 vectors[2 * index + 1] = sample ? (lower ? 2.0f : -0.5f) : 0;
             }
-            upload(source, 32, GL_RGBA, color);
+            // Switch row order mid-history, then start the resized stream with a rendered input.
+            if (!hdr && ((pass == 0 && sample == 1) || (pass == 1 && sample != 1))) {
+                draw_split(input_fbo, split);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                frame.colorTexture = rendered;
+            } else {
+                upload(source, 32, GL_RGBA, color);
+                frame.colorTexture = source;
+            }
             upload(depth_texture, 32, hdr ? GL_DEPTH_COMPONENT : GL_RED, depth);
             upload(motion, 32, GL_RG, vectors);
             frame.flags = !pass && !sample ? MGL_FX_TEMPORAL_RESET : 0;
@@ -128,7 +151,8 @@ static int check_temporal(uint32_t capabilities, int hdr)
         glGetTextureImage(copy, 0, GL_RGBA, GL_FLOAT, sizeof(pixels), pixels);
         const float *bottom = pixels + ((width / 8) * width + width / 2) * 4;
         const float *top = pixels + ((width * 7 / 8) * width + width / 2) * 4;
-        int rows_ok = bottom[0] > magnitude * 0.8f && bottom[1] < 0.2f &&
+        const float *center = pixels + ((width / 2) * width + width / 2) * 4;
+        int rows_ok = center[0] > center[1] && bottom[0] > magnitude * 0.8f && bottom[1] < 0.2f &&
                       top[0] < 0.2f && top[1] > magnitude * 0.8f;
         fprintf(stderr, "temporal hdr=%d width=%u bottom=(%.3f,%.3f) top=(%.3f,%.3f)\n",
                 hdr, width, bottom[0], bottom[1], top[0], top[1]);
@@ -142,8 +166,9 @@ static int check_temporal(uint32_t capabilities, int hdr)
     failed |= mglFXDestroyTemporal(stream) != MGL_FX_INVALID_CONFIGURATION;
     stream = mglFXCreateTemporal(MGL_FX_ABI_VERSION_1);
     failed |= !stream || mglFXDestroyTemporal(stream) != MGL_FX_OK;
-    GLuint inputs[] = {source, depth_texture, motion, mask};
-    glDeleteTextures(4, inputs);
+    glDeleteFramebuffers(1, &input_fbo);
+    GLuint inputs[] = {source, depth_texture, motion, mask, rendered};
+    glDeleteTextures(5, inputs);
     return failed;
 }
 
@@ -212,15 +237,7 @@ static int check_spatial(void)
     GLuint input_fbo = attach(source);
     GLuint output_fbo = attach(render_output);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, input_fbo);
-    glViewport(0, 0, 32, 32);
-    glClearColor(0, 1, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, 0, 32, 16);
-    glClearColor(1, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glDisable(GL_SCISSOR_TEST);
+    draw_split(input_fbo, 16);
 
     int failed = mglFXUpscaleSpatial(1, source, source, 0) != MGL_FX_INVALID_TEXTURE;
     failed |= mglFXUpscaleSpatial(1, source, output, 9) != MGL_FX_INVALID_CONFIGURATION;
