@@ -2240,42 +2240,8 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
         return MGL_BATCH_PATH_DIRECT;
     }
 
-    MGLBatchPath scheduledPath = [self scheduleDrawBatch:batch context:glm_ctx];
-    switch (scheduledPath) {
-        case MGL_BATCH_PATH_STREAM_MERGE:
-            [self traceReplayBatch:batch
-                           context:glm_ctx
-                           flushId:flushId
-                        batchIndex:batchIndex
-                             phase:"PARALLEL_ISSUE_STREAM_MERGE"];
-            [self issueStreamMergedBatch:batch context:glm_ctx];
-            break;
-        case MGL_BATCH_PATH_MDI:
-            [self traceReplayBatch:batch
-                           context:glm_ctx
-                           flushId:flushId
-                        batchIndex:batchIndex
-                             phase:"PARALLEL_ISSUE_MDI"];
-            [self issueMDIBatch:batch context:glm_ctx];
-            break;
-        case MGL_BATCH_PATH_ICB:
-            [self traceReplayBatch:batch
-                           context:glm_ctx
-                           flushId:flushId
-                        batchIndex:batchIndex
-                             phase:"PARALLEL_ISSUE_ICB"];
-            [self issueIndirectCommandBufferBatch:batch context:glm_ctx];
-            break;
-        default:
-            [self traceReplayBatch:batch
-                           context:glm_ctx
-                           flushId:flushId
-                        batchIndex:batchIndex
-                             phase:"PARALLEL_ISSUE_DIRECT"];
-            [self issueDirectBatch:batch context:glm_ctx];
-            break;
-    }
-
+    MGLBatchPath scheduledPath = [self issueDrawBatch:batch context:glm_ctx flushId:flushId
+                                           batchIndex:batchIndex parallel:YES];
     [self recordBatchCommandStats:batch context:glm_ctx];
 
     /* Capture post-batch dedup state back to the worker. */
@@ -3075,6 +3041,24 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     }
 }
 
+typedef struct {
+    uint32_t batches[MGL_BATCH_PATH_COUNT];
+    uint32_t commands[MGL_BATCH_PATH_COUNT];
+} MGLReplayCounts;
+
+static void mglCountReplay(MGLReplayCounts *counts, MGLBatchPath path, uint32_t commands)
+{
+    counts->batches[path]++;
+    counts->commands[path] += commands;
+    if (path == MGL_BATCH_PATH_DIRECT) {
+        MGL_PERF_INC(g_mglBatchesDirectSinceSwap);
+        MGL_PERF_ADD(g_mglDrawDirectSinceSwap, commands);
+    } else if (path == MGL_BATCH_PATH_STREAM_MERGE) {
+        MGL_PERF_INC(g_mglBatchesStreamMergedSinceSwap);
+        MGL_PERF_ADD(g_mglDrawStreamMergedSinceSwap, commands);
+    }
+}
+
 - (void)flushDrawBuffer:(GLMContext)glm_ctx
 {
     ctx = glm_ctx;
@@ -3088,14 +3072,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
     BOOL traceFlush = kMGLDiagnosticStateLogs &&
                       (flushHit <= 16ull || (flushHit % 512ull) == 0ull ||
                        cb->total_commands >= 128ull);
-    uint32_t mdiBatchCount = 0;
-    uint32_t mdiCommandCount = 0;
-    uint32_t icbBatchCount = 0;
-    uint32_t icbCommandCount = 0;
-    uint32_t directBatchCount = 0;
-    uint32_t directCommandCount = 0;
-    uint32_t streamMergedBatchCount = 0;
-    uint32_t streamMergedCommandCount = 0;
+    MGLReplayCounts counts = {0};
     uint32_t skippedCommandCount = 0;
 
     GLMState savedState;
@@ -3293,32 +3270,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                                                  executed:&exec0];
                     [subEncoder0 endEncoding];
 
-                    if (exec0) {
-                        switch (path0) {
-                            case MGL_BATCH_PATH_STREAM_MERGE:
-                                streamMergedBatchCount++;
-                                streamMergedCommandCount += batch->command_count;
-                                MGL_PERF_INC(g_mglBatchesStreamMergedSinceSwap);
-                                MGL_PERF_ADD(g_mglDrawStreamMergedSinceSwap,
-                                             batch->command_count);
-                                break;
-                            case MGL_BATCH_PATH_MDI:
-                                mdiBatchCount++;
-                                mdiCommandCount += batch->command_count;
-                                break;
-                            case MGL_BATCH_PATH_ICB:
-                                icbBatchCount++;
-                                icbCommandCount += batch->command_count;
-                                break;
-                            default:
-                                directBatchCount++;
-                                directCommandCount += batch->command_count;
-                                MGL_PERF_INC(g_mglBatchesDirectSinceSwap);
-                                MGL_PERF_ADD(g_mglDrawDirectSinceSwap,
-                                             batch->command_count);
-                                break;
-                        }
-                    }
+                    if (exec0) mglCountReplay(&counts, path0, batch->command_count);
 
                     /* --- Worker 1: create subEncoder1, encode batch[b+1], end --- */
                     id<MTLRenderCommandEncoder> subEncoder1 =
@@ -3349,32 +3301,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                                                  executed:&exec1];
                     [subEncoder1 endEncoding];
 
-                    if (exec1) {
-                        switch (path1) {
-                            case MGL_BATCH_PATH_STREAM_MERGE:
-                                streamMergedBatchCount++;
-                                streamMergedCommandCount += batch1->command_count;
-                                MGL_PERF_INC(g_mglBatchesStreamMergedSinceSwap);
-                                MGL_PERF_ADD(g_mglDrawStreamMergedSinceSwap,
-                                             batch1->command_count);
-                                break;
-                            case MGL_BATCH_PATH_MDI:
-                                mdiBatchCount++;
-                                mdiCommandCount += batch1->command_count;
-                                break;
-                            case MGL_BATCH_PATH_ICB:
-                                icbBatchCount++;
-                                icbCommandCount += batch1->command_count;
-                                break;
-                            default:
-                                directBatchCount++;
-                                directCommandCount += batch1->command_count;
-                                MGL_PERF_INC(g_mglBatchesDirectSinceSwap);
-                                MGL_PERF_ADD(g_mglDrawDirectSinceSwap,
-                                             batch1->command_count);
-                                break;
-                        }
-                    }
+                    if (exec1) mglCountReplay(&counts, path1, batch1->command_count);
 
                     /* End the parallel encoder — this finalizes the pass
                      * and triggers load/store actions. */
@@ -3458,55 +3385,9 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
             lastKeyValid = YES;
             MGL_PERF_INC(g_mglBatchesReplayedSinceSwap);
 
-            MGLBatchPath scheduledPath = [self scheduleDrawBatch:batch context:glm_ctx];
-            switch (scheduledPath) {
-                case MGL_BATCH_PATH_STREAM_MERGE:
-                    streamMergedBatchCount++;
-                    streamMergedCommandCount += batch->command_count;
-                    MGL_PERF_INC(g_mglBatchesStreamMergedSinceSwap);
-                    MGL_PERF_ADD(g_mglDrawStreamMergedSinceSwap,
-                                 batch->command_count);
-                    [self traceReplayBatch:batch
-                                   context:glm_ctx
-                                   flushId:flushHit
-                                batchIndex:b
-                                     phase:"ISSUE_STREAM_MERGE"];
-                    [self issueStreamMergedBatch:batch context:glm_ctx];
-                    break;
-                case MGL_BATCH_PATH_MDI:
-                    mdiBatchCount++;
-                    mdiCommandCount += batch->command_count;
-                    [self traceReplayBatch:batch
-                                   context:glm_ctx
-                                   flushId:flushHit
-                                batchIndex:b
-                                     phase:"ISSUE_MDI"];
-                    [self issueMDIBatch:batch context:glm_ctx];
-                    break;
-                case MGL_BATCH_PATH_ICB:
-                    icbBatchCount++;
-                    icbCommandCount += batch->command_count;
-                    [self traceReplayBatch:batch
-                                   context:glm_ctx
-                                   flushId:flushHit
-                                batchIndex:b
-                                     phase:"ISSUE_ICB"];
-                    [self issueIndirectCommandBufferBatch:batch context:glm_ctx];
-                    break;
-                default:
-                    directBatchCount++;
-                    directCommandCount += batch->command_count;
-                    MGL_PERF_INC(g_mglBatchesDirectSinceSwap);
-                    MGL_PERF_ADD(g_mglDrawDirectSinceSwap, batch->command_count);
-                    [self traceReplayBatch:batch
-                                   context:glm_ctx
-                                   flushId:flushHit
-                                batchIndex:b
-                                     phase:"ISSUE_DIRECT"];
-                    [self issueDirectBatch:batch context:glm_ctx];
-                    break;
-            }
-
+            MGLBatchPath path = [self issueDrawBatch:batch context:glm_ctx flushId:flushHit
+                                          batchIndex:b parallel:NO];
+            mglCountReplay(&counts, path, batch->command_count);
             [self recordBatchCommandStats:batch context:glm_ctx];
         } /* sequentialBatch */
         }
@@ -3520,10 +3401,10 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
               (unsigned long long)flushHit,
               cb->batch_count, cb->total_commands,
               cb->array_cmd_count, cb->element_cmd_count,
-              streamMergedBatchCount, streamMergedCommandCount,
-              mdiBatchCount, mdiCommandCount,
-              icbBatchCount, icbCommandCount,
-              directBatchCount, directCommandCount,
+              counts.batches[MGL_BATCH_PATH_STREAM_MERGE], counts.commands[MGL_BATCH_PATH_STREAM_MERGE],
+              counts.batches[MGL_BATCH_PATH_MDI], counts.commands[MGL_BATCH_PATH_MDI],
+              counts.batches[MGL_BATCH_PATH_ICB], counts.commands[MGL_BATCH_PATH_ICB],
+              counts.batches[MGL_BATCH_PATH_DIRECT], counts.commands[MGL_BATCH_PATH_DIRECT],
               skippedCommandCount);
     }
     [self teardownBatchReplayForContext:glm_ctx savedState:&savedState
@@ -3540,31 +3421,61 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
         return MGL_BATCH_PATH_STREAM_MERGE;
     }
 
-    if (mglEnvFlagEnabled("MGL_ENABLE_ICB_BATCH") &&
-        !mglEnvFlagEnabled("MGL_DISABLE_ICB_BATCH") &&
-        batch->key.primitive_type != 0xFFu) {
-        if (@available(macOS 10.14, *)) {
-            return MGL_BATCH_PATH_ICB;
-        }
+    // Both indirect paths bypass primitive expansion and per-draw cull bindings.
+    if (!batch->mdi_compatible || batch->key.primitive_type == 0xFFu ||
+        mglPolygonModePointForDrawMode(glm_ctx, batch->commands[0].mode)) {
+        return MGL_BATCH_PATH_DIRECT;
+    }
+    if (batch->uses_elements) {
+        uint32_t restart;
+        if (mglPrimitiveRestartIndexForType(glm_ctx, batch->commands[0].indexType, &restart))
+            return MGL_BATCH_PATH_DIRECT;
+    } else {
+        Program *vs = mglResolveProgramForStageFromState(glm_ctx, _VERTEX_SHADER);
+        if (vs && vs->spirv[_VERTEX_SHADER].uses_cull_distance_emulation)
+            return MGL_BATCH_PATH_DIRECT;
     }
 
-    if (!mglEnvFlagEnabled("MGL_DISABLE_MDI") &&
-        batch->mdi_compatible &&
-        batch->command_count >= MGL_MDI_MIN_BATCH_SIZE &&
-        !mglPolygonModePointForDrawMode(glm_ctx, batch->commands[0].mode)) {
-        bool primitiveRestart = false;
-        if (batch->uses_elements) {
-            uint32_t dummy;
-            primitiveRestart = mglPrimitiveRestartIndexForType(glm_ctx,
-                                                               batch->commands[0].indexType,
-                                                               &dummy);
-        }
-        if (!primitiveRestart) {
-            return MGL_BATCH_PATH_MDI;
-        }
+    if (mglEnvFlagEnabled("MGL_ENABLE_ICB_PIPELINES") &&
+        mglEnvFlagEnabled("MGL_ENABLE_ICB_BATCH") && !mglEnvFlagEnabled("MGL_DISABLE_ICB_BATCH")) {
+        if (@available(macOS 10.14, *)) return MGL_BATCH_PATH_ICB;
     }
-
+    if (batch->command_count >= MGL_MDI_MIN_BATCH_SIZE && !mglEnvFlagEnabled("MGL_DISABLE_MDI"))
+        return MGL_BATCH_PATH_MDI;
     return MGL_BATCH_PATH_DIRECT;
+}
+
+- (MGLBatchPath)issueDrawBatch:(MGLDrawBatch *)batch context:(GLMContext)context
+                       flushId:(uint64_t)flushId batchIndex:(uint32_t)index parallel:(BOOL)parallel
+{
+    MGLBatchPath path = [self scheduleDrawBatch:batch context:context];
+    if (mglTraceLogIsEnabled()) {
+        static const char *const phases[MGL_BATCH_PATH_COUNT][2] = {
+            [MGL_BATCH_PATH_DIRECT] = {"ISSUE_DIRECT", "PARALLEL_ISSUE_DIRECT"},
+            [MGL_BATCH_PATH_MDI] = {"ISSUE_MDI", "PARALLEL_ISSUE_MDI"},
+            [MGL_BATCH_PATH_ICB] = {"ISSUE_ICB", "PARALLEL_ISSUE_ICB"},
+            [MGL_BATCH_PATH_STREAM_MERGE] = {"ISSUE_STREAM_MERGE", "PARALLEL_ISSUE_STREAM_MERGE"},
+        };
+        [self traceReplayBatch:batch context:context flushId:flushId batchIndex:index
+                         phase:phases[path][parallel ? 1 : 0]];
+    }
+    switch (path) {
+        case MGL_BATCH_PATH_STREAM_MERGE:
+            [self issueStreamMergedBatch:batch context:context];
+            break;
+        case MGL_BATCH_PATH_MDI:
+            [self issueMDIBatch:batch context:context];
+            break;
+        case MGL_BATCH_PATH_ICB:
+            // A failed ICB build has not executed any commands. Replay the whole batch once.
+            if ([self issueIndirectCommandBufferBatch:batch context:context]) break;
+            path = MGL_BATCH_PATH_DIRECT;
+            /* fall through */
+        default:
+            [self issueDirectBatch:batch context:context];
+            break;
+    }
+    return path;
 }
 
 - (void)restoreStateForBatch:(MGLDrawBatch *)batch
@@ -4063,11 +3974,6 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
                           reason:"icb_unsupported_primitive"];
         return NO;
     }
-    if (!mglEnvFlagEnabled("MGL_ENABLE_ICB_BATCH") ||
-        mglEnvFlagEnabled("MGL_DISABLE_ICB_BATCH")) {
-        return NO;
-    }
-
     if (@available(macOS 10.14, *)) {
         BOOL indexed = batch->uses_elements ? YES : NO;
         MTLIndirectCommandBufferDescriptor *descriptor = [[MTLIndirectCommandBufferDescriptor alloc] init];
@@ -4086,7 +3992,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
             static uint64_t s_icbCreateExceptionCount = 0;
             uint64_t hit = ++s_icbCreateExceptionCount;
             if (hit <= 8ull || (hit % 256ull) == 0ull) {
-                NSLog(@"MGL WARNING: ICB creation failed, falling back to indirect draw loop: %@", exception);
+                NSLog(@"MGL WARNING: ICB creation failed, falling back to direct draws: %@", exception);
             }
             [self traceReplayCommand:batch
                              command:&batch->commands[0]

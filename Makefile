@@ -510,6 +510,7 @@ test-point-size: $(build_dir)/point_size_saturation_test
 test-draw-variants: $(build_dir)/draw_variants_test
 	env -u MGL_DISABLE_DRAW_DEFER DYLD_LIBRARY_PATH=$(build_dir) $<
 	env -u MGL_DISABLE_DRAW_DEFER MGL_DISABLE_MDI=1 MGL_DISABLE_ICB_BATCH=1 DYLD_LIBRARY_PATH=$(build_dir) $<
+	env -u MGL_DISABLE_DRAW_DEFER -u MGL_DISABLE_ICB_BATCH MGL_ENABLE_ICB_PIPELINES=1 MGL_ENABLE_ICB_BATCH=1 DYLD_LIBRARY_PATH=$(build_dir) $<
 	MGL_DISABLE_DRAW_DEFER=1 DYLD_LIBRARY_PATH=$(build_dir) $<
 
 .PHONY: test-draw-variants

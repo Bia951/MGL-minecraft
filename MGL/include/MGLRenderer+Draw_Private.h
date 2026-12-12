@@ -245,6 +245,8 @@ static inline int mglSampleFlipResourceIndex(Program *program, const SpirvResour
 
 // === Draw batch scheduling and execution ===
 - (MGLBatchPath)scheduleDrawBatch:(MGLDrawBatch *)batch context:(GLMContext)glm_ctx;
+- (MGLBatchPath)issueDrawBatch:(MGLDrawBatch *)batch context:(GLMContext)context
+                       flushId:(uint64_t)flushId batchIndex:(uint32_t)index parallel:(BOOL)parallel;
 - (BOOL)checkBatchShouldExecute:(MGLDrawBatch *)batch
                         context:(GLMContext)glm_ctx
                         flushId:(uint64_t)flushId
