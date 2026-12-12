@@ -3496,31 +3496,6 @@ void logDirtyBits(GLMContext ctx)
 #define MGL_PACKED_UNIFORM_ARENA_INITIAL_SIZE (4u * 1024u * 1024u)
 #define MGL_PACKED_UNIFORM_ALIGNMENT 256u
 
-/* Compute the location step per array element from reflected members.
- * For a struct S = { vec4 m0, float m1[2], mat2 m2 }, the step is 4
- * (m0=1 + m1=2 + m2=1 in CTS convention). */
-static GLuint mglPlainStructLocStep(const SpirvResource *res)
-{
-    if (!res || !res->ubo_members || res->ubo_member_count == 0) {
-        return 1;
-    }
-    GLuint max_loc = 0;
-    for (GLuint i = 0; i < res->ubo_member_count; i++) {
-        GLuint end = (GLuint)res->ubo_members[i].location_offset +
-                     (GLuint)res->ubo_members[i].size;
-        if (end > max_loc) {
-            max_loc = end;
-        }
-    }
-    GLuint array_size = (res->gl_array_size > 1) ? (GLuint)res->gl_array_size : 1;
-    if (array_size == 0) array_size = 1;
-    GLuint step = max_loc / array_size;
-    return step > 0 ? step : 1;
-}
-
-/* Compute the byte size of one element of a GL uniform type.
- * Used as a fallback array stride for plain struct uniform members
- * that lack ArrayStride decorations in SPIR-V. */
 /* Copy one GL uniform value into its reflected native Metal layout. Uploads
  * are column-major after glUniformMatrix transpose handling. mat3 uploads may
  * already contain padded columns; all other matrices can arrive tightly packed. */
@@ -3984,7 +3959,8 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                     resource->required_size > 0 &&
                     !mglRendererResourceLooksSamplerLike(resource, spvc_type)) {
 
-                    GLuint loc_step = mglPlainStructLocStep(resource);
+                    GLuint loc_step = resource->uniform_element_locations;
+                    if (!loc_step) return false;
                     GLint base_loc = resource->uniform_location;
                     if (base_loc < 0) {
                         base_loc = (GLint)resource->location;
@@ -4054,9 +4030,7 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                             }
 
                             if (member->size > 1) {
-                                /* Array member: each element stored at a
-                                 * separate location (CTS convention: 1
-                                 * location per leaf element). */
+                                /* Each leaf array element has its own uniform location. */
                                 GLuint elem_stride = member->array_stride > 0
                                     ? (GLuint)member->array_stride : 0;
                                 if (!elem_stride) continue;

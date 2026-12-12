@@ -1180,83 +1180,10 @@ GLint mglSpvcStructMemberArrayStride(spvc_compiler compiler,
     return count ? (GLint)(mglMetalTypeSizeFromSPVC(compiler, member) / count) : 0;
 }
 
-GLint mglGLTypeLocationCount(GLuint gl_type, GLint array_size)
-{
-    GLint element_locations = 1;
-    switch (gl_type) {
-        case GL_FLOAT_MAT2:
-        case GL_FLOAT_MAT2x3:
-        case GL_FLOAT_MAT2x4:
-        case GL_DOUBLE_MAT2:
-        case GL_DOUBLE_MAT2x3:
-        case GL_DOUBLE_MAT2x4:
-            element_locations = 2;
-            break;
-        case GL_FLOAT_MAT3x2:
-        case GL_FLOAT_MAT3:
-        case GL_FLOAT_MAT3x4:
-        case GL_DOUBLE_MAT3x2:
-        case GL_DOUBLE_MAT3:
-        case GL_DOUBLE_MAT3x4:
-            element_locations = 3;
-            break;
-        case GL_FLOAT_MAT4x2:
-        case GL_FLOAT_MAT4x3:
-        case GL_FLOAT_MAT4:
-        case GL_DOUBLE_MAT4x2:
-        case GL_DOUBLE_MAT4x3:
-        case GL_DOUBLE_MAT4:
-            element_locations = 4;
-            break;
-        default:
-            element_locations = 1;
-            break;
-    }
-    if (array_size > 1) {
-        return element_locations * array_size;
-    }
-    return element_locations;
-}
-
-GLint mglSPVCTypeLocationCount(spvc_compiler compiler, spvc_type type)
-{
-    if (!type) {
-        return 1;
-    }
-
-    spvc_basetype base = spvc_type_get_basetype(type);
-    unsigned array_dims = spvc_type_get_num_array_dimensions(type);
-    GLint array_size = (array_dims > 0) ? mglGLArraySizeFromSPVCType(type) : 1;
-    GLint element_locations;
-
-    if (base == SPVC_BASETYPE_STRUCT) {
-        unsigned member_count = spvc_type_get_num_member_types(type);
-        GLint total = 0;
-        for (unsigned i = 0; i < member_count; i++) {
-            spvc_type_id member_type_id = spvc_type_get_member_type(type, i);
-            spvc_type member_type = spvc_compiler_get_type_handle(compiler, member_type_id);
-            total += mglSPVCTypeLocationCount(compiler, member_type);
-        }
-        element_locations = total > 0 ? total : 1;
-    } else {
-        element_locations = mglGLTypeLocationCount(mglGLTypeFromSPVCType(type), 1);
-    }
-
-    if (array_size > 1) {
-        return element_locations * array_size;
-    }
-    return element_locations;
-}
-
-/* CTS-convention location step for struct member offset computation.
- *
- * The Khronos CTS explicit_uniform_location tests advance the per-member
- * location cursor by the member's *array size* (1 for non-array types
- * including matrices), NOT by the spec-correct location count (which
- * would be num_columns for matrices).  This helper mirrors that
- * convention so struct-member location offsets match what the CTS
- * expects.  Only used for struct-member location_offset accumulation;
- * general uniform location assignment still uses mglSPVCTypeLocationCount.
+/* Uniform location count for a SPIR-V type (OpenGL 4.6 §7.4.1 /
+ * ARB_explicit_uniform_location): every non-array leaf uniform type
+ * (scalars, vectors, and matrices) consumes 1 location; arrays consume
+ * array_size * element_locations, and structs sum their members.
  */
 GLint mglSPVCTypeLocationStep(spvc_compiler compiler, spvc_type type)
 {
@@ -1279,8 +1206,6 @@ GLint mglSPVCTypeLocationStep(spvc_compiler compiler, spvc_type type)
         }
         element_step = total > 0 ? total : 1;
     } else {
-        /* CTS convention: every non-array leaf type counts as 1 location,
-         * regardless of matrix columns. */
         element_step = 1;
     }
 
@@ -2586,6 +2511,9 @@ static void mglUnifySynthesizedLooseUniformLocations(Program *program)
             SpirvResource *res = &resources->list[i];
             if (!res->is_packed_uniform) continue;
             res->uniform_location = 0;
+            /* Synthesized blocks use absolute program locations. Holes and
+             * uniforms shared with another stage count toward their span. */
+            res->uniform_element_locations = 0;
             for (GLuint m = 0; m < res->ubo_member_count; m++) {
                 SpirvUBOMember *member = &res->ubo_members[m];
                 const char *name = member->query_name;
@@ -2593,6 +2521,9 @@ static void mglUnifySynthesizedLooseUniformLocations(Program *program)
                 for (size_t index = 0; index < count; index++) {
                     if (strcmp(names[index], name) == 0) {
                         member->location_offset = offsets[index];
+                        GLuint end = (GLuint)(offsets[index] + sizes[index]);
+                        if (end > res->uniform_element_locations)
+                            res->uniform_element_locations = end;
                         break;
                     }
                 }
