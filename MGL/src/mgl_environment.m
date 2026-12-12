@@ -135,6 +135,8 @@ const MGLDiagnostics *mglDiagnostics(void)
         options.debugStructPack = getenv("MGL_DEBUG_STRUCT_PACK") != NULL;
         options.traceTextureHazards = getenv("MGL_TRACE_TEXTURE_HAZARDS") != NULL;
         options.verifyBufferContents = getenv("MGL_VERIFY_VBO_STALE") != NULL;
+        options.traceTextureNames = mglEnvFlagEnabled("MGL_TRACE_TEXTURE_NAMES");
+        options.textureBufferDiagnostics = mglEnvFlagEnabled("MGL_TEXBUFFER_DIAGNOSTICS");
         const char *path = getenv("MGL_CAPTURE_ATTACHMENTS_DIR");
         if (path && *path) options.attachmentDirectory = strdup(path);
         const char *frame = getenv("MGL_CAPTURE_SWAP_FRAME");

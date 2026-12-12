@@ -32,7 +32,7 @@ typedef struct {
 
 const MGLDrawOptions *mglDrawOptions(void);
 
-/* Diagnostic switches traditionally use presence, including a value of 0. */
+/* Legacy presence switches stay enabled even when set to 0. */
 typedef struct {
     BOOL captureFrames;
     uint64_t captureFrame;
@@ -41,6 +41,9 @@ typedef struct {
     BOOL debugStructPack;
     BOOL verifyBufferContents;
     BOOL traceTextureHazards;
+    /* Value-based switches use mglEnvFlagEnabled. */
+    BOOL traceTextureNames;
+    BOOL textureBufferDiagnostics;
 } MGLDiagnostics;
 
 const MGLDiagnostics *mglDiagnostics(void);

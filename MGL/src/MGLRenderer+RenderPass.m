@@ -884,7 +884,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
             NSLog(@"MGL WARNING: Sampler creation failed, using default");
             tex->params.mtl_data = (void *)CFBridgingRetain([_device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]]);
         }
-        if (mglEnvFlagEnabled("MGL_TRACE_TEXTURE_NAMES")) {
+        if (mglDiagnostics()->traceTextureNames) {
             mglTraceLogExternal("SAMPLER_CREATE tex=%u minFilter=0x%x magFilter=0x%x mipFilter=%d minLod=%.3f maxLod=%.3f base=%u max=%u mips=%u",
                                 (unsigned)tex->name,
                                 (unsigned)tex->params.min_filter,
@@ -1192,17 +1192,14 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                         mslNS = [mslNS stringByReplacingCharactersInRange:returnRange withString:cullCheck];
                         compileMSL = [mslNS UTF8String];
                         ptr->spirv[i].uses_cull_distance_emulation = GL_TRUE;
-                        if (getenv("MGL_DUMP_MSL_POST_PACK")) {
+                        if (mglEnvFlagEnabled("MGL_DUMP_MSL_POST_PACK")) {
                             FILE *cullFP = fopen("/tmp/mgl_cull_emulation.msl", "w");
                             if (cullFP) { fputs(compileMSL, cullFP); fclose(cullFP); }
                         }
                     }
                 }
-                /* Dump MSL to file before Metal compile so we can diagnose
-                 * compiler crashes (Metal aborts without NSError on some
-                 * malformed MSL).  Writes unconditionally — the file is
-                 * small and overwritten each compile. */
-                {
+                /* Save the final source before compilation when diagnosing Metal crashes. */
+                if (mglEnvFlagEnabled("MGL_DUMP_MSL_POST_PACK")) {
                     const char *stageTag = "x";
                     switch (i) {
                         case _VERTEX_SHADER: stageTag = "vert"; break;
