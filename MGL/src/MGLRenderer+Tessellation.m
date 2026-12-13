@@ -563,26 +563,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         if (metalSlot >= TEXTURE_UNITS || glUnit >= TEXTURE_UNITS) {
             continue;
         }
-        Texture *ptr = STATE(image_units[glUnit].tex);
-        id<MTLTexture> texture = nil;
-        if (ptr) {
-            texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
-            GLuint imgLevel = STATE(image_units[glUnit].level);
-            if (imgLevel > 0u && texture) {
-                NSUInteger sliceCount = texture.arrayLength;
-                if (texture.textureType == MTLTextureTypeCube ||
-                    texture.textureType == MTLTextureTypeCubeArray) {
-                    sliceCount = texture.arrayLength * 6u;
-                }
-                id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
-                                                                       textureType:texture.textureType
-                                                                            levels:NSMakeRange(imgLevel, 1)
-                                                                            slices:NSMakeRange(0, sliceCount)];
-                if (levelView) {
-                    texture = levelView;
-                }
-            }
-        }
+        ImageUnit *unit = &STATE(image_units[glUnit]);
+        id<MTLTexture> texture = unit->tex ?
+            mglStorageImageView((__bridge id<MTLTexture>)unit->tex->mtl_data, unit) : nil;
+        if (texture) mglMarkImageUnitWritten(unit);
         [computeEncoder setTexture:texture atIndex:metalSlot];
     }
 
@@ -880,26 +864,10 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
         if (metalSlot >= TEXTURE_UNITS || glUnit >= TEXTURE_UNITS) {
             continue;
         }
-        Texture *ptr = STATE(image_units[glUnit].tex);
-        id<MTLTexture> texture = nil;
-        if (ptr) {
-            texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
-            GLuint imgLevel = STATE(image_units[glUnit].level);
-            if (imgLevel > 0u && texture) {
-                NSUInteger sliceCount = texture.arrayLength;
-                if (texture.textureType == MTLTextureTypeCube ||
-                    texture.textureType == MTLTextureTypeCubeArray) {
-                    sliceCount = texture.arrayLength * 6u;
-                }
-                id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
-                                                                       textureType:texture.textureType
-                                                                            levels:NSMakeRange(imgLevel, 1)
-                                                                            slices:NSMakeRange(0, sliceCount)];
-                if (levelView) {
-                    texture = levelView;
-                }
-            }
-        }
+        ImageUnit *unit = &STATE(image_units[glUnit]);
+        id<MTLTexture> texture = unit->tex ?
+            mglStorageImageView((__bridge id<MTLTexture>)unit->tex->mtl_data, unit) : nil;
+        if (texture) mglMarkImageUnitWritten(unit);
         [computeEncoder setTexture:texture atIndex:metalSlot];
     }
 

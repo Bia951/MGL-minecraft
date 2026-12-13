@@ -40,6 +40,10 @@ static int check_partial_framebuffer_copy(GLuint fbo)
             failed |= memcmp(pixels[y][x], expected, sizeof(expected)) != 0;
         }
     }
+    const GLubyte green[] = {0,255,0,255};
+    glClearTexSubImage(textures[1], 0, 2,1,0, 1,1,1, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glGetTextureImage(textures[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+    failed |= glGetError() || memcmp(pixels[1][2], green, 4) || pixels[3][2][0] != 255;
     glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, 0, 0);
     glDeleteTextures(2, textures);
     fprintf(stderr, "[%s] partial framebuffer copy preserves surrounding texels\n",
@@ -324,7 +328,9 @@ static int check_cube_array_mip_gpu_copy(void)
     glUseProgram(program);
     glBindImageTexture(0, textures[0], 1, GL_FALSE, 7, GL_WRITE_ONLY, GL_RGBA8);
     glDispatchCompute(4, 4, 1);
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glClearTexImage(textures[0], 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glCopyImageSubData(textures[0], GL_TEXTURE_CUBE_MAP_ARRAY, 1, 1, 1, 7,
                        textures[1], GL_TEXTURE_CUBE_MAP_ARRAY, 1, 0, 0, 1,
                        2, 2, 1);

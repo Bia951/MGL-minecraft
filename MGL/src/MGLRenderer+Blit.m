@@ -2250,7 +2250,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                             mglProfileRender(_currentCommandBuffer, resolvePass, __func__, __LINE__, ctx ? ctx->state.program_name : 0, ctx && ctx->state.framebuffer ? ctx->state.framebuffer->name : 0);
                         if (resolveEncoder) {
                             [resolveEncoder endEncoding];
-                            mglMarkTextureLevelRenderTargetWritten(depthDrawObject, depthDrawAttachment->level);
+                            mglMarkTextureLevelRenderTargetWritten(depthDrawObject, depthDrawAttachment);
                             if (depthStencilMask & GL_DEPTH_BUFFER_BIT) {
                                 mask &= ~GL_DEPTH_BUFFER_BIT;
                             }
@@ -2331,7 +2331,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                                                        destinationMetalY,
                                                                        depthDrawSubresource.depthPlane)];
                                 [depthBlit endEncoding];
-                                mglMarkTextureLevelRenderTargetWritten(depthDrawObject, depthDrawAttachment->level);
+                                mglMarkTextureLevelRenderTargetWritten(depthDrawObject, depthDrawAttachment);
                             }
                         }
                     }
@@ -2483,7 +2483,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                         [depthEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                                     }
                                     [depthEncoder endEncoding];
-                                    mglMarkTextureLevelRenderTargetWritten(depthDrawObject, depthDrawAttachment->level);
+                                    mglMarkTextureLevelRenderTargetWritten(depthDrawObject, depthDrawAttachment);
                                 }
                             }
                         } else {
@@ -2823,7 +2823,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
             return YES;
         }
         if (drawTextureObject && drawFBOAttachment) {
-            mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment->level);
+            mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment);
         }
         return YES;
     }
@@ -2878,7 +2878,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                                                   drawSubresource.depthPlane)];
         [integerBlit endEncoding];
         if (drawTextureObject && drawFBOAttachment) {
-            mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment->level);
+            mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment);
         }
         return YES;
     }
@@ -3038,7 +3038,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
             _defaultDrawableWrittenSinceLastSwap = YES;
         }
         if (drawTextureObject && drawFBOAttachment) {
-            mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment->level);
+            mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment);
         }
         return YES;
     }
@@ -3113,7 +3113,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         _defaultDrawableWrittenSinceLastSwap = YES;
     }
     if (drawTextureObject && drawFBOAttachment) {
-        mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment->level);
+        mglMarkTextureLevelRenderTargetWritten(drawTextureObject, drawFBOAttachment);
     }
 }
 
@@ -3218,7 +3218,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         if (clearEncoder) {
             [clearEncoder endEncoding];
             readFBOAttachment->clear_bitmask &= ~GL_COLOR_BUFFER_BIT;
-            mglMarkTextureLevelRenderTargetWritten(readTextureObject, readFBOAttachment->level);
+            mglMarkTextureLevelRenderTargetWritten(readTextureObject, readFBOAttachment);
             MGLTraceNSLog(@"MGL TRACE blitFramebuffer.appliedPendingReadClear fbo=%u attachment=0x%x tex=%u rgba=(%.3f,%.3f,%.3f,%.3f)",
                   (unsigned)readfbo->name,
                   (unsigned)readAttachment,
@@ -3799,6 +3799,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         }
     }
 
+    mglMarkTextureGPUWritten(tex, (GLuint)level, (GLuint)slice, 1);
     mglMarkTextureLevelMetalFilled(tex, (GLuint)level, 0);
     tex->mtl_render_yflip_authority = (tex->mtl_render_target_write_version << 1) |
         (destinationBottomOrigin ? 1u : 0u);
@@ -3998,6 +3999,7 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         return;
     }
 
+    mglMarkTextureGPUWritten(tex, (GLuint)level, (GLuint)slice, 1);
     mglMarkTextureLevelMetalFilled(tex, (GLuint)level, bgraSize);
     tex->mtl_render_yflip_authority = (tex->mtl_render_target_write_version << 1) |
         (destinationBottomOrigin ? 1u : 0u);

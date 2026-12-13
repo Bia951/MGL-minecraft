@@ -935,24 +935,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                     }
                 }
 
-		            if (texture && sampleLevel0 &&
-		                (sampleLevel0->suspicious_zero_upload ||
-		                 !sampleLevel0->ever_written ||
-		                 !sampleLevel0->has_initialized_data)) {
-		                static uint64_t s_fragmentSampleReadbackCount = 0;
-		                uint64_t rbHit = ++s_fragmentSampleReadbackCount;
-		                if (rbHit <= 32ull || (rbHit % 512ull) == 0ull) {
-	                    [self traceSampledTextureReadback:texture
-	                                                glTex:ptr
-	                                                level:sampleLevel0
-	                                              program:sampleProgramName
-	                                              binding:spirvBinding
-	                                                stage:@"fragment"
-		                                               reason:(sampleLevel0->suspicious_zero_upload ? @"zero-level" :
-		                                                       (!sampleLevel0->ever_written ? @"never-written" : @"not-initialized"))
-		                                                  hit:rbHit];
-		                }
-		            }
 	        }
 
         [self setFragmentTextureIfNeeded:texture atIndex:spirvBinding];
@@ -1453,27 +1435,11 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         if (metalSlot >= TEXTURE_UNITS || glUnit >= TEXTURE_UNITS) {
             continue;
         }
-        Texture *ptr = STATE(image_units[glUnit].tex);
-        id<MTLTexture> texture = nil;
-        if (ptr) {
-            MGL_ABORT_TBIND_IF_ENCODER_CLOSED();
-            texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
-            GLuint imgLevel = STATE(image_units[glUnit].level);
-            if (imgLevel > 0u && texture) {
-                NSUInteger sliceCount = texture.arrayLength;
-                if (texture.textureType == MTLTextureTypeCube ||
-                    texture.textureType == MTLTextureTypeCubeArray) {
-                    sliceCount = texture.arrayLength * 6u;
-                }
-                id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
-                                                                       textureType:texture.textureType
-                                                                            levels:NSMakeRange(imgLevel, 1)
-                                                                            slices:NSMakeRange(0, sliceCount)];
-                if (levelView) {
-                    texture = levelView;
-                }
-            }
-        }
+        ImageUnit *unit = &STATE(image_units[glUnit]);
+        MGL_ABORT_TBIND_IF_ENCODER_CLOSED();
+        id<MTLTexture> texture = unit->tex ?
+            mglStorageImageView((__bridge id<MTLTexture>)unit->tex->mtl_data, unit) : nil;
+        if (texture) mglMarkImageUnitWritten(unit);
         [self setVertexTextureIfNeeded:texture atIndex:metalSlot];
     }
 
@@ -1554,39 +1520,11 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             continue;
         }
 
-        Texture *ptr = STATE(image_units[glUnit].tex);
-        id<MTLTexture> texture = nil;
-        if (ptr) {
-            MGL_ABORT_TBIND_IF_ENCODER_CLOSED();
-            texture = (__bridge id<MTLTexture>)(ptr->mtl_data);
-
-            /* Create a mipmap-level-specific texture view so that imageSize()
-             * in the shader returns the dimensions at the bound level, not
-             * level 0.  Metal's get_width()/get_height() on a view created
-             * with levels={N,1} returns the size at level N (the view's
-             * level 0 maps to the original's level N).  Without this view,
-             * glBindImageTexture's <level> parameter is silently ignored
-             * and all imageSize queries return level-0 dimensions. */
-            GLuint imgLevel = STATE(image_units[glUnit].level);
-            if (imgLevel > 0u && texture) {
-                /* Cube and cube-array textures pack 6 face-slices per cube;
-                 * the view's slice count must be a multiple of 6 for these
-                 * types.  Other types use arrayLength directly. */
-                NSUInteger sliceCount = texture.arrayLength;
-                if (texture.textureType == MTLTextureTypeCube ||
-                    texture.textureType == MTLTextureTypeCubeArray) {
-                    sliceCount = texture.arrayLength * 6u;
-                }
-                id<MTLTexture> levelView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
-                                                                       textureType:texture.textureType
-                                                                            levels:NSMakeRange(imgLevel, 1)
-                                                                            slices:NSMakeRange(0, sliceCount)];
-                if (levelView) {
-                    texture = levelView;
-                }
-            }
-        }
-
+        ImageUnit *unit = &STATE(image_units[glUnit]);
+        MGL_ABORT_TBIND_IF_ENCODER_CLOSED();
+        id<MTLTexture> texture = unit->tex ?
+            mglStorageImageView((__bridge id<MTLTexture>)unit->tex->mtl_data, unit) : nil;
+        if (texture) mglMarkImageUnitWritten(unit);
         [self setFragmentTextureIfNeeded:texture atIndex:metalSlot];
     }
     return true;

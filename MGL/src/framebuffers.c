@@ -282,6 +282,7 @@ static GLboolean mglFlushPendingColorClearToTexture(GLMContext ctx, FBOAttachmen
         }
     }
 
+    level->metal_data_authoritative = GL_FALSE;
     level->has_initialized_data = GL_TRUE;
     level->ever_written = GL_TRUE;
     level->suspicious_zero_upload = GL_FALSE;

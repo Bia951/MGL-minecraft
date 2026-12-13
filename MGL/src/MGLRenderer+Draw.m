@@ -1818,7 +1818,7 @@ static MGLDirectResult mglEncodeDirectElements(id<MTLRenderCommandEncoder> encod
 
     FBOAttachment *attachment = &fbo->color_attachments[attachmentIndex];
     Texture *tex = [self framebufferAttachmentTexture:attachment];
-    mglMarkTextureLevelRenderTargetWritten(tex, attachment->level);
+    mglMarkTextureLevelRenderTargetWritten(tex, attachment);
 
     if (attachmentIndex == 0u &&
         mglTraceLogIsEnabled() &&
@@ -1905,7 +1905,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
         Texture *depthTexture = [self framebufferAttachmentTexture:&fbo->depth];
         if (depthTexture) {
             depthTexture->is_render_target = true;
-            mglMarkTextureLevelRenderTargetWritten(depthTexture, fbo->depth.level);
+            mglMarkTextureLevelRenderTargetWritten(depthTexture, &fbo->depth);
             /* A VS sampled-UV flip does not prove the orientation of geometry
              * depth. Leave original-orientation authority conservative; use
              * the existing consumer flip matrix instead of inferring it. */
@@ -1982,7 +1982,7 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
             ? (__bridge id<MTLTexture>)(depthTex->mtl_data)
             : nil;
         if (depthMTL && _renderPassDescriptor.depthAttachment.texture == depthMTL) {
-            mglMarkTextureLevelRenderTargetWritten(depthTex, fbo->depth.level);
+            mglMarkTextureLevelRenderTargetWritten(depthTex, &fbo->depth);
             /* The fullscreen compatibility patch flips sampling UVs only.
              * It does not move rasterized fragments, so depth retains the
              * framebuffer row direction recorded by the write marker. */

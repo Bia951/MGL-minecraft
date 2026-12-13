@@ -182,6 +182,21 @@ MTLPixelFormat mglLinearPixelFormat(MTLPixelFormat fmt);
 /* Returns the compressed-block height (in pixels) for a Metal compressed
  * pixel format.  BC1-BC7 and ASTC 4x4 return 4; ASTC variants return
  * their Y dimension (5/6/8/10/12); uncompressed formats return 1. */
+// A non-layered image binding selects one face or array slice, even at mip 0.
+static inline id<MTLTexture> mglStorageImageView(id<MTLTexture> texture, const ImageUnit *binding)
+{
+    MTLTextureType type = texture.textureType;
+    BOOL cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
+    BOOL single = !binding->layered && (cube || type == MTLTextureType2DArray || type == MTLTextureType1DArray);
+    if (!single && !binding->level) return texture;
+    NSUInteger slices = texture.arrayLength * (cube ? 6u : 1u);
+    if (binding->level >= texture.mipmapLevelCount ||
+        (single && (NSUInteger)binding->layer >= slices)) return nil;
+    return [texture newTextureViewWithPixelFormat:texture.pixelFormat
+        textureType:single ? (type == MTLTextureType1DArray ? MTLTextureType1D : MTLTextureType2D) : type levels:NSMakeRange(binding->level, 1)
+        slices:single ? NSMakeRange(binding->layer, 1) : NSMakeRange(0, slices)];
+}
+
 static inline NSUInteger mglMetalCompressedBlockHeight(MTLPixelFormat pixelFormat)
 {
     switch (pixelFormat) {

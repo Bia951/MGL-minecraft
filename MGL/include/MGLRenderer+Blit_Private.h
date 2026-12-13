@@ -115,12 +115,12 @@ static inline void mglMarkTextureLevelMetalFilled(Texture *tex, GLuint level, si
  * The impl lives in MGLRenderer.m (non-static); the macro is here so category
  * files can call mglMarkTextureLevelRenderTargetWritten(tex, level). */
 void mglMarkTextureLevelRenderTargetWrittenImpl(Texture *tex,
-                                                GLuint level,
+                                                const FBOAttachment *attachment,
                                                 const char *caller,
                                                 int line);
 
-#define mglMarkTextureLevelRenderTargetWritten(tex, level) \
-    mglMarkTextureLevelRenderTargetWrittenImpl((tex), (level), __func__, __LINE__)
+#define mglMarkTextureLevelRenderTargetWritten(tex, attachment) \
+    mglMarkTextureLevelRenderTargetWrittenImpl((tex), (attachment), __func__, __LINE__)
 
 @interface MGLRenderer ()
 

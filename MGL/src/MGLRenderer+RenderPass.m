@@ -708,133 +708,72 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         tex->dirty_bits |= DIRTY_TEXTURE_DATA;
     }
 
-    // If this texture is now used as a render target but was previously created
-    // without render-target usage, force a recreate with proper usage flags.
-    // When the old texture already has GPU-written data (e.g. from imageStore
-    // in a compute shader), preserve it via a GPU-to-GPU blit instead of
-    // re-uploading potentially stale CPU data.
-    if (tex->mtl_data && tex->is_render_target) {
-        id<MTLTexture> existingTexture = (__bridge id<MTLTexture>)(tex->mtl_data);
-        MTLTextureUsage requiredRenderTargetUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        BOOL imageAccessChanged = (tex->dirty_bits & DIRTY_TEXTURE_ACCESS) != 0 &&
-            (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA)) == 0;
-        if (imageAccessChanged && tex->access != GL_READ_ONLY) {
-            requiredRenderTargetUsage |= MTLTextureUsageShaderWrite;
-        }
-        NSUInteger requiredMipLevels =
-            (tex->target == GL_RENDERBUFFER || tex->samples > 1u)
-                ? 1u
-                : ((tex->mipmap_levels > 1u) ? (NSUInteger)tex->mipmap_levels : 1u);
-        BOOL usageMismatch = existingTexture &&
-            ((existingTexture.usage & requiredRenderTargetUsage) != requiredRenderTargetUsage);
-        BOOL mipCountMismatch = existingTexture &&
-            requiredMipLevels > existingTexture.mipmapLevelCount;
-        if (existingTexture && (usageMismatch || mipCountMismatch)) {
-            NSLog(@"MGL WARNING: Recreating texture %u for render-target use (old usage=0x%lx oldMips=%lu requiredMips=%lu)",
-                  tex->name,
-                  (unsigned long)existingTexture.usage,
-                  (unsigned long)existingTexture.mipmapLevelCount,
-                  (unsigned long)requiredMipLevels);
-
-            // Keep a strong reference to the old texture so we can blit its GPU
-            // data to the new one after releasing tex->mtl_data.
-            __strong id<MTLTexture> oldTexture = existingTexture;
-
-            mglSafeReleaseMetalObj(&tex->mtl_sampled_mip_view_cache);
-            mglSafeReleaseMetalObj((void **)&tex->mtl_data);
-            [self releaseGLSampledRenderTargetCopyForTexture:tex];
-
-            // Create a new texture with correct usage.  Don't set
-            // DIRTY_TEXTURE_DATA so that createMTLTextureFromGLTexture
-            // skips CPU data upload — we'll blit GPU data instead.
-            id<MTLTexture> newTexture = [self createMTLTextureFromGLTexture:tex];
-            if (newTexture && oldTexture &&
-                newTexture.width == oldTexture.width &&
-                newTexture.height == oldTexture.height &&
-                newTexture.depth == oldTexture.depth) {
-                // Blit GPU data from old texture to new texture to preserve
-                // any writes (e.g. imageStore) that occurred before the
-                // is_render_target transition.
-                [self endRenderEncodingLocked];
-                if ([self ensureWritableCommandBufferLocked:"is_render_target_blit"]) {
-                    id<MTLBlitCommandEncoder> blit = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
-                    if (blit) {
-                        NSUInteger copySlices = MIN(oldTexture.arrayLength, newTexture.arrayLength);
-                        NSUInteger copyLevels = MIN(oldTexture.mipmapLevelCount, newTexture.mipmapLevelCount);
-                        for (NSUInteger slice = 0; slice < copySlices; slice++) {
-                            for (NSUInteger level = 0; level < copyLevels; level++) {
-                                NSUInteger lw = (oldTexture.width >> level);
-                                NSUInteger lh = (oldTexture.height >> level);
-                                if (lw == 0 || lh == 0) continue;
-                                MTLSize levelSize = MTLSizeMake(lw, lh, 1);
-                                [blit copyFromTexture:oldTexture
-                                          sourceSlice:slice
-                                          sourceLevel:level
-                                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                                           sourceSize:levelSize
-                                            toTexture:newTexture
-                                       destinationSlice:slice
-                                       destinationLevel:level
-                                      destinationOrigin:MTLOriginMake(0, 0, 0)];
-                            }
+    id<MTLTexture> old = (__bridge id<MTLTexture>)tex->mtl_data;
+    if (old && tex->target != GL_TEXTURE_BUFFER) {
+        MTLTextureUsage required = tex->is_render_target ?
+            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead : 0;
+        if ((tex->dirty_bits & DIRTY_TEXTURE_ACCESS) && tex->access != GL_READ_ONLY)
+            required |= MTLTextureUsageShaderWrite;
+        GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
+        GLuint levels = MIN(tex->num_levels, tex->mipmap_levels);
+        if ((tex->dirty_bits & DIRTY_TEXTURE_LEVEL) || (old.usage & required) != required ||
+            (tex->samples <= 1 && levels > old.mipmapLevelCount)) {
+            // Creation uploads CPU-owned images. Keep the old allocation until
+            // every GPU-owned sibling has been copied into its replacement.
+            GLuint dirty = tex->dirty_bits;
+            id<MTLTexture> next = [self createMTLTextureFromGLTexture:tex];
+            id<MTLBlitCommandEncoder> blit = nil;
+            BOOL ok = next != nil;
+            @try {
+                for (GLuint level = 0; ok && level < levels; ++level) {
+                    for (GLuint face = 0; face < faces; ++face) {
+                        TextureLevel *image = mglTextureLevelForFace(tex, face, level);
+                        if (!image || !image->metal_data_authoritative) continue;
+                        if (level >= old.mipmapLevelCount || level >= next.mipmapLevelCount ||
+                            old.pixelFormat != next.pixelFormat || old.width != next.width ||
+                            old.height != next.height || old.depth != next.depth ||
+                            old.arrayLength != next.arrayLength || old.textureType != next.textureType) {
+                            ok = NO;
+                            break;
                         }
-                        [blit endEncoding];
+                        if (!blit) {
+                            [self endRenderEncodingLocked];
+                            if ([self ensureWritableCommandBufferLocked:"preserveTextureLevels"])
+                                blit = mglProfileBlit(_currentCommandBuffer, __func__, __LINE__);
+                            if (!blit) { ok = NO; break; }
+                        }
+                        NSUInteger count = old.arrayLength * (old.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+                        MTLSize size = MTLSizeMake(MAX(old.width >> level, 1ul),
+                            MAX(old.height >> level, 1ul), MAX(old.depth >> level, 1ul));
+                        for (NSUInteger i = face; i < face + count; ++i)
+                            [blit copyFromTexture:old sourceSlice:i sourceLevel:level
+                                sourceOrigin:MTLOriginMake(0,0,0) sourceSize:size toTexture:next
+                                destinationSlice:i destinationLevel:level destinationOrigin:MTLOriginMake(0,0,0)];
                     }
                 }
-                tex->mtl_data = (void *)CFBridgingRetain(newTexture);
-                tex->dirty_bits = 0;
-            } else {
-                // Fallback: use the old CPU-data-upload path
-                tex->dirty_bits |= DIRTY_TEXTURE_DATA;
+            } @catch (NSException *exception) {
+                NSLog(@"MGL: preserving texture %u failed: %@", tex->name, exception);
+                ok = NO;
+            } @finally {
+                [blit endEncoding];
             }
-        } else if (imageAccessChanged) {
-            /* A change to image access does not redefine existing texels. */
-            tex->dirty_bits &= ~DIRTY_TEXTURE_ACCESS;
+            if (!ok) { tex->dirty_bits = dirty; return false; }
+            mglSafeReleaseMetalObj(&tex->mtl_sampled_mip_view_cache);
+            [self releaseGLSampledRenderTargetCopyForTexture:tex];
+            mglSafeReleaseMetalObj((void **)&tex->mtl_data);
+            tex->mtl_data = (void *)CFBridgingRetain(next);
+            tex->dirty_bits = dirty & DIRTY_TEXTURE_PARAM;
+        } else {
+            if ((tex->dirty_bits & DIRTY_TEXTURE_DATA) &&
+                mglTextureHasUploadableCPUData(tex, faces, levels) &&
+                ![self uploadCPUTextureLevels:tex metal:old]) return false;
+            tex->dirty_bits &= ~(DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_ACCESS);
         }
+    } else if (old && (tex->dirty_bits & (DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_ACCESS))) {
+        mglSafeReleaseMetalObj((void **)&tex->mtl_data);
     }
-
-    if (tex->dirty_bits)
-    {
-        bool textureNeedsRebuild =
-            (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_ACCESS)) != 0;
-        bool samplerNeedsRebuild =
-            textureNeedsRebuild || ((tex->dirty_bits & DIRTY_TEXTURE_PARAM) != 0);
-        bool storageShapeChanged =
-            (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_ACCESS)) != 0;
-
-        if (tex->mtl_data &&
-            !storageShapeChanged &&
-            (tex->dirty_bits & DIRTY_TEXTURE_DATA) != 0) {
-            id<MTLTexture> existingTexture = (__bridge id<MTLTexture>)(tex->mtl_data);
-            if (tex->target == GL_TEXTURE_2D && existingTexture.textureType == MTLTextureType2D &&
-                [self uploadCPUTextureLevels:tex metal:existingTexture]) {
-                tex->dirty_bits &= ~DIRTY_TEXTURE_DATA;
-                [self recordGPUSuccess];
-                textureNeedsRebuild =
-                    (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_ACCESS)) != 0;
-                samplerNeedsRebuild =
-                    textureNeedsRebuild || ((tex->dirty_bits & DIRTY_TEXTURE_PARAM) != 0);
-            }
-        }
-
-        // Texture parameter changes only affect the Metal sampler object. Do
-        // not throw away texture storage for wrap/filter/lod updates; doing so
-        // can turn Minecraft's frequent sampler changes into render-pass and
-        // upload storms.
-        if (tex->mtl_data)
-        {
-            if (textureNeedsRebuild) {
-                mglSafeReleaseMetalObj(&tex->mtl_sampled_mip_view_cache);
-                mglSafeReleaseMetalObj((void **)&tex->mtl_data);
-                [self releaseGLSampledRenderTargetCopyForTexture:tex];
-            }
-        }
-
-        if (samplerNeedsRebuild && tex->params.mtl_data)
-        {
-            mglSafeReleaseMetalObj((void **)&tex->params.mtl_data);
-        }
-    }
+    if ((tex->dirty_bits & DIRTY_TEXTURE_PARAM) && tex->params.mtl_data)
+        mglSafeReleaseMetalObj((void **)&tex->params.mtl_data);
 
     if (tex->mtl_data == NULL)
     {
@@ -2410,7 +2349,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
             _renderPassDescriptor.colorAttachments[colorSlot].storeAction = MTLStoreActionStore;
 
             att->clear_bitmask &= ~GL_COLOR_BUFFER_BIT;
-            mglMarkTextureLevelRenderTargetWritten(attachmentTextureForClear, att->level);
+            mglMarkTextureLevelRenderTargetWritten(attachmentTextureForClear, att);
 
             (*outFboColorClearCount)++;
             *outFboColorClearMask |= (GLbitfield)(1u << attachmentIndex);
@@ -2437,7 +2376,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         fbo->depth.clear_bitmask &= ~GL_DEPTH_BUFFER_BIT;
         if (_renderPassDescriptor.depthAttachment.texture) {
             mglMarkTextureLevelRenderTargetWritten(
-                [self framebufferAttachmentTexture:&fbo->depth], fbo->depth.level);
+                [self framebufferAttachmentTexture:&fbo->depth], &fbo->depth);
         }
     } else {
         _renderPassDescriptor.depthAttachment.loadAction = MTLLoadActionLoad;
@@ -2453,7 +2392,7 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
         fbo->stencil.clear_bitmask &= ~GL_STENCIL_BUFFER_BIT;
         if (_renderPassDescriptor.stencilAttachment.texture) {
             mglMarkTextureLevelRenderTargetWritten(
-                [self framebufferAttachmentTexture:&fbo->stencil], fbo->stencil.level);
+                [self framebufferAttachmentTexture:&fbo->stencil], &fbo->stencil);
         }
     } else {
         _renderPassDescriptor.stencilAttachment.loadAction = MTLLoadActionLoad;

@@ -369,7 +369,7 @@
     if (clearEncoder) {
         [clearEncoder endEncoding];
         attachment->clear_bitmask &= ~GL_COLOR_BUFFER_BIT;
-        mglMarkTextureLevelRenderTargetWritten(textureObj, attachment->level);
+        mglMarkTextureLevelRenderTargetWritten(textureObj, attachment);
     } else {
         NSLog(@"MGL WARNING: readPixels failed to apply pending FBO clear fbo=%u attachment=0x%x",
               (unsigned)fbo->name,
@@ -1221,7 +1221,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     if (clearEncoder) {
         [clearEncoder endEncoding];
         attachment->clear_bitmask &= ~GL_DEPTH_BUFFER_BIT;
-        mglMarkTextureLevelRenderTargetWritten(textureObj, attachment->level);
+        mglMarkTextureLevelRenderTargetWritten(textureObj, attachment);
     } else {
         NSLog(@"MGL WARNING: readPixels failed to apply pending FBO depth clear fbo=%u",
               (unsigned)fbo->name);
@@ -1633,6 +1633,10 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     }
 
     MTLRegion readRegion = region;
+    if (texture.textureType == MTLTextureType3D) {
+        readRegion.origin.z = slice;
+        slice = 0;
+    }
     /* Render target textures are stored top-to-bottom in Metal, but OpenGL
      * readPixels expects bottom-to-top order. Flip Y for render targets to
      * match OpenGL semantics. This mirrors the Y flip already done in
@@ -2229,6 +2233,24 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
                        src + z * stride + y * src_pitch, dstRowBytes);
     }
     if (!uploadBuffer) return false;
+    if (tex->is_render_target && tex->mtl_render_target_write_version &&
+        tex->target != GL_TEXTURE_1D_ARRAY && !mglRTWriteAuthorityIsCurrentAndUsesOriginal(tex)) {
+        NSUInteger h = MAX(backing.height >> level, 1ul);
+        if (height > h || yoffset > h - height) return false;
+        yoffset = h - height - yoffset;
+        uint8_t *tmp = malloc(dstRowBytes);
+        if (!tmp) return false;
+        for (NSUInteger z = 0; z < depth; ++z) {
+            uint8_t *plane = (uint8_t *)uploadBuffer.contents + z * dstImageBytes;
+            for (NSUInteger y = 0; y < height / 2; ++y) {
+                uint8_t *a = plane + y * dstRowBytes, *b = plane + (height - 1 - y) * dstRowBytes;
+                memcpy(tmp, a, dstRowBytes);
+                memcpy(a, b, dstRowBytes);
+                memcpy(b, tmp, dstRowBytes);
+            }
+        }
+        free(tmp);
+    }
 
     bool uploaded = [self encodeTextureBytesUpload:tex
                                             source:uploadBuffer

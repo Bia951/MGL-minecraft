@@ -207,8 +207,7 @@ static inline TextureLevel *mglTextureLevelForFace(Texture *tex, GLuint face, GL
 
 static inline GLboolean mglTextureLevelNeedsGPUReadback(const Texture *tex, const TextureLevel *level)
 {
-    return (tex->is_render_target && tex->mtl_render_target_write_version != 0u) ||
-        (level && level->metal_data_authoritative);
+    return tex && level && level->metal_data_authoritative;
 }
 
 /* A non-cube texture keeps all its layers in the same level record. */
@@ -223,7 +222,12 @@ static inline void mglMarkTextureGPUWritten(Texture *tex, GLuint level,
     if (firstLayer >= _CUBE_MAP_MAX_FACE) return;
     for (GLuint i = 0; i < layerCount && i < _CUBE_MAP_MAX_FACE - firstLayer; ++i) {
         TextureLevel *image = mglTextureLevelForFace(tex, firstLayer + i, level);
-        if (image) image->metal_data_authoritative = GL_TRUE;
+        if (image) {
+            image->metal_data_authoritative = GL_TRUE;
+            image->ever_written = image->has_initialized_data = GL_TRUE;
+            image->suspicious_zero_upload = GL_FALSE;
+            image->last_init_source = kTexMetalFill;
+        }
     }
 }
 

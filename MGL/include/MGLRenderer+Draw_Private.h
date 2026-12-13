@@ -337,14 +337,7 @@ static inline int mglSampleFlipResourceIndex(Program *program, const SpirvResour
 - (id<MTLTexture>)fallbackSampledTextureForExpectedType:(MTLTextureType)expectedType
                                                dataKind:(MGLTextureDataKind)dataKind;
 - (int)textureIndexForExpectedMetalType:(MTLTextureType)expectedType;
-- (void)traceSampledTextureReadback:(id<MTLTexture>)texture
-                              glTex:(Texture *)glTex
-                              level:(TextureLevel *)level0
-                            program:(GLuint)program
-                            binding:(GLuint)binding
-                              stage:(NSString *)stage
-                             reason:(NSString *)reason
-                                hit:(uint64_t)hit;
+
 - (bool)processBuffer:(Buffer *)ptr;
 - (bool)mapGLBuffersToMTLBufferMap:(BufferMapList *)bufferMap stage:(int)stage;
 @end

@@ -1092,15 +1092,25 @@ Texture *mglTraceFramebufferAttachmentTexture(GLMContext glctx, FBOAttachment *a
 }
 
 void mglMarkTextureLevelRenderTargetWrittenImpl(Texture *tex,
-                                                 GLuint level,
+                                                 const FBOAttachment *attachment,
                                                  const char *caller,
                                                  int line)
 {
-    TextureLevel *texLevel = mglTextureAttachmentLevel(tex, level);
+    GLuint level = attachment->level;
+    GLuint face = 0;
+    if (tex && tex->target == GL_TEXTURE_CUBE_MAP) {
+        if (attachment->layered) mglMarkTextureGPUWritten(tex, level, 0, 6);
+        else if (attachment->textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+                 attachment->textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
+            face = attachment->textarget - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+        else face = attachment->layer;
+    }
+    TextureLevel *texLevel = mglTextureLevelForFace(tex, face, level);
     if (!texLevel) {
         return;
     }
 
+    texLevel->metal_data_authoritative = GL_TRUE;
     GLuint oldRenderTargetWriteVersion = tex->mtl_render_target_write_version;
 
     texLevel->ever_written = GL_TRUE;
@@ -6625,150 +6635,6 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     return _fallbackSamplerState;
 }
 
-- (void)traceSampledTextureReadback:(id<MTLTexture>)texture
-                              glTex:(Texture *)glTex
-                              level:(TextureLevel *)level0
-                            program:(GLuint)program
-                            binding:(GLuint)binding
-                              stage:(NSString *)stage
-                             reason:(NSString *)reason
-                                hit:(uint64_t)hit
-{
-    if (!texture || !_device || !_commandQueue) {
-        return;
-    }
-
-    MTLPixelFormat fmt = texture.pixelFormat;
-    BOOL fourByteColor =
-        fmt == MTLPixelFormatRGBA8Unorm ||
-        fmt == MTLPixelFormatRGBA8Unorm_sRGB ||
-        fmt == MTLPixelFormatBGRA8Unorm ||
-        fmt == MTLPixelFormatBGRA8Unorm_sRGB;
-    if (!fourByteColor) {
-        MGLTraceNSLog(@"MGL TRACE sampled.readback skip program=%u binding=%u glTex=%u reason=%@ fmt=%lu type=%lu size=%lux%lu hit=%llu",
-              (unsigned)program,
-              (unsigned)binding,
-              glTex ? (unsigned)glTex->name : 0u,
-              reason,
-              (unsigned long)fmt,
-              (unsigned long)texture.textureType,
-              (unsigned long)texture.width,
-              (unsigned long)texture.height,
-              (unsigned long long)hit);
-        return;
-    }
-
-    NSUInteger texWidth = (NSUInteger)texture.width;
-    NSUInteger texHeight = (NSUInteger)texture.height;
-    if (texWidth == 0 || texHeight == 0) {
-        return;
-    }
-
-    NSUInteger sampleWidth = MIN(texWidth, 8u);
-    NSUInteger sampleHeight = MIN(texHeight, 8u);
-    NSUInteger bytesPerPixel = 4u;
-    NSUInteger bytesPerRow = sampleWidth * bytesPerPixel;
-    NSUInteger byteCount = bytesPerRow * sampleHeight;
-    if (byteCount == 0) {
-        return;
-    }
-
-    id<MTLBuffer> readback = [_device newBufferWithLength:byteCount
-                                                  options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = cb ? mglProfileBlit(cb, __func__, __LINE__) : nil;
-    if (!readback || !cb || !blit) {
-        MGLTraceNSLog(@"MGL TRACE sampled.readback setup-fail program=%u binding=%u glTex=%u reason=%@ readback=%p cb=%p blit=%p hit=%llu",
-              (unsigned)program,
-              (unsigned)binding,
-              glTex ? (unsigned)glTex->name : 0u,
-              reason,
-              readback,
-              cb,
-              blit,
-              (unsigned long long)hit);
-        return;
-    }
-
-    [blit copyFromTexture:texture
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(sampleWidth, sampleHeight, 1)
-                 toBuffer:readback
-        destinationOffset:0
-   destinationBytesPerRow:bytesPerRow
- destinationBytesPerImage:byteCount];
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-
-    const uint8_t *p = (const uint8_t *)readback.contents;
-    uint64_t byteSum = 0;
-    NSUInteger nonZeroBytes = 0;
-    uint32_t firstPixel = 0;
-    uint32_t pixelXor = 0;
-    uint32_t minPixel = UINT32_MAX;
-    uint32_t maxPixel = 0;
-    NSUInteger pixelCount = byteCount / sizeof(uint32_t);
-
-    if (p) {
-        for (NSUInteger i = 0; i < byteCount; i++) {
-            byteSum += (uint64_t)p[i];
-            if (p[i] != 0) {
-                nonZeroBytes++;
-            }
-        }
-        if (byteCount >= sizeof(firstPixel)) {
-            memcpy(&firstPixel, p, sizeof(firstPixel));
-        }
-        for (NSUInteger i = 0; i < pixelCount; i++) {
-            uint32_t pixel = 0;
-            memcpy(&pixel, p + (i * sizeof(pixel)), sizeof(pixel));
-            pixelXor ^= pixel;
-            if (pixel < minPixel) {
-                minPixel = pixel;
-            }
-            if (pixel > maxPixel) {
-                maxPixel = pixel;
-            }
-        }
-    }
-
-    MGLTraceNSLog(@"MGL TRACE sampled.readback stage=%@ program=%u binding=%u glTex=%u reason=%@ hit=%llu "
-          "mtl=%p fmt=%lu type=%lu size=%lux%lu sample=%lux%lu status=%s error=%@ "
-          "nonZero=%lu/%lu sum=%llu first=0x%08x min=0x%08x max=0x%08x xor=0x%08x "
-          "level(init ever=%u full=%u zero=%u source=%u upload=%lu src=%p hash=0x%016llx)",
-          stage,
-          (unsigned)program,
-          (unsigned)binding,
-          glTex ? (unsigned)glTex->name : 0u,
-          reason,
-          (unsigned long long)hit,
-          texture,
-          (unsigned long)fmt,
-          (unsigned long)texture.textureType,
-          (unsigned long)texWidth,
-          (unsigned long)texHeight,
-          (unsigned long)sampleWidth,
-          (unsigned long)sampleHeight,
-          mglCommandBufferStatusName(cb.status),
-          cb.error,
-          (unsigned long)nonZeroBytes,
-          (unsigned long)byteCount,
-          (unsigned long long)byteSum,
-          firstPixel,
-          minPixel == UINT32_MAX ? 0u : minPixel,
-          maxPixel,
-          pixelXor,
-          level0 ? (unsigned)level0->ever_written : 0u,
-          level0 ? (unsigned)level0->has_initialized_data : 0u,
-          level0 ? (unsigned)level0->suspicious_zero_upload : 0u,
-          level0 ? (unsigned)level0->last_init_source : 0u,
-          (unsigned long)(level0 ? level0->last_upload_size : 0u),
-          level0 ? (void *)level0->last_src_ptr : NULL,
-          (unsigned long long)(level0 ? level0->last_src_hash : 0ull));
-}
 
 /*
  * GL_TEXTURE_BASE_LEVEL selects the lowest mipmap level used for sampling.
@@ -8076,21 +7942,6 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     return true;
 }
 
-// A non-layered image binding selects one face or array slice, even at mip 0.
-static id<MTLTexture> mglComputeImageView(id<MTLTexture> texture, const ImageUnit *binding)
-{
-    MTLTextureType type = texture.textureType;
-    BOOL cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
-    BOOL single = !binding->layered && (cube || type == MTLTextureType2DArray);
-    if (!single && !binding->level) return texture;
-    NSUInteger slices = texture.arrayLength * (cube ? 6u : 1u);
-    if (binding->level >= texture.mipmapLevelCount ||
-        (single && (NSUInteger)binding->layer >= slices)) return nil;
-    return [texture newTextureViewWithPixelFormat:texture.pixelFormat
-        textureType:single ? MTLTextureType2D : type levels:NSMakeRange(binding->level, 1)
-        slices:single ? NSMakeRange(binding->layer, 1) : NSMakeRange(0, slices)];
-}
-
 - (bool)bindTexturesToComputeEncoder:(id<MTLComputeCommandEncoder>)computeCommandEncoder
                               sampled:(id<MTLTexture> const __strong *)sampled
                                images:(id<MTLTexture> const __strong *)images
@@ -8215,7 +8066,7 @@ static id<MTLTexture> mglComputeImageView(id<MTLTexture> texture, const ImageUni
                     }
 
                     if (gl_texture_type == _IMAGE_TEXTURE && !images[glUnit]) {
-                        texture = mglComputeImageView(texture, &STATE(image_units[glUnit]));
+                        texture = mglStorageImageView(texture, &STATE(image_units[glUnit]));
                         if (!texture) return false;
                     }
 
@@ -8371,7 +8222,7 @@ static id<MTLTexture> mglComputeImageView(id<MTLTexture> texture, const ImageUni
                 id<MTLTexture> texture = images[glUnit] ?: (__bridge id<MTLTexture>)ptr->mtl_data;
 
                 if (!images[glUnit]) {
-                    texture = mglComputeImageView(texture, &STATE(image_units[glUnit]));
+                    texture = mglStorageImageView(texture, &STATE(image_units[glUnit]));
                     if (!texture) return false;
                 }
 
@@ -9871,11 +9722,11 @@ static id<MTLTexture> mglComputeImageView(id<MTLTexture> texture, const ImageUni
 
     if (wantsColor && colorTexObj && colorAttachment) {
         colorAttachment->clear_bitmask &= ~GL_COLOR_BUFFER_BIT;
-        mglMarkTextureLevelRenderTargetWritten(colorTexObj, colorAttachment->level);
+        mglMarkTextureLevelRenderTargetWritten(colorTexObj, colorAttachment);
     }
     if (wantsDepth && depthTexObj && depthAttachment) {
         depthAttachment->clear_bitmask &= ~GL_DEPTH_BUFFER_BIT;
-        mglMarkTextureLevelRenderTargetWritten(depthTexObj, depthAttachment->level);
+        mglMarkTextureLevelRenderTargetWritten(depthTexObj, depthAttachment);
     }
 
     glm_ctx->state.dirty_bits |= DIRTY_FBO | DIRTY_RENDER_STATE;
