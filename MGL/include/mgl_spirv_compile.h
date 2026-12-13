@@ -86,7 +86,6 @@ GLuint mglProgramAttachedShaderCount(Program *program, GLuint stage);
 
 /* ---- Group B.1: MSL Binding Map Helpers ---- */
 
-bool mglMSLIdentifierChar(char c);
 GLboolean mglSegmentContainsIdentifier(const char *segment,
                                        size_t segment_len,
                                        const char *name);
@@ -117,10 +116,6 @@ void replace_all_substr(char **pstr, const char *from, const char *to);
 GLboolean mglReplaceMSLIdentifier(char **msl_ptr,
                                   const char *from,
                                   const char *to);
-GLboolean mglReplaceMSLIdentifierBeforeChar(char **msl_ptr,
-                                            const char *from,
-                                            const char *to,
-                                            char required_after);
 GLboolean mglInsertStringAt(char **pstr, const char *position, const char *insertion);
 GLboolean mglFindMSLIdentifierBefore(const char *start,
                                      const char *pos,

@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-bool mglMSLIdentifierChar(char c)
+static bool mglMSLIdentifierChar(char c)
 {
     return (c == '_') ||
            (c >= '0' && c <= '9') ||
@@ -85,22 +85,50 @@ GLboolean mglFindMSLIdentifierBefore(const char *start,
     return GL_TRUE;
 }
 
+// SPIRV-Cross can introduce a texture parameter named "sampler" even
+// after user resources have been renamed in the IR. Check only candidates
+// ending in "> sampler", leaving Metal sampler types and other templates alone.
+static bool textureParameter(const char *src, const char *close, const char *after)
+{
+    if (*after != ',' && *after != ')' && strncmp(after, " [[", 3)) return false;
+    static const char *const scalars[] = { "<float", "<uint", "<int" };
+    static const char *const types[] = {
+        "texture1d", "texture1d_array", "texture_buffer", "texture3d",
+        "texture2d", "texture2d_array", "texture2d_ms", "texture2d_ms_array",
+        "texturecube", "texturecube_array", "depthcube", "depthcube_array",
+        "depth2d", "depth2d_array", "depth2d_ms", "depth2d_ms_array"
+    };
+    for (size_t i = 0; i < sizeof(scalars) / sizeof(*scalars); i++) {
+        size_t len = strlen(scalars[i]);
+        if ((size_t)(close - src) < len || memcmp(close - len, scalars[i], len)) continue;
+        char type[32];
+        if (!mglFindMSLIdentifierBefore(src, close - len, type, sizeof(type))) return false;
+        for (size_t j = 0; j < sizeof(types) / sizeof(*types); j++)
+            if (!strcmp(type, types[j])) return true;
+        break;
+    }
+    return false;
+}
+
 typedef enum {
     MATCH_LITERAL,
+    MATCH_TEXTURE_PARAMETER,
     MATCH_IDENTIFIER,
-    MATCH_BEFORE_CHAR,
+    MATCH_METHOD_RECEIVER,
 } MatchKind;
 
 static const char *nextMatch(const char *src, const char *cursor, const char *from,
-                             size_t length, MatchKind kind, char required)
+                             size_t length, MatchKind kind)
 {
-    while ((cursor = strstr(cursor, from))) {
+    while ((cursor = strstr(cursor, from)) != NULL) {
         if (kind == MATCH_LITERAL) return cursor;
+        if (kind == MATCH_TEXTURE_PARAMETER && textureParameter(src, cursor, cursor + length))
+            return cursor;
         char before = cursor == src ? '\0' : cursor[-1];
         char after = cursor[length];
         if (!mglMSLIdentifierChar(before)) {
             if (kind == MATCH_IDENTIFIER && !mglMSLIdentifierChar(after)) return cursor;
-            if (kind == MATCH_BEFORE_CHAR && before != '.' && after == required) return cursor;
+            if (kind == MATCH_METHOD_RECEIVER && before != '.' && after == '.') return cursor;
         }
         cursor += length;
     }
@@ -109,20 +137,21 @@ static const char *nextMatch(const char *src, const char *cursor, const char *fr
 
 // Count and copy with the same non-overlapping match rules. Keep the original
 // alive until copying finishes, since the replacement can point into it.
-static GLboolean replaceMatches(char **msl, const char *from, const char *to,
-                                MatchKind kind, char required)
+enum { PATCH_ERROR = -1, UNCHANGED = 0, REPLACED = 1 };
+static int replaceMatches(char **msl, const char *from, const char *to,
+                          MatchKind kind)
 {
-    if (!msl || !*msl || !from || !*from || !to || !strcmp(from, to)) return GL_FALSE;
+    if (!msl || !*msl || !from || !*from || !to || !strcmp(from, to)) return UNCHANGED;
     const char *src = *msl;
     size_t length = strlen(from);
-    const char *first = nextMatch(src, src, from, length, kind, required);
-    if (!first) return GL_FALSE;
+    const char *first = nextMatch(src, src, from, length, kind);
+    if (!first) return UNCHANGED;
 
     size_t count = 0;
     const char *match = first;
     do {
         count++;
-        match = nextMatch(src, match + length, from, length, kind, required);
+        match = nextMatch(src, match + length, from, length, kind);
     } while (match);
 
     // Each match consumes length bytes, so count * length fits within src.
@@ -130,12 +159,12 @@ static GLboolean replaceMatches(char **msl, const char *from, const char *to,
     size_t replacement = strlen(to);
     if (replacement > (SIZE_MAX - remaining - 1) / count) {
         fprintf(stderr, "MGL MSL PATCH FAIL: size overflow replacing '%s'\n", from);
-        return GL_FALSE;
+        return PATCH_ERROR;
     }
     char *out = malloc(remaining + count * replacement + 1);
     if (!out) {
         fprintf(stderr, "MGL MSL PATCH FAIL: allocation failed replacing '%s'\n", from);
-        return GL_FALSE;
+        return PATCH_ERROR;
     }
 
     const char *cursor = src;
@@ -148,28 +177,22 @@ static GLboolean replaceMatches(char **msl, const char *from, const char *to,
         memcpy(dst, to, replacement);
         dst += replacement;
         cursor = match + length;
-        match = nextMatch(src, cursor, from, length, kind, required);
+        match = nextMatch(src, cursor, from, length, kind);
     } while (match);
     strcpy(dst, cursor);
     free(*msl);
     *msl = out;
-    return GL_TRUE;
+    return REPLACED;
 }
 
 void replace_all_substr(char **msl, const char *from, const char *to)
 {
-    replaceMatches(msl, from, to, MATCH_LITERAL, 0);
+    replaceMatches(msl, from, to, MATCH_LITERAL);
 }
 
 GLboolean mglReplaceMSLIdentifier(char **msl, const char *from, const char *to)
 {
-    return replaceMatches(msl, from, to, MATCH_IDENTIFIER, 0);
-}
-
-GLboolean mglReplaceMSLIdentifierBeforeChar(char **msl, const char *from,
-                                           const char *to, char required)
-{
-    return replaceMatches(msl, from, to, MATCH_BEFORE_CHAR, required);
+    return replaceMatches(msl, from, to, MATCH_IDENTIFIER) == REPLACED;
 }
 
 GLboolean mglInsertStringAt(char **pstr, const char *position, const char *insertion)
@@ -202,9 +225,25 @@ size_t count_substr(const char *str, const char *needle)
 {
     if (!str || !needle || !*needle) return 0;
     size_t count = 0, length = strlen(needle);
-    while ((str = strstr(str, needle))) {
+    while ((str = strstr(str, needle)) != NULL) {
         count++;
         str += length;
     }
     return count;
+}
+
+GLboolean mglPatchFixSamplerShadowing(MSLPatchContext *ctx, char **msl)
+{
+    (void)ctx;
+    int result = replaceMatches(msl, "> sampler", "> sourceTex", MATCH_TEXTURE_PARAMETER);
+    if (result != REPLACED) return result == UNCHANGED;
+
+    // Rename the paired sampler, texture method calls and forwarded arguments.
+    // Report allocation failures so the patch pipeline restores its snapshot.
+    return replaceMatches(msl, "samplerSmplr", "sourceSmplr", MATCH_IDENTIFIER) != PATCH_ERROR &&
+           replaceMatches(msl, "sampler", "sourceTex", MATCH_METHOD_RECEIVER) != PATCH_ERROR &&
+           replaceMatches(msl, "(sampler, ", "(sourceTex, ", MATCH_LITERAL) != PATCH_ERROR &&
+           replaceMatches(msl, ", sampler, ", ", sourceTex, ", MATCH_LITERAL) != PATCH_ERROR &&
+           replaceMatches(msl, "(sampler)", "(sourceTex)", MATCH_LITERAL) != PATCH_ERROR &&
+           replaceMatches(msl, ", sampler)", ", sourceTex)", MATCH_LITERAL) != PATCH_ERROR;
 }
