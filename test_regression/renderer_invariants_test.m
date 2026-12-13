@@ -40,6 +40,9 @@ static void checkReservedSlots(void)
     Shader fs = {.src = "// gl_FragCoord\nvec4 gl_FragCoordCopy;"};
     p->shader_slots[_VERTEX_SHADER] = &vs;
     p->shader_slots[_FRAGMENT_SHADER] = &fs;
+    assert(!mglHasCullDistanceOutput(NULL));
+    p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT].count = 1;
+    assert(!mglHasCullDistanceOutput(p));
     SpirvResource output = {.name = "my_mgl_CullDistance"};
     p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT] =
         (SpirvResourceList){.list = &output, .count = 1};
@@ -195,6 +198,13 @@ static void checkBlockBindings(void)
     assert(strstr(source, "layout(std140, binding = 9) uniform Explicit"));
     assert(strstr(source, "layout(binding = 7) ACCESS restrict buffer Qualified"));
     assert(strstr(source, "layout(binding = 5) layout(std430) buffer Split"));
+    char directives[512] =
+        "#if defined(A)\nlayout(shared) buffer First { int a; };\n#endif\n"
+        "#define PACK \\\n layout(std140)\nbuffer Second { int b; };\n"
+        "layout(binding=0) buffer Last { int c; };";
+    assert(mglPatchBlockBindings(directives, sizeof(directives)));
+    assert(strstr(directives, "layout(std430, binding = 1) buffer First"));
+    assert(strstr(directives, "#define PACK \\\n layout(std140)\nlayout(std430, binding = 2) buffer Second"));
     char again[sizeof(source)];
     strcpy(again, source);
     mglPatchBlockBindings(again, sizeof(again));

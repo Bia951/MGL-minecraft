@@ -39,6 +39,7 @@ const glslang_resource_t* glslang_default_resource(void);
 
 typedef struct {
     unsigned count;
+    bool reserved[MGL_MAX_UBO_BINDINGS];
     char names[MGL_MAX_UBO_BINDINGS][128];
 } MGLBlockBindings;
 
@@ -52,6 +53,8 @@ static unsigned blockBinding(MGLBlockBindings *table, const char *name)
     for (unsigned i = 0; i < table->count; ++i) {
         if (!strcmp(table->names[i], name)) return i;
     }
+    while (table->count < MGL_MAX_UBO_BINDINGS && table->reserved[table->count])
+        table->names[table->count++][0] = 0;
     if (table->count < MGL_MAX_UBO_BINDINGS) {
         memcpy(table->names[table->count], name, strlen(name) + 1);
         return table->count++;
@@ -68,7 +71,7 @@ static unsigned blockBinding(MGLBlockBindings *table, const char *name)
 // Only rewrite simple layout lists. Keep expressions, comments and macros
 // intact when their contents cannot be split safely at commas.
 static bool blockLayout(char *dst, size_t capacity, const char *start, size_t length,
-                        const char *packing, unsigned binding)
+                        const char *packing, bool *explicitBinding, MGLBlockBindings *reserve)
 {
     size_t used = 0;
     bool hasPacking = false, hasBinding = false;
@@ -88,7 +91,17 @@ static bool blockLayout(char *dst, size_t capacity, const char *start, size_t le
                 hasPacking = true;
             if (n >= 7 && !memcmp(start, "binding", 7) &&
                 (n == 7 || start[7] == '=' || isspace((unsigned char)start[7])))
+            {
                 hasBinding = true;
+                const char *value = start + 7;
+                while (value < stop && isspace((unsigned char)*value)) ++value;
+                if (reserve && value < stop && *value == '=') {
+                    char *tail;
+                    unsigned long slot = strtoul(value + 1, &tail, 0);
+                    if (tail == stop && tail != value + 1 && slot < MGL_MAX_UBO_BINDINGS)
+                        reserve->reserved[slot] = true;
+                }
+            }
             if (n + 2 >= capacity - used) return false;
             if (used) { dst[used++] = ','; dst[used++] = ' '; }
             memcpy(dst + used, start, n);
@@ -101,16 +114,12 @@ static bool blockLayout(char *dst, size_t capacity, const char *start, size_t le
         if (n < 0 || (size_t)n >= capacity - used) return false;
         used += (size_t)n;
     }
-    if (!hasBinding) {
-        int n = snprintf(dst + used, capacity - used, ", binding = %u", binding);
-        if (n < 0 || (size_t)n >= capacity - used) return false;
-    } else {
-        dst[used] = 0;
-    }
+    dst[used] = 0;
+    *explicitBinding = hasBinding;
     return true;
 }
 
-static bool patchBlockPass(char *src, size_t capacity, MGLBlockBindings *storage, bool qualified)
+static bool patchBlockPass(char *src, size_t capacity, MGLBlockBindings *storage, bool qualified, bool reserveOnly)
 {
     bool patched = false;
     const char *end = src + strlen(src);
@@ -118,6 +127,19 @@ static bool patchBlockPass(char *src, size_t capacity, MGLBlockBindings *storage
     const char *layout = NULL, *open = NULL, *close = NULL;
     bool indirectLayout = false;
     while ((cursor = mglSkipGLSLSpaceAndComments(cursor, end)) < end) {
+        if (*cursor == '#') {
+            layout = NULL;
+            indirectLayout = false;
+            while (cursor < end) {
+                const char *nl = memchr(cursor, '\n', end - cursor);
+                if (!nl) { cursor = end; break; }
+                const char *last = nl > cursor && nl[-1] == '\r' ? nl - 1 : nl;
+                bool continued = last > cursor && last[-1] == '\\';
+                cursor = nl + 1;
+                if (!continued) break;
+            }
+            continue;
+        }
         const char *word;
         size_t len;
         if (!mglReadGLSLIdentifier(&cursor, end, &word, &len)) {
@@ -128,8 +150,9 @@ static bool patchBlockPass(char *src, size_t capacity, MGLBlockBindings *storage
             continue;
         }
         if (len == 6 && !memcmp(word, "layout", 6)) {
-            open = mglSkipGLSLSpaceAndComments(cursor, end);
-            if (open == end || *open != '(') continue;
+            const char *paren = mglSkipGLSLSpaceAndComments(cursor, end);
+            if (paren == end || *paren != '(') continue;
+            open = paren;
             // A previous layout may already supply a binding for this block.
             if (layout) indirectLayout = true;
             layout = word;
@@ -159,24 +182,36 @@ static bool patchBlockPass(char *src, size_t capacity, MGLBlockBindings *storage
         const char *brace = mglSkipGLSLSpaceAndComments(cursor, end);
         if (brace == end || *brace != '{') continue;
 
-        char block[128];
-        memcpy(block, name, nameLen);
-        block[nameLen] = 0;
-        if (uniform) pthread_mutex_lock(&uniformBindingLock);
-        unsigned binding = blockBinding(uniform ? &uniformBindings : storage, block);
-        if (uniform) pthread_mutex_unlock(&uniformBindingLock);
-
         char qualifiers[256], replacement[288];
+        bool explicitBinding;
         if (!blockLayout(qualifiers, sizeof(qualifiers), prefix ? open + 1 : word,
                          prefix ? (size_t)(close - open - 1) : 0,
-                         uniform ? "std140" : "std430", binding)) continue;
-        int n = snprintf(replacement, sizeof(replacement), "layout(%s)%s", qualifiers, prefix ? "" : " ");
-        if (n < 0 || (size_t)n >= sizeof(replacement)) continue;
+                         uniform ? "std140" : "std430", &explicitBinding,
+                         reserveOnly && !uniform ? storage : NULL) || reserveOnly) continue;
 
         char *dest = src + ((prefix ? prefix : word) - src);
         const char *tail = prefix ? close + 1 : word;
+        size_t room = capacity - (size_t)(end - src) + (size_t)(tail - dest);
+        const char *suffix = prefix ? "" : " ";
+        int n;
+        if (explicitBinding) {
+            n = snprintf(replacement, sizeof(replacement), "layout(%s)%s", qualifiers, suffix);
+        } else {
+            char block[128];
+            memcpy(block, name, nameLen);
+            block[nameLen] = 0;
+            if (uniform) pthread_mutex_lock(&uniformBindingLock);
+            MGLBlockBindings *table = uniform ? &uniformBindings : storage;
+            unsigned saved = table->count;
+            unsigned binding = blockBinding(table, block);
+            n = snprintf(replacement, sizeof(replacement), "layout(%s, binding = %u)%s",
+                         qualifiers, binding, suffix);
+            if (n < 0 || (size_t)n >= sizeof(replacement) || (size_t)n >= room)
+                table->count = saved;
+            if (uniform) pthread_mutex_unlock(&uniformBindingLock);
+        }
+        if (n < 0 || (size_t)n >= sizeof(replacement) || (size_t)n >= room) continue;
         ptrdiff_t delta = n - (tail - dest);
-        if (delta > 0 && (size_t)delta >= capacity - (size_t)(end - src)) continue;
         if (delta) memmove(dest + n, tail, (size_t)(end - tail) + 1);
         memcpy(dest, replacement, (size_t)n);
         cursor = brace + delta;
@@ -191,9 +226,11 @@ bool mglPatchBlockBindings(char *src, size_t capacity)
     if (!src || !capacity || strnlen(src, capacity) == capacity) return false;
     MGLBlockBindings storage;
     storage.count = 0;
+    memset(storage.reserved, 0, sizeof(storage.reserved));
+    patchBlockPass(src, capacity, &storage, true, true);
     // Preserve the allocation order for programs mixing bare and qualified blocks.
-    bool patched = patchBlockPass(src, capacity, &storage, true);
-    return patchBlockPass(src, capacity, &storage, false) || patched;
+    bool patched = patchBlockPass(src, capacity, &storage, true, false);
+    return patchBlockPass(src, capacity, &storage, false, false) || patched;
 }
 
 static void mgl_ensure_420pack_extension(char *src, size_t src_capacity)

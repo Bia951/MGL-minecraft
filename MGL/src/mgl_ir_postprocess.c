@@ -47,8 +47,10 @@ static GLboolean mglProgramHasTessellation(Program *pptr)
 
 GLboolean mglHasCullDistanceOutput(const Program *program)
 {
+    if (!program) return GL_FALSE;
     const SpirvResourceList *outputs =
         &program->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
+    if (!outputs->list) return GL_FALSE;
     for (GLuint i = 0; i < outputs->count; ++i) {
         const char *name = outputs->list[i].name;
         if (name && !strcmp(name, "mgl_CullDistance")) return GL_TRUE;
