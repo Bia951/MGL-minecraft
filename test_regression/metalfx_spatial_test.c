@@ -75,6 +75,8 @@ static void draw_split(GLuint input_fbo, unsigned split)
     glDisable(GL_SCISSOR_TEST);
 }
 
+static int check_draw_after_failure(uint32_t capabilities);
+
 static int check_temporal(uint32_t capabilities, int hdr)
 {
     uint32_t stream = mglFXCreateTemporal(MGL_FX_ABI_VERSION_1);
@@ -140,6 +142,13 @@ static int check_temporal(uint32_t capabilities, int hdr)
             frame.jitterX = sample & 1 ? 0.25f : -0.125f;
             frame.jitterY = sample & 1 ? -0.25f : 0.375f;
             int status = mglFXUpscaleTemporal(stream, &frame);
+#ifdef MGL_TEST_FX_ENCODER_FAILURE
+            if (!hdr && !pass && !sample) {
+                failed |= status != MGL_FX_ENCODING_FAILED;
+                failed |= check_draw_after_failure(0);
+                status = mglFXUpscaleTemporal(stream, &frame);
+            }
+#endif
             if (status != MGL_FX_OK) {
                 fprintf(stderr, "temporal hdr=%d width=%u sample=%u status=%d\n", hdr, width, sample, status);
                 failed = 1;
@@ -219,7 +228,7 @@ static int check_draw_after_failure(uint32_t capabilities)
             .depthTexture = texture, .motionTexture = texture, .outputTexture = texture};
         failed |= !stream || mglFXUpscaleTemporal(stream, &frame) != MGL_FX_INVALID_TEXTURE;
         if (stream) failed |= mglFXDestroyTemporal(stream) != MGL_FX_OK;
-    } else {
+    } else if (capabilities & MGL_FX_CAP_SPATIAL) {
         failed |= mglFXUpscaleSpatial(MGL_FX_ABI_VERSION_1, texture, texture,
                                       MGL_FX_COLOR_PERCEPTUAL) != MGL_FX_INVALID_TEXTURE;
     }
@@ -294,7 +303,14 @@ int main(void)
         return failed ? EXIT_FAILURE : 77;
     }
 
+#ifdef MGL_TEST_FX_ENCODER_FAILURE
+    if (!(capabilities & MGL_FX_CAP_TEMPORAL)) {
+        destroyGLMContext(context);
+        return 77;
+    }
+#else
     if (capabilities & MGL_FX_CAP_SPATIAL) failed |= check_spatial();
+#endif
     if (capabilities & MGL_FX_CAP_TEMPORAL) failed |= check_temporal(capabilities, 0);
     failed |= check_draw_after_failure(capabilities);
 

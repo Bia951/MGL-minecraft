@@ -333,7 +333,7 @@ $(build_core_dir)/%.o: %.cpp
 #-std=c++14
 $(build_core_dir)/arc/%.o: %.m
 	@mkdir -p $(dir $@)
-	$(APPLE_CLANG) -fobjc-arc -fmodules -MMD $(CFLAGS_GL_CORE) \
+	$(APPLE_CLANG) -fobjc-arc -fobjc-arc-exceptions -fmodules -MMD $(CFLAGS_GL_CORE) \
 		-framework Cocoa -framework CoreFoundation -framework CoreGraphics \
 		-framework IOKit -framework Foundation -framework QuartzCore \
 		-framework Metal -framework OpenGL \
@@ -359,7 +359,7 @@ $(build_es_dir)/%.o: %.cpp
 #-std=c++14
 $(build_es_dir)/arc/%.o: %.m
 	@mkdir -p $(dir $@)
-	$(APPLE_CLANG) -fobjc-arc -fmodules -MMD $(CFLAGS_GL_ES) \
+	$(APPLE_CLANG) -fobjc-arc -fobjc-arc-exceptions -fmodules -MMD $(CFLAGS_GL_ES) \
 		-framework Cocoa -framework CoreFoundation -framework CoreGraphics \
 		-framework IOKit -framework Foundation -framework QuartzCore \
 		-framework Metal -framework OpenGL \
@@ -525,3 +525,16 @@ test-metalfx: $(build_dir)/metalfx_spatial_test
 	@$< || test $$? -eq 77
 
 .PHONY: test-metalfx
+
+# Link the fault-injected bridge only into this executable.
+$(build_dir)/metalfx_fault.o: MGL/src/MGLRenderer+FX.m $(wildcard MGL/include/*.h)
+	@mkdir -p $(dir $@)
+	$(APPLE_CLANG) -fobjc-arc -fobjc-arc-exceptions -fmodules $(CFLAGS_GL_CORE) -DMGL_TEST_FX_ENCODER_FAILURE -c $< -o $@
+
+$(build_dir)/metalfx_fault_test: test_regression/metalfx_spatial_test.c $(build_dir)/metalfx_fault.o $(mgl_core_objs) $(filter-out %/MGLRenderer+FX.o,$(mgl_core_arc_objs)) $(mgl_core_obj)
+	$(APPLE_CLANG) $(CFLAGS_GL_CORE) -DMGL_TEST_FX_ENCODER_FAILURE $^ $(LIBS) -o $@
+
+test-metalfx-fault: $(build_dir)/metalfx_fault_test
+	@$< || test $$? -eq 77
+
+.PHONY: test-metalfx-fault

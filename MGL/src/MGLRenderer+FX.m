@@ -185,6 +185,12 @@ static BOOL mglFXTemporalFormatsMatch(id<MTLTexture> const *textures)
     if (!blit) return NO;
 
     @try {
+#ifdef MGL_TEST_FX_ENCODER_FAILURE
+        static dispatch_once_t once;
+        __block BOOL fail = NO;
+        dispatch_once(&once, ^{ fail = YES; });
+        if (fail) [NSException raise:@"MGLTest" format:@"injected MetalFX blit failure"];
+#endif
         [blit copyFromTexture:source toTexture:destination];
     } @finally {
         [blit endEncoding];

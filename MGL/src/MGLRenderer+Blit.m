@@ -367,6 +367,9 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
                 threadsPerThreadgroup:MTLSizeMake(columns, rows, 1)];
             copiedMask |= (uint32_t)1u << level;
         }
+    } @catch (NSException *exception) {
+        NSLog(@"MGL: sampled texture copy failed: %@", exception);
+        return 0;
     } @finally {
         [encoder endEncoding];
     }
@@ -520,6 +523,9 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
             [verifyBlit copyFromTexture:destination sourceSlice:0 sourceLevel:destinationLevel
                 sourceOrigin:destinationOrigin sourceSize:size toBuffer:verification
                 destinationOffset:bufferBytes destinationBytesPerRow:rowBytes destinationBytesPerImage:bufferBytes];
+        } @catch (NSException *exception) {
+            NSLog(@"MGL: flip verification failed: %@", exception);
+            return NO;
         } @finally {
             [verifyBlit endEncoding];
         }
