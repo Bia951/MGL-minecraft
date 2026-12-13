@@ -5548,109 +5548,6 @@ void mglGetTexImage(GLMContext ctx, GLenum target, GLint level, GLenum format, G
                                   slice);
 }
 
-void mglGetTextureImage(GLMContext ctx, GLuint texture, GLint level, GLenum format, GLenum type, GLsizei bufSize, void *pixels)
-{
-    if (bufSize < 0) {
-        ERROR_RETURN(GL_INVALID_VALUE);
-        return;
-    }
-    if (STATE(buffers[_PIXEL_PACK_BUFFER])) {
-        fprintf(stderr, "MGL WARNING: glGetTextureImage with GL_PIXEL_PACK_BUFFER is unsupported\n");
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-    if (!pixels && bufSize > 0) {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-    
-    Texture *tex = getTex(ctx, texture, 0);
-    if (!tex) {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-    
-    if (tex->target == GL_TEXTURE_3D ||
-        tex->target == GL_TEXTURE_1D_ARRAY ||
-        tex->target == GL_TEXTURE_2D_ARRAY ||
-        tex->target == GL_TEXTURE_CUBE_MAP ||
-        tex->target == GL_TEXTURE_CUBE_MAP_ARRAY) {
-        fprintf(stderr, "MGL WARNING: glGetTextureImage layered/3D readback texture=%u target=0x%x is unsupported\n",
-                texture,
-                tex->target);
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-    if (level < 0 || level >= (GLint)tex->num_levels) {
-        ERROR_RETURN(GL_INVALID_VALUE);
-        return;
-    }
-    
-    /* Resolve queued draws before choosing a CPU shadow. DSA reads have the
-     * same visibility contract as glGetTexImage. */
-    mglFlushPendingDrawsForTexture(ctx, tex);
-    TextureLevel *lvl = &tex->faces[0].levels[level];
-    if (!lvl->complete) {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-    GLsizei width = (GLsizei)lvl->width;
-    GLsizei height = (GLsizei)lvl->height;
-    if (width < 1) width = 1;
-    if (height < 1) height = 1;
-    
-    size_t pixel_size = sizeForFormatType(format, type);
-    if (pixel_size == 0u) {
-        ERROR_RETURN(GL_INVALID_ENUM);
-        return;
-    }
-
-    MGLTexturePackLayout pack_layout;
-    if (!mglComputeTexturePackLayout(ctx,
-                                     width,
-                                     height,
-                                     1,
-                                     pixel_size,
-                                     "glGetTextureImage",
-                                     &pack_layout)) {
-        return;
-    }
-
-    if (pack_layout.required_bytes > (size_t)bufSize ||
-        pack_layout.dst_pitch > UINT_MAX ||
-        pack_layout.dst_image_size > UINT_MAX) {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-
-    bool needs_gpu_readback =
-        mglTextureLevelNeedsGPUReadback(tex, lvl);
-    if (!needs_gpu_readback &&
-        mglCopyTextureLevelToPackBuffer(lvl, tex->internalformat, width, height, 1, format, type, &pack_layout, pixels, ctx->state.pack.swap_bytes == GL_TRUE)) {
-        return;
-    }
-
-    if (!tex->mtl_data) {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-        return;
-    }
-    
-    mglFlushCommandBuffer(ctx);
-    ctx->mtl_funcs.mtlGetTexImage(ctx,
-                                  tex,
-                                  (uint8_t *)pixels + pack_layout.skip_offset_bytes,
-                                  (GLuint)pack_layout.dst_pitch,
-                                  (GLuint)pack_layout.dst_image_size,
-                                  0,
-                                  0,
-                                  width,
-                                  height,
-                                  format,
-                                  type,
-                                  level,
-                                  0);
-}
-
 void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLsizei bufSize, void *pixels)
 {
     if (bufSize < 0 || level < 0 || xoffset < 0 || yoffset < 0 || zoffset < 0 ||
@@ -5691,7 +5588,7 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
     GLint level_zoffset = zoffset;
     GLsizei level_depth = depth;
     if (tex->target == GL_TEXTURE_CUBE_MAP) {
-        if (zoffset < 0 || depth < 0 || zoffset + depth > 6) {
+        if (zoffset >= 6 || depth > 6 - zoffset) {
             ERROR_RETURN(GL_INVALID_VALUE);
             return;
         }
@@ -5700,8 +5597,8 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
         level_depth = 1;
     }
 
-    TextureLevel *lvl = &tex->faces[face].levels[level];
-    if (!lvl->complete ||
+    TextureLevel *lvl = mglTextureLevelForFace(tex, face, level);
+    if (!lvl || !lvl->complete ||
         xoffset > (GLint)lvl->width ||
         yoffset > (GLint)lvl->height ||
         level_zoffset > (GLint)lvl->depth ||
@@ -5740,11 +5637,16 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
         MGLTexturePackLayout slice = pack_layout;
         slice.skip_offset_bytes = 0;
         slice.write_span_bytes -= (size_t)(depth - 1) * slice.dst_image_size;
+        for (GLsizei z = 0; z < depth; ++z) {
+            TextureLevel *image = mglTextureLevelForFace(tex, zoffset + z, level);
+            ERROR_CHECK_RETURN(image && image->complete && image->width == lvl->width &&
+                image->height == lvl->height && image->internalformat == lvl->internalformat,
+                GL_INVALID_OPERATION);
+        }
         bool flushed = false;
         for (GLsizei z = 0; z < depth; ++z) {
             GLuint cubeFace = zoffset + z;
             TextureLevel *image = mglTextureLevelForFace(tex, cubeFace, level);
-            ERROR_CHECK_RETURN(image && image->complete, GL_INVALID_OPERATION);
             uint8_t *out = dst + (size_t)z * slice.dst_image_size;
             if (!mglTextureLevelNeedsGPUReadback(tex, image) &&
                 mglCopyTextureSubRectToPackBuffer(image, image->internalformat, xoffset, yoffset, 0,
@@ -5756,26 +5658,17 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
         return;
     }
 
-    bool needs_gpu_readback =
-        mglTextureLevelNeedsGPUReadback(tex, lvl);
-    if (!needs_gpu_readback && mglCopyTextureSubRectToPackBuffer(lvl,
-                                          tex->internalformat,
-                                          xoffset,
-                                          yoffset,
-                                          level_zoffset,
-                                          width,
-                                          height,
-                                          level_depth,
-                                          format,
-                                          type,
-                                          &pack_layout,
-                                          pixels,
-                                          ctx->state.pack.swap_bytes == GL_TRUE)) {
+    if (!mglTextureLevelNeedsGPUReadback(tex, lvl) &&
+        mglCopyTextureSubRectToPackBuffer(lvl, lvl->internalformat, xoffset, yoffset, level_zoffset,
+            width, height, level_depth, format, type, &pack_layout, pixels, ctx->state.pack.swap_bytes))
         return;
-    }
 
     if (!tex->mtl_data) {
-        memset((uint8_t *)pixels + pack_layout.skip_offset_bytes, 0, pack_layout.write_span_bytes);
+        uint8_t *dst = (uint8_t *)pixels + pack_layout.skip_offset_bytes;
+        for (GLsizei z = 0; z < level_depth; ++z)
+            for (GLsizei y = 0; y < height; ++y)
+                memset(dst + z * pack_layout.dst_image_size + y * pack_layout.dst_pitch, 0,
+                       pack_layout.row_copy_bytes);
         return;
     }
 
@@ -5790,6 +5683,21 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
             xoffset, rowsAsLayers ? 0 : yoffset, width, rowsAsLayers ? 1 : height,
             format, type, level, (rowsAsLayers ? yoffset : level_zoffset) + z);
     }
+}
+
+void mglGetTextureImage(GLMContext ctx, GLuint texture, GLint level, GLenum format, GLenum type, GLsizei bufSize, void *pixels)
+{
+    ERROR_CHECK_RETURN(bufSize >= 0 && level >= 0, GL_INVALID_VALUE);
+    Texture *tex = findTexture(ctx, texture);
+    ERROR_CHECK_RETURN(tex && tex->target != GL_TEXTURE_BUFFER &&
+        tex->target != GL_TEXTURE_2D_MULTISAMPLE && tex->target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+        GL_INVALID_OPERATION);
+    TextureLevel *image = mglTextureLevelForFace(tex, 0, level);
+    ERROR_CHECK_RETURN(image, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(image->complete, GL_INVALID_OPERATION);
+    GLsizei depth = tex->target == GL_TEXTURE_CUBE_MAP ? 6 : MAX(image->depth, 1u);
+    mglGetTextureSubImage(ctx, texture, level, 0, 0, 0, image->width, MAX(image->height, 1u),
+                          depth, format, type, bufSize, pixels);
 }
 
 void mglGetCompressedTexImage(GLMContext ctx, GLenum target, GLint level, void *img)

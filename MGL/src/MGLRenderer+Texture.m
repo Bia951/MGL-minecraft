@@ -1057,7 +1057,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
               sourceLevel:mipmapLevel
              sourceOrigin:MTLOriginMake((NSUInteger)minX,
                                         blitSrcY,
-                                        0u)
+                                        region.origin.z)
                sourceSize:MTLSizeMake((NSUInteger)copyW, (NSUInteger)copyH, 1u)
                  toBuffer:readBuffer
         destinationOffset:0u
@@ -1634,7 +1634,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
 
     MTLRegion readRegion = region;
     if (texture.textureType == MTLTextureType3D) {
-        readRegion.origin.z = slice;
+        region.origin.z = readRegion.origin.z = slice;
         slice = 0;
     }
     /* Render target textures are stored top-to-bottom in Metal, but OpenGL

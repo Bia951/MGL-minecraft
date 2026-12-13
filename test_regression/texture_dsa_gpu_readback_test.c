@@ -373,11 +373,21 @@ static int check_cube_array_mip_gpu_copy(void)
         !memcmp(faces[1] + 20, changed, 4) && !memcmp(faces[1] + 60, untouched, 4);
     fprintf(stderr, "[%s] cube CPU and GPU faces with partial clear\n", ok ? "PASS" : "FAIL");
     failed |= !ok;
+    GLubyte allFaces[6][64];
+    glGetTextureImage(cube, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(allFaces), allFaces);
+    ok = !glGetError() && !memcmp(&allFaces[2], faces, sizeof(faces));
+    for (int face = 0; face < 6; ++face) {
+        if (face == 3) continue;
+        for (int i = 0; i < 64; ++i) ok &= allFaces[face][i] == 17;
+    }
+    fprintf(stderr, "[%s] full cube matches mixed CPU/GPU face read\n", ok ? "PASS" : "FAIL");
+    failed |= !ok;
     glDeleteTextures(1, &cube);
 
     GLuint array;
     glCreateTextures(GL_TEXTURE_1D_ARRAY, 1, &array);
     glTextureStorage2D(array, 1, GL_RGBA8, 4, 4);
+    glClearTexImage(array, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     GLubyte rows[32];
     memset(rows, 17, 16);
     memset(rows + 16, 29, 16);
@@ -390,6 +400,11 @@ static int check_cube_array_mip_gpu_copy(void)
     glGetTextureSubImage(array, 0, 0,1,0, 4,2,1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
     ok = !glGetError() && !memcmp(pixels, rows, sizeof(rows));
     fprintf(stderr, "[%s] 1D array subimage layers 1 and 2\n", ok ? "PASS" : "FAIL");
+    failed |= !ok;
+    glGetTextureImage(array, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+    ok = !glGetError() && !memcmp(pixels + 16, rows, sizeof(rows));
+    for (int i = 0; i < 16; ++i) ok &= pixels[i] == 0 && pixels[48+i] == 0;
+    fprintf(stderr, "[%s] full 1D array preserves untouched layers\n", ok ? "PASS" : "FAIL");
     failed |= !ok;
     glDeleteTextures(1, &array);
     glUseProgram(0);
@@ -512,6 +527,15 @@ static void check_mip_dimensions(void)
             for (size_t j = 0; j < sizeof(pixels); ++j) ok &= pixels[j] == expected;
             fprintf(stderr, "[%s] generated mip target=%x last plane=%u expected=%d\n",
                     ok ? "PASS" : "FAIL", cases[i].target, pixels[0], expected);
+            failures += !ok;
+            GLubyte planes[12][4 * 4 * 4] = {{0}};
+            glGetTextureImage(tex, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(planes), planes);
+            ok = !glGetError();
+            for (int z = 0; z < cases[i].mipDepth; ++z) {
+                int color = cases[i].target == GL_TEXTURE_3D ? 20 + 40 * z : 10 + 20 * z;
+                for (size_t j = 0; j < sizeof(planes[z]); ++j) ok &= planes[z][j] == color;
+            }
+            fprintf(stderr, "[%s] full generated mip target=%x\n", ok ? "PASS" : "FAIL", cases[i].target);
             failures += !ok;
             glDeleteTextures(1, &copy);
         }
