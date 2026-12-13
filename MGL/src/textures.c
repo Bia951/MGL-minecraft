@@ -3631,6 +3631,18 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
     }
 
     if (resolved_unpack_buf) {
+        // Conversion and partial updates both consume the CPU shadow. A
+        // previously submitted buffer copy or shader may own these bytes.
+        Buffer *pbo = resolved_unpack_buf;
+        if ((pbo->upload_source_exposed || pbo->upload_compute_alias || pbo->queued_upload_copy) &&
+            pbo->data.mtl_data && !pbo->data.dirty_bits && required_bytes) {
+            size_t offset = resolved_src - (const uint8_t *)(uintptr_t)pbo->data.buffer_data;
+            mglFlushPendingDrawsForBuffer(ctx, pbo);
+            mglFlushCommandBuffer(ctx);
+            ctx->mtl_funcs.mtlFlush(ctx, true);
+            if (!ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, pbo, offset, required_bytes, GL_READ_ONLY, true))
+                ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
+        }
         resolved_src_hash = mglHashBytesSampled(resolved_src, required_bytes);
     } else {
         /*
@@ -3939,7 +3951,8 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 
         // Only blit PBO bytes when they already match both GL storage and Metal.
         // Otherwise use the rectangle converted above, including byte swaps.
-        if (ctx->state.unpack.swap_bytes || pixel_size != storage_pixel_size ||
+        if ((tex->dirty_bits & DIRTY_TEXTURE_LEVEL) || tex->is_render_target ||
+            ctx->state.unpack.swap_bytes || pixel_size != storage_pixel_size ||
             !(mglIsIdentityPackedFormat(tex->internalformat, format, type) ||
               mglIsIdentityUncompressedFormat(tex->internalformat, format, type)) ||
             mglTextureRequiresUploadExpansion(tex)) continue;
@@ -3979,10 +3992,12 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
             break;
         }
 
+        if (!pixel_size || src_offset % pixel_size || src_pitch % pixel_size) continue;
         src_size = required_bytes;
 
         // Cube faces use face, array layers and 3D planes use zoffset.
-        ctx->mtl_funcs.mtlTexSubImage(ctx, tex, buf, src_offset, src_pitch, src_image_size, src_size, face, level, width, height, depth, xoffset, yoffset, zoffset);
+        if (!ctx->mtl_funcs.mtlTexSubImage(ctx, tex, buf, src_offset, src_pitch, src_image_size,
+                src_size, face, level, width, height, depth, xoffset, yoffset, zoffset)) continue;
         lvl->ever_written = GL_TRUE;
         lvl->suspicious_zero_upload = GL_FALSE;
         lvl->has_initialized_data = GL_TRUE;

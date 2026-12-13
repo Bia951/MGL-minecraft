@@ -136,6 +136,55 @@ static void check_unpack_conversion(void)
         failures += !ok;
         glDeleteTextures(1, &src);
     }
+    // GL permits a byte offset that Metal cannot use for an RGBA8 blit.
+    GLuint unaligned;
+    glCreateTextures(GL_TEXTURE_2D, 1, &unaligned);
+    glTextureStorage2D(unaligned, 1, GL_RGBA8, 3, 2);
+    GLubyte bytes[25], readback[24];
+    for (int i = 0; i < 25; ++i) bytes[i] = 7 * i;
+    glNamedBufferData(pbo, sizeof(bytes), bytes, GL_STATIC_DRAW);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glTextureSubImage2D(unaligned, 0, 0, 0, 3, 2, GL_RGBA, GL_UNSIGNED_BYTE, (void *)1);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glBindTextureUnit(0, unaligned);
+    glDispatchCompute(3, 2, 1);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glGetTextureImage(dst, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(readback), readback);
+    int valid = !glGetError() && !memcmp(bytes + 1, readback, sizeof(readback));
+    fprintf(stderr, "[%s] byte-offset PBO upload\n", valid ? "PASS" : "FAIL");
+    failures += !valid;
+    glDeleteTextures(1, &unaligned);
+
+    GLuint writer = link_compute(
+        "#version 450 core\nlayout(local_size_x=1) in;\n"
+        "layout(std430,binding=0) buffer Output { uint words[]; };\n"
+        "void main(){words[gl_GlobalInvocationID.x]=0xff996633u;}\n");
+    if (writer) {
+        GLuint rgb;
+        glCreateTextures(GL_TEXTURE_2D, 1, &rgb);
+        glTextureStorage2D(rgb, 1, GL_RGB8, 3, 2);
+        glNamedBufferData(pbo, 24, bytes, GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, pbo);
+        glUseProgram(writer);
+        glDispatchCompute(6, 1, 1);
+        glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        glTextureSubImage2D(rgb, 0, 0, 0, 3, 2, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+        glUseProgram(program);
+        glBindTextureUnit(0, rgb);
+        glDispatchCompute(3, 2, 1);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glGetTextureImage(dst, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(readback), readback);
+        valid = !glGetError();
+        for (int j = 0; j < 6; ++j)
+            valid &= !memcmp(readback + 4*j, (GLubyte[]){51,102,153,255}, 4);
+        fprintf(stderr, "[%s] GPU-written PBO converted to RGB8\n", valid ? "PASS" : "FAIL");
+        failures += !valid;
+        glDeleteProgram(writer);
+        glDeleteTextures(1, &rgb);
+    } else ++failures;
     // R8 swizzles use RGBA backing. Check initial data and an in-place update.
     GLuint red;
     glCreateTextures(GL_TEXTURE_2D, 1, &red);
@@ -165,6 +214,13 @@ static void check_unpack_conversion(void)
     glUseProgram(0);
     glDeleteProgram(program);
     glDeleteTextures(1, &dst);
+    void *mapping = glMapNamedBufferRange(pbo, 0, 4, GL_MAP_WRITE_BIT);
+    glNamedBufferData(pbo, 16, NULL, GL_DYNAMIC_DRAW);
+    GLint mapped = 1;
+    glGetNamedBufferParameteriv(pbo, GL_BUFFER_MAPPED, &mapped);
+    int reallocated = mapping && !mapped && glGetError() == GL_NO_ERROR;
+    fprintf(stderr, "[%s] reallocation unmaps mutable buffer\n", reallocated ? "PASS" : "FAIL");
+    failures += !reallocated;
     glDeleteBuffers(1, &pbo);
     glCreateBuffers(1, &pbo);
     glNamedBufferStorage(pbo, 16, NULL, 0);

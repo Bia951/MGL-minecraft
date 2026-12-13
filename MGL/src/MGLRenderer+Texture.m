@@ -2,6 +2,7 @@
 // Texture upload/download Metal path methods extracted from MGLRenderer.m
 
 #import "MGLRenderer_Private.h"
+#import "mgl_texture_transfer.h"
 #import "MGLRenderer+Texture_Private.h"
 
 @implementation MGLRenderer (Texture)
@@ -2054,7 +2055,15 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
 
     MTLTextureType textureType = texture.textureType;
     BOOL volume = textureType == MTLTextureType3D;
-    BOOL array = textureType == MTLTextureTypeCubeArray || textureType == MTLTextureType2DArray;
+    BOOL rowsAsLayers = tex->target == GL_TEXTURE_1D_ARRAY;
+    BOOL array = rowsAsLayers || textureType == MTLTextureTypeCubeArray || textureType == MTLTextureType2DArray;
+    if (rowsAsLayers) {
+        zoffset = yoffset;
+        yoffset = 0;
+        depth = height;
+        height = 1;
+        sourceBytesPerImage = sourceBytesPerRow;
+    }
     NSUInteger destinationSlice = array ? zoffset : (volume ? 0 : slice);
     MTLOrigin destinationOrigin = MTLOriginMake(xoffset, yoffset, volume ? zoffset : 0);
     NSUInteger copyDepth = (array || volume) ? MAX(depth, 1UL) : 1;
@@ -2068,17 +2077,24 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     NSUInteger maxDestinationSlices = texture.arrayLength;
     if (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray)
         maxDestinationSlices *= 6;
-    if (array) {
-        if (destinationSlice >= maxDestinationSlices || copyDepth > maxDestinationSlices - destinationSlice ||
-            sourceOffset >= buffer.length ||
-            copyDepth - 1 > (buffer.length - sourceOffset - 1) / copyBytesPerImage) return false;
-    }
-    if (level >= texture.mipmapLevelCount ||
+    if (!sourceBytesPerRow || !copyDepth || level >= texture.mipmapLevelCount ||
         destinationSlice >= maxDestinationSlices ||
-        destinationOrigin.x > texture.width ||
-        destinationOrigin.y > texture.height ||
-        width > texture.width - destinationOrigin.x ||
-        copyHeight > texture.height - destinationOrigin.y) {
+        (array && copyDepth > maxDestinationSlices - destinationSlice)) return false;
+    NSUInteger lastRow = sourceBytesPerRow;
+    if (mglMetalCompressedBlockHeight(texture.pixelFormat) == 1 && !mglTextureRequiresUploadExpansion(tex)) {
+        TextureLevel *image = mglTextureLevelForFace(tex, textureType == MTLTextureTypeCube ? slice : 0, level);
+        if (!image || !image->width || !image->pitch || image->pitch % image->width) return false;
+        NSUInteger bpp = image->pitch / image->width;
+        if (width > sourceBytesPerRow / bpp) return false;
+        lastRow = width * bpp;
+    }
+    NSUInteger span = expectedBytesPerImage - sourceBytesPerRow + lastRow;
+    if (sourceOffset > buffer.length || span > buffer.length - sourceOffset ||
+        copyDepth - 1 > (buffer.length - sourceOffset - span) / copyBytesPerImage) return false;
+    NSUInteger w = MAX(texture.width >> level, 1ul), h = MAX(texture.height >> level, 1ul);
+    NSUInteger d = MAX(texture.depth >> level, 1ul);
+    if (destinationOrigin.x > w || destinationOrigin.y > h || width > w - destinationOrigin.x ||
+        copyHeight > h - destinationOrigin.y || (volume && (zoffset > d || copyDepth > d - zoffset))) {
         NSLog(@"MGL ERROR: texture sub upload out of bounds tex=%u level=%lu slice=%lu origin=(%lu,%lu,%lu) size=%lux%lux%lu texture=%lux%lux%lu",
               tex->name,
               (unsigned long)level,
@@ -2113,37 +2129,43 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
     return uploaded;
 }
 
--(void)mtlTexSubImage:(GLMContext)glm_ctx tex:(Texture *)tex buf:(Buffer *)buf src_offset:(size_t)src_offset src_pitch:(size_t)src_pitch src_image_size:(size_t)src_image_size src_size:(size_t)src_size slice:(GLuint)slice level:(GLuint)level width:(size_t)width height:(size_t)height depth:(size_t)depth xoffset:(size_t)xoffset yoffset:(size_t)yoffset zoffset:(size_t)zoffset
+-(bool)mtlTexSubImage:(GLMContext)glm_ctx tex:(Texture *)tex buf:(Buffer *)buf src_offset:(size_t)src_offset src_pitch:(size_t)src_pitch src_image_size:(size_t)src_image_size src_size:(size_t)src_size slice:(GLuint)slice level:(GLuint)level width:(size_t)width height:(size_t)height depth:(size_t)depth xoffset:(size_t)xoffset yoffset:(size_t)yoffset zoffset:(size_t)zoffset
 {
     METAL_LOCK();
-    [self mtlTexSubImageLocked:glm_ctx tex:tex buf:buf src_offset:src_offset src_pitch:src_pitch src_image_size:src_image_size src_size:src_size slice:slice level:level width:width height:height depth:depth xoffset:xoffset yoffset:yoffset zoffset:zoffset];
-    METAL_UNLOCK();
+    @try {
+        return [self mtlTexSubImageLocked:glm_ctx tex:tex buf:buf src_offset:src_offset src_pitch:src_pitch src_image_size:src_image_size src_size:src_size slice:slice level:level width:width height:height depth:depth xoffset:xoffset yoffset:yoffset zoffset:zoffset];
+    } @catch (NSException *exception) {
+        NSLog(@"MGL: PBO texture upload failed: %@", exception);
+        return false;
+    } @finally {
+        METAL_UNLOCK();
+    }
 }
 
--(void)mtlTexSubImageLocked:(GLMContext)glm_ctx tex:(Texture *)tex buf:(Buffer *)buf src_offset:(size_t)src_offset src_pitch:(size_t)src_pitch src_image_size:(size_t)src_image_size src_size:(size_t)src_size slice:(GLuint)slice level:(GLuint)level width:(size_t)width height:(size_t)height depth:(size_t)depth xoffset:(size_t)xoffset yoffset:(size_t)yoffset zoffset:(size_t)zoffset
+-(bool)mtlTexSubImageLocked:(GLMContext)glm_ctx tex:(Texture *)tex buf:(Buffer *)buf src_offset:(size_t)src_offset src_pitch:(size_t)src_pitch src_image_size:(size_t)src_image_size src_size:(size_t)src_size slice:(GLuint)slice level:(GLuint)level width:(size_t)width height:(size_t)height depth:(size_t)depth xoffset:(size_t)xoffset yoffset:(size_t)yoffset zoffset:(size_t)zoffset
 {
     if (!tex || !buf) {
         NSLog(@"MGL ERROR: mtlTexSubImage called with null tex/buf (tex=%p buf=%p)", tex, buf);
-        return;
+        return false;
     }
 
     if (src_pitch == 0 || width == 0 || height == 0) {
         NSLog(@"MGL ERROR: mtlTexSubImage invalid dimensions/pitch tex=%u width=%zu height=%zu src_pitch=%zu",
               tex->name, width, height, src_pitch);
-        return;
+        return false;
     }
 
     // we can deal with a null buffer but we need a texture
-    if (buf->data.mtl_data == NULL)
+    if (!buf->data.mtl_data || buf->data.dirty_bits)
     {
         [self bindMTLBufferLocked: buf];
-        RETURN_ON_NULL(buf->data.mtl_data);
+        if (!buf->data.mtl_data) return false;
     }
 
     id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)(buf->data.mtl_data);
     if (!buffer) {
         NSLog(@"MGL ERROR: mtlTexSubImage missing Metal buffer object tex=%u", tex->name);
-        return;
+        return false;
     }
 
     bool uploaded = [self encodeTextureBytesUpload:tex
@@ -2160,10 +2182,7 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
                                            yoffset:yoffset
                                            zoffset:zoffset
                                             reason:"mtlTexSubImage"];
-    if (!uploaded) {
-        NSLog(@"MGL ERROR: mtlTexSubImage upload failed (tex=%u slice=%u level=%u)",
-              tex->name, slice, level);
-    }
+    return uploaded;
 }
 
 -(bool)mtlTexSubImageBytes:(GLMContext)glm_ctx tex:(Texture *)tex bytes:(const void *)bytes bytesSize:(size_t)bytes_size src_offset:(size_t)src_offset src_pitch:(size_t)src_pitch src_image_size:(size_t)src_image_size slice:(GLuint)slice level:(GLuint)level width:(size_t)width height:(size_t)height depth:(size_t)depth xoffset:(size_t)xoffset yoffset:(size_t)yoffset zoffset:(size_t)zoffset

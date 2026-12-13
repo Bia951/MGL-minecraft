@@ -401,6 +401,7 @@ bool mglTextureNeedsChannelExpansion(GLenum internalformat,
 
 bool mglTextureRequiresUploadExpansion(const Texture *tex)
 {
+    if (!tex) return false;
     id<MTLTexture> backing = (__bridge id<MTLTexture>)tex->mtl_data;
     MTLPixelFormat format = backing.pixelFormat;
     return mglExpandR8(tex, format) ||

@@ -1672,7 +1672,14 @@ kern_return_t initBufferData(GLMContext ctx, Buffer *ptr, GLsizeiptr size, const
     /* Program-owned plain uniforms are preserved by draw versions (or by
      * the legacy uniform caller's explicit flush). General GL buffers still
      * need the buffer mutation hazard boundary. */
-    if (!isUniformConstant) mglFlushPendingDrawsForBuffer(ctx, ptr);
+    if (!isUniformConstant) {
+        mglFlushPendingDrawsForBuffer(ctx, ptr);
+        ptr->mapped = ptr->shared_persistent_read = ptr->queued_upload_copy = GL_FALSE;
+        ptr->mapped_ptr = NULL;
+        ptr->mapped_offset = ptr->mapped_length = 0;
+        ptr->access_flags = 0;
+        ptr->access = GL_READ_WRITE;
+    }
 
     /* MGL_SYNC_STRICT: 强制 full flush + commit + waitUntilCompleted，用于排查回归 */
     if (ctx->sync_strict) {
@@ -1856,7 +1863,7 @@ void mglBufferData(GLMContext ctx, GLenum target, GLsizeiptr size, const void *d
         return;
     }
 
-    initBufferData(ctx, ptr, size, data, false);
+    if (initBufferData(ctx, ptr, size, data, false) != KERN_SUCCESS) return;
 
     // init fields local to buffer data
     ptr->index = index;
@@ -1920,7 +1927,7 @@ void mglNamedBufferData(GLMContext ctx, GLuint buffer, GLsizeiptr size, const vo
         return;
     }
 
-    initBufferData(ctx, ptr, size, data,false);
+    if (initBufferData(ctx, ptr, size, data, false) != KERN_SUCCESS) return;
 
     // init fields local to buffer data
     ptr->usage = usage;

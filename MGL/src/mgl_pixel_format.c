@@ -1279,7 +1279,7 @@ bool mglIsIdentityUncompressedFormat(GLenum internalformat, GLenum format, GLenu
         }
         if (depth_type == GL_UNSIGNED_NORMALIZED) {
             if (depth_bits == 16) return type == GL_UNSIGNED_SHORT;
-            if (depth_bits == 32) return type == GL_UNSIGNED_INT;
+            // Metal stores normalized 32-bit depth as Depth32Float.
         }
         return false;
     }
