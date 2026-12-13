@@ -1441,28 +1441,40 @@ static void nextMipSize(GLenum target, GLuint *width, GLuint *height, GLuint *de
 void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
 {
     Texture *ptr = getTex(ctx, texture, target);
-    TextureLevel *base = mglTextureLevelForFace(ptr, 0, 0);
+    ERROR_CHECK_RETURN(ptr && (ptr->target == GL_TEXTURE_1D || ptr->target == GL_TEXTURE_2D ||
+        ptr->target == GL_TEXTURE_3D || ptr->target == GL_TEXTURE_1D_ARRAY ||
+        ptr->target == GL_TEXTURE_2D_ARRAY || ptr->target == GL_TEXTURE_CUBE_MAP ||
+        ptr->target == GL_TEXTURE_CUBE_MAP_ARRAY), GL_INVALID_OPERATION);
+    GLuint first = ptr->params.base_level;
+    if (ptr->immutable_storage && ptr->num_levels) first = MIN(first, ptr->num_levels - 1);
+    TextureLevel *base = mglTextureLevelForFace(ptr, 0, first);
     ERROR_CHECK_RETURN(base && base->complete, GL_INVALID_OPERATION);
 
+    ERROR_CHECK_RETURN(!mglInternalFormatIsInteger(base->internalformat) &&
+        !mglTexLevelInternalFormatCompressed(base->internalformat) &&
+        !ptr->compressed_internalformat, GL_INVALID_OPERATION);
     GLuint face_count = ptr->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
     if (ptr->target == GL_TEXTURE_CUBE_MAP || ptr->target == GL_TEXTURE_CUBE_MAP_ARRAY) {
-        ERROR_CHECK_RETURN(base->width == base->height, GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(base->width == base->height &&
+            (ptr->target != GL_TEXTURE_CUBE_MAP_ARRAY || base->depth % 6 == 0), GL_INVALID_OPERATION);
         for (GLuint face = 1; face < face_count; ++face) {
-            TextureLevel *image = mglTextureLevelForFace(ptr, face, 0);
+            TextureLevel *image = mglTextureLevelForFace(ptr, face, first);
             ERROR_CHECK_RETURN(image && image->complete && image->width == base->width &&
-                               image->height == base->height, GL_INVALID_OPERATION);
+                               image->height == base->height &&
+                               image->internalformat == base->internalformat, GL_INVALID_OPERATION);
         }
     }
 
+    GLuint level_count = first + textureMipCount(ptr->target, base->width, base->height, base->depth);
+    if (ptr->params.max_level < level_count) level_count = ptr->params.max_level + 1;
+    if (ptr->immutable_storage) level_count = MIN(level_count, ptr->num_levels);
+    if (level_count <= first + 1) return;
     mglFlushPendingDraws(ctx);
-    // Immutable storage already defines every image, including truncated chains.
     if (ptr->immutable_storage) {
-        if (ptr->num_levels > 1) ctx->mtl_funcs.mtlGenerateMipmaps(ctx, ptr);
+        ctx->mtl_funcs.mtlGenerateMipmaps(ctx, ptr);
         return;
     }
 
-    GLuint level_count = textureMipCount(ptr->target, base->width, base->height, base->depth);
-    if (level_count <= 1) return;
     size_t pixel_size = base->width ? base->pitch / base->width : 0;
     if (pixel_size == 0u)
         pixel_size = sizeForFormatType(GL_RGBA, GL_UNSIGNED_BYTE);
@@ -1471,20 +1483,19 @@ void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
 
     for (GLuint face = 0; face < face_count; face++) {
         TextureLevel *images = ptr->faces[face].levels;
-        GLuint w = images[0].width, h = images[0].height, d = images[0].depth;
-        for (GLuint level = 1; level < level_count; level++) {
+        GLuint w = images[first].width, h = images[first].height, d = images[first].depth;
+        for (GLuint level = first + 1; level < level_count; level++) {
             TextureLevel *lvl = &images[level];
             nextMipSize(ptr->target, &w, &h, &d);
+            if (lvl->data && lvl->data_size)
+                vm_deallocate(mach_task_self(), lvl->data, lvl->data_size);
+            *lvl = (TextureLevel){0};
             lvl->width = w;
             lvl->height = h;
             lvl->depth = d;
             lvl->pitch = pixel_size * lvl->width;
-            lvl->mtl_format = ptr->faces[face].levels[0].mtl_format;
-            lvl->internalformat = ptr->faces[face].levels[0].internalformat;
-            lvl->data_size = lvl->pitch * MAX(lvl->height, 1u) * MAX(lvl->depth, 1u);
-            lvl->has_initialized_data = GL_FALSE;
-            lvl->ever_written = GL_FALSE;
-            lvl->suspicious_zero_upload = GL_FALSE;
+            lvl->mtl_format = ptr->faces[face].levels[first].mtl_format;
+            lvl->internalformat = ptr->faces[face].levels[first].internalformat;
             lvl->last_init_source = kTexMetalFill;
             lvl->last_upload_size = 0u;
             lvl->last_src_ptr = NULL;
@@ -4422,6 +4433,12 @@ static void texStorage(GLMContext ctx, Texture *tex, GLsizei levels, GLenum inte
     GLuint faces = tex->target == GL_TEXTURE_CUBE_MAP ? _CUBE_MAP_MAX_FACE : 1u;
     GLboolean is_array = tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_TEXTURE_2D_ARRAY ||
                          tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
+    ERROR_CHECK_RETURN(tex->target != GL_TEXTURE_CUBE_MAP_ARRAY ||
+                       (width == height && depth % 6 == 0), GL_INVALID_VALUE);
+    if (tex->num_levels || tex->mtl_data) {
+        mglFlushPendingDrawsBeforeTextureWrite(ctx, tex);
+        invalidateTexture(ctx, tex);
+    }
     tex->access = GL_READ_ONLY;
     for (GLuint face = 0; face < faces; ++face) {
         GLuint w = width, h = height, d = depth;
@@ -4470,6 +4487,7 @@ void mglTexStorage1D(GLMContext ctx, GLenum target, GLsizei levels, GLenum inter
 
     if (proxy)
     {
+        ERROR_CHECK_RETURN((GLuint)levels <= textureMipCount(GL_TEXTURE_1D, width, 1, 1), GL_INVALID_OPERATION);
         mglHandleProxyTexImageQuery(ctx, target, 0, internalformat, width, 1, 1, 0);
         return;
     }
@@ -4530,6 +4548,9 @@ void mglTexStorage2D(GLMContext ctx, GLenum target, GLsizei levels, GLenum inter
 
     if (proxy)
     {
+        GLenum real = target == GL_PROXY_TEXTURE_1D_ARRAY ? GL_TEXTURE_1D_ARRAY :
+                      target == GL_PROXY_TEXTURE_RECTANGLE ? GL_TEXTURE_RECTANGLE : GL_TEXTURE_2D;
+        ERROR_CHECK_RETURN((GLuint)levels <= textureMipCount(real, width, height, 1), GL_INVALID_OPERATION);
         mglHandleProxyTexImageQuery(ctx, target, 0, internalformat, width, height, 1, 0);
         return;
     }

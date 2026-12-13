@@ -358,10 +358,83 @@ static int check_cube_array_mip_gpu_copy(void)
     failed |= glGetError() != GL_NO_ERROR;
     fprintf(stderr, "[%s] cube-array cross-cube mip imageStore copy preserves outside region\n",
             failed ? "FAIL" : "PASS");
+    GLuint cube;
+    glCreateTextures(GL_TEXTURE_CUBE_MAP, 1, &cube);
+    glTextureStorage2D(cube, 1, GL_RGBA8, 4, 4);
+    glClearTexImage(cube, 0, GL_RGBA, GL_UNSIGNED_BYTE, untouched);
+    glBindImageTexture(0, cube, 0, GL_FALSE, 3, GL_WRITE_ONLY, GL_RGBA8);
+    glDispatchCompute(4, 4, 1);
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glClearTexSubImage(cube, 0, 0,0,3, 1,1,1, GL_RGBA, GL_UNSIGNED_BYTE, changed);
+    GLubyte faces[2][64] = {0};
+    glGetTextureSubImage(cube, 0, 0,0,2, 4,4,2, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(faces), faces);
+    int ok = !glGetError() && !memcmp(faces[0], untouched, 4) && !memcmp(faces[1], changed, 4) &&
+        !memcmp(faces[1] + 20, changed, 4) && !memcmp(faces[1] + 60, untouched, 4);
+    fprintf(stderr, "[%s] cube CPU and GPU faces with partial clear\n", ok ? "PASS" : "FAIL");
+    failed |= !ok;
+    glDeleteTextures(1, &cube);
+
+    GLuint array;
+    glCreateTextures(GL_TEXTURE_1D_ARRAY, 1, &array);
+    glTextureStorage2D(array, 1, GL_RGBA8, 4, 4);
+    GLubyte rows[32];
+    memset(rows, 17, 16);
+    memset(rows + 16, 29, 16);
+    glBindImageTexture(0, array, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glTextureSubImage2D(array, 0, 0,1, 4,2, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glGetTextureSubImage(array, 0, 0,1,0, 4,2,1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(pixels), pixels);
+    ok = !glGetError() && !memcmp(pixels, rows, sizeof(rows));
+    fprintf(stderr, "[%s] 1D array subimage layers 1 and 2\n", ok ? "PASS" : "FAIL");
+    failed |= !ok;
+    glDeleteTextures(1, &array);
     glUseProgram(0);
     glDeleteProgram(program);
     glDeleteTextures(2, textures);
     return failed;
+}
+
+static void check_mip_range(void)
+{
+    GLuint tex;
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 4, GL_RGBA8, 8, 8);
+    GLubyte colors[][4] = {{19,19,19,19}, {53,53,53,53}, {79,79,79,79}, {99,99,99,99}};
+    for (int i = 0; i < 4; i++) glClearTexImage(tex, i, GL_RGBA, GL_UNSIGNED_BYTE, colors[i]);
+    // Binding a writable image without dispatching must not discard the pending clear.
+    glBindImageTexture(0, tex, 1, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    glTextureParameteri(tex, GL_TEXTURE_BASE_LEVEL, 1);
+    glTextureParameteri(tex, GL_TEXTURE_MAX_LEVEL, 2);
+    glGenerateTextureMipmap(tex);
+    GLubyte p[4];
+    int ok = glGetError() == GL_NO_ERROR;
+    for (int i = 0; i < 4; i++) {
+        glGetTextureSubImage(tex, i, 0,0,0, 1,1,1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(p), p);
+        ok &= !memcmp(p, colors[i == 2 ? 1 : i], 4) && glGetError() == GL_NO_ERROR;
+    }
+    fprintf(stderr, "[%s] mip base 1 max 2\n", ok ? "PASS" : "FAIL");
+    failures += !ok;
+    glDeleteTextures(1, &tex);
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, 4, 4, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, NULL);
+    glGenerateTextureMipmap(tex);
+    failures += glGetError() != GL_INVALID_OPERATION;
+    GLint width = -1;
+    glGetTextureLevelParameteriv(tex, 1, GL_TEXTURE_WIDTH, &width);
+    failures += width != 0 || glGetError() != GL_NO_ERROR;
+    glDeleteTextures(1, &tex);
+    glCreateTextures(GL_TEXTURE_RECTANGLE, 1, &tex);
+    glTextureStorage2D(tex, 1, GL_RGBA8, 4, 4);
+    glGenerateTextureMipmap(tex);
+    failures += glGetError() != GL_INVALID_OPERATION;
+    glDeleteTextures(1, &tex);
 }
 
 static void check_mip_dimensions(void)
@@ -459,6 +532,7 @@ int main(void) {
     glGetTextureImage(textures[0],1,GL_RGBA,GL_UNSIGNED_BYTE,16,pixels);
     check_pixels("derived mip after GPU generation",pixels,4);
     failures += check_partial_framebuffer_copy(fbo);
+    check_mip_range();
     check_mip_dimensions();
     check_unpack_conversion();
     check_rgb_layers(GL_TEXTURE_3D);
