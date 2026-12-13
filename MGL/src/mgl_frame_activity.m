@@ -17,80 +17,100 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
-/* Env-var caches can be queried from render and shader-compile paths. */
-static _Atomic int g_perf_summary_enabled = -1;
-static _Atomic int g_perf_lock_timing_enabled = -1;
-static _Atomic uint64_t g_perf_summary_interval = 0;
-static const uint64_t kMGLDefaultPerfSummaryInterval = 60ull;
-static const uint64_t kMGLMinSafePerfSummaryInterval = 30ull;
+#import "mgl_environment.h"
+#import <QuartzCore/CAMediaTiming.h>
+#include <unistd.h>
 
-int mglPerfSummaryEnabled(void)
-{
-    int cached = atomic_load_explicit(&g_perf_summary_enabled, memory_order_acquire);
-    if (cached < 0) {
-        const char *env = getenv("MGL_PERF_SUMMARY");
-        cached = (env && atoi(env) > 0) ? 1 : 0;
-        atomic_store_explicit(&g_perf_summary_enabled, cached, memory_order_release);
-    }
-    return cached != 0;
-}
-
-int mglPerfLockTimingEnabled(void)
-{
-    int cached = atomic_load_explicit(&g_perf_lock_timing_enabled, memory_order_acquire);
-    if (cached < 0) {
-        const char *env = getenv("MGL_PERF_LOCK_TIMING");
-        cached = (env && atoi(env) > 0) ? 1 : 0;
-        atomic_store_explicit(&g_perf_lock_timing_enabled, cached, memory_order_release);
-    }
-    return cached != 0;
-}
+int mglPerfSummaryEnabled(void) { return mglDiagnostics()->perfSummary; }
+int mglPerfLockTimingEnabled(void) { return mglDiagnostics()->perfLockTiming; }
+uint64_t mglPerfSummaryInterval(void) { return mglDiagnostics()->perfSummaryInterval; }
 
 uint64_t mglBufferSyncAuditFrame(void)
 {
-    static _Atomic int enabled = -1;
-    int cached = atomic_load_explicit(&enabled, memory_order_relaxed);
-    if (cached < 0) {
-        const char *env = getenv("MGL_BUFFER_SYNC_AUDIT");
-        cached = env && atoi(env) == 1;
-        atomic_store_explicit(&enabled, cached, memory_order_relaxed);
-    }
-    if (!cached) return 0;
+    if (!mglDiagnostics()->bufferSyncAudit) return 0;
     uint64_t frame = MGL_FRAME_LOAD(g_mglSwapCallCount);
     return frame >= 300 && frame % 60 == 0 ? frame : 0;
 }
 
-uint64_t mglPerfSummaryInterval(void)
+os_log_t mglSignpostLog = OS_LOG_DEFAULT;
+int mglSignpostEnabled(void) { return mglDiagnostics()->signpost; }
+
+/* Bounded presentation diagnostics. No waits or counter attachments are added.
+ * CACurrentMediaTime, Metal GPU times and drawable.presentedTime use host seconds.
+ * An optional trigger file keeps initialization/warmup outside the capture. */
+int mglPresentTimelineEnabled(void)
 {
-    uint64_t cached = atomic_load_explicit(&g_perf_summary_interval, memory_order_acquire);
-    if (cached == 0) {
-        const char *env = getenv("MGL_PERF_SUMMARY_EVERY");
-        long parsed = env ? strtol(env, NULL, 10) : 0;
-        cached = parsed > 0 ? (uint64_t)parsed : kMGLDefaultPerfSummaryInterval;
-        if (cached < kMGLMinSafePerfSummaryInterval) {
-            const char *unsafeEveryFrame = getenv("MGL_PERF_SUMMARY_UNSAFE_EVERY_FRAME");
-            BOOL allowUnsafeEveryFrame =
-                unsafeEveryFrame && atoi(unsafeEveryFrame) > 0;
-            cached = allowUnsafeEveryFrame ? cached : kMGLMinSafePerfSummaryInterval;
-        }
-        atomic_store_explicit(&g_perf_summary_interval, cached, memory_order_release);
-    }
-    return cached;
+    const MGLDiagnostics *options = mglDiagnostics();
+    const char *trigger = options->timelineTrigger;
+    return options->presentTimeline && (!trigger || access(trigger, F_OK) == 0);
 }
 
-/* === os_signpost instrumentation === */
-
-os_log_t mglSignpostLog = OS_LOG_DEFAULT;
-
-static int _signpostEnabledCache = -1;
-
-int mglSignpostEnabled(void)
+void mglPresentTimeline(const char *event, const char *format, ...)
 {
-    if (_signpostEnabledCache < 0) {
-        const char *env = getenv("MGL_SIGNPOST");
-        _signpostEnabledCache = (env && atoi(env) == 1) ? 1 : 0;
+    static unsigned int events;
+    unsigned int index = __atomic_fetch_add(&events, 1u, __ATOMIC_RELAXED);
+    if (index >= 8192u) return;
+    char fields[768];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(fields, sizeof(fields), format, args);
+    va_end(args);
+    fprintf(stderr, "MGL PRESENT TIMELINE event=%s t=%.9f seq=%u %s\n",
+            event, CACurrentMediaTime(), index, fields);
+}
+
+void mglPackedArenaRecordEvent(int reused, unsigned long capacity)
+{
+    const MGLDiagnostics *options = mglDiagnostics();
+    if (!options->traceArena && !options->perfSummary) return;
+    static _Atomic(uint64_t) reuseCount = 0;
+    static _Atomic(uint64_t) allocationCount = 0;
+    uint64_t reuse = atomic_load_explicit(&reuseCount, memory_order_relaxed);
+    uint64_t allocations = atomic_load_explicit(&allocationCount, memory_order_relaxed);
+    if (reused) reuse = atomic_fetch_add_explicit(&reuseCount, 1u, memory_order_relaxed) + 1u;
+    else allocations = atomic_fetch_add_explicit(&allocationCount, 1u, memory_order_relaxed) + 1u;
+    uint64_t total = reuse + allocations;
+    if (total <= 8u || (total % 256u) == 0u) {
+        if (options->perfSummary) {
+            NSLog(@"MGL PERF: packed_arena event=%s reuse=%llu new=%llu capacity=%lu",
+                  reused ? "reuse" : "new",
+                  (unsigned long long)reuse,
+                  (unsigned long long)allocations,
+                  (unsigned long)capacity);
+        } else {
+            fprintf(stderr, "MGL PACKED ARENA event=%s reuse=%llu new=%llu capacity=%lu\n",
+                        reused ? "reuse" : "new",
+                        (unsigned long long)reuse,
+                        (unsigned long long)allocations,
+                        (unsigned long)capacity);
+        }
     }
-    return _signpostEnabledCache;
+}
+
+void mglPlainUniformCacheRecordEvent(int hit)
+{
+    const MGLDiagnostics *options = mglDiagnostics();
+    if (!options->traceArena && !options->perfSummary) return;
+    static _Atomic(uint64_t) hitCount = 0;
+    static _Atomic(uint64_t) missCount = 0;
+    uint64_t hits = atomic_load_explicit(&hitCount, memory_order_relaxed);
+    uint64_t misses = atomic_load_explicit(&missCount, memory_order_relaxed);
+    if (hit) hits = atomic_fetch_add_explicit(&hitCount, 1u, memory_order_relaxed) + 1u;
+    else misses = atomic_fetch_add_explicit(&missCount, 1u, memory_order_relaxed) + 1u;
+    uint64_t total = hits + misses;
+    if (total <= 8u || (total % 65536u) == 0u) {
+        if (options->perfSummary) {
+            NSLog(@"MGL PERF: plain_uniform_arena_cache event=%s hits=%llu misses=%llu",
+                  hit ? "hit" : "miss",
+                  (unsigned long long)hits,
+                  (unsigned long long)misses);
+        } else {
+            fprintf(stderr, "MGL PLAIN UNIFORM ARENA CACHE event=%s hits=%llu misses=%llu\n",
+                        hit ? "hit" : "miss",
+                        (unsigned long long)hits,
+                        (unsigned long long)misses);
+        }
+    }
 }
 
 /* === Last draw-call metadata === */

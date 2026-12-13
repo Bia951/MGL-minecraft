@@ -152,6 +152,12 @@ extern _Atomic uint64_t g_mglSameKeyOracleWouldSkipSinceSwap;
 extern _Atomic uint64_t g_mglDirtyKeyDeltaNarrowSinceSwap;
 extern _Atomic uint64_t g_mglBatchesReplayedSinceSwap;
 
+void mglPackedArenaRecordEvent(int reused, unsigned long capacity);
+void mglPlainUniformCacheRecordEvent(int hit);
+int mglPresentTimelineEnabled(void);
+void mglPresentTimeline(const char *event, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+
 int mglPerfSummaryEnabled(void);
 /* Recording requests are not Metal buffer calls. Thread-local so actual
  * bindings in another context/thread remain counted normally. */
@@ -166,7 +172,7 @@ uint64_t mglBufferSyncAuditFrame(void);
  * When MGL_SIGNPOST=1 is set, interval signposts are emitted to the default
  * os_log handle for visualization in Instruments.  When unset, the
  * mglSignpostEnabled() check in each macro evaluates to false and the branch
- * predictor learns to skip it, so per-call overhead is ~1 cycle.  The cache
+ * predictor learns to skip it. The cache
  * is queried once and cached for the process lifetime.
  *
  * os_signpost_interval_begin/end are safe to call from any thread. */

@@ -18,6 +18,7 @@ typedef struct {
     uint32_t maxDrawsPerBatch;
     uint32_t maxBatchCount;
     uint32_t indexRangeScanLimit;
+    BOOL plainUniformArena;
     BOOL uniformVersions;
     BOOL bindNoFlush;
     BOOL hazardMapFastPath;
@@ -41,7 +42,15 @@ typedef struct {
     BOOL debugStructPack;
     BOOL verifyBufferContents;
     BOOL traceTextureHazards;
+    BOOL perfSummary;
+    BOOL perfLockTiming;
+    BOOL bufferSyncAudit;
+    BOOL signpost;
+    BOOL traceArena;
+    uint64_t perfSummaryInterval;
+    const char *timelineTrigger;
     /* Value-based switches use mglEnvFlagEnabled. */
+    BOOL presentTimeline;
     BOOL traceTextureNames;
     BOOL textureBufferDiagnostics;
 } MGLDiagnostics;

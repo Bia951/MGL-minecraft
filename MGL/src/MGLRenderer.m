@@ -185,81 +185,6 @@ static int s_packedStructBufferIdx = 0;
 }
 @end
 
-static BOOL mglPackedArenaTraceEnabled(void)
-{
-    static dispatch_once_t onceToken;
-    static BOOL enabled = NO;
-    dispatch_once(&onceToken, ^{
-        const char *value = getenv("MGL_PACKED_ARENA_TRACE");
-        enabled = value && value[0] && strcmp(value, "0") != 0;
-    });
-    return enabled;
-}
-
-static BOOL mglPlainUniformArenaEnabled(void)
-{
-    static dispatch_once_t once;
-    static BOOL enabled = NO;
-    dispatch_once(&once, ^{
-        const char *value = getenv("MGL_PLAIN_UNIFORM_ARENA");
-        enabled = value && value[0] && strcmp(value, "0") != 0;
-    });
-    return enabled;
-}
-
-static void mglPackedArenaRecordEvent(BOOL reused, NSUInteger capacity)
-{
-    if (!mglPerfSummaryEnabled() && !mglPackedArenaTraceEnabled()) return;
-    static _Atomic(uint64_t) reuseCount = 0;
-    static _Atomic(uint64_t) allocationCount = 0;
-    uint64_t reuse = atomic_load_explicit(&reuseCount, memory_order_relaxed);
-    uint64_t allocations = atomic_load_explicit(&allocationCount, memory_order_relaxed);
-    if (reused) reuse = atomic_fetch_add_explicit(&reuseCount, 1u, memory_order_relaxed) + 1u;
-    else allocations = atomic_fetch_add_explicit(&allocationCount, 1u, memory_order_relaxed) + 1u;
-    uint64_t total = reuse + allocations;
-    if (total <= 8u || (total % 256u) == 0u) {
-        if (mglPerfSummaryEnabled()) {
-            NSLog(@"MGL PERF: packed_arena event=%s reuse=%llu new=%llu capacity=%lu",
-                  reused ? "reuse" : "new",
-                  (unsigned long long)reuse,
-                  (unsigned long long)allocations,
-                  (unsigned long)capacity);
-        } else {
-            fprintf(stderr, "MGL PACKED ARENA event=%s reuse=%llu new=%llu capacity=%lu\n",
-                        reused ? "reuse" : "new",
-                        (unsigned long long)reuse,
-                        (unsigned long long)allocations,
-                        (unsigned long)capacity);
-        }
-    }
-}
-
-static void mglPlainUniformCacheRecordEvent(BOOL hit)
-{
-    if (!mglPerfSummaryEnabled() && !mglPackedArenaTraceEnabled()) return;
-    static _Atomic(uint64_t) hitCount = 0;
-    static _Atomic(uint64_t) missCount = 0;
-    uint64_t hits = atomic_load_explicit(&hitCount, memory_order_relaxed);
-    uint64_t misses = atomic_load_explicit(&missCount, memory_order_relaxed);
-    if (hit) hits = atomic_fetch_add_explicit(&hitCount, 1u, memory_order_relaxed) + 1u;
-    else misses = atomic_fetch_add_explicit(&missCount, 1u, memory_order_relaxed) + 1u;
-    uint64_t total = hits + misses;
-    if (total <= 8u || (total % 65536u) == 0u) {
-        if (mglPerfSummaryEnabled()) {
-            NSLog(@"MGL PERF: plain_uniform_arena_cache event=%s hits=%llu misses=%llu",
-                  hit ? "hit" : "miss",
-                  (unsigned long long)hits,
-                  (unsigned long long)misses);
-        } else {
-            fprintf(stderr, "MGL PLAIN UNIFORM ARENA CACHE event=%s hits=%llu misses=%llu\n",
-                        hit ? "hit" : "miss",
-                        (unsigned long long)hits,
-                        (unsigned long long)misses);
-        }
-    }
-}
-
-/* mglMetalCopyTextureBytesToBGRA8 moved to mgl_readback.m */
 void mglMetalCopyRows(const uint8_t *src,
                       NSUInteger srcBytesPerRow,
                       uint8_t *dst,
@@ -372,53 +297,6 @@ NSRange mglRendererFindMSLEntryParameterClose(NSString *msl, const char *entryPo
 // a skipped draw instead.
 /* kMGLValidateDrawArraysVboRange, kMGLValidateDrawElementsVboRange moved to MGLRenderer_Private.h */
 
-/* Bounded presentation diagnostics. No waits or counter attachments are added.
- * CACurrentMediaTime, Metal GPU times and drawable.presentedTime use host seconds.
- * An optional trigger file keeps initialization/warmup outside the capture. */
-static BOOL mglPresentTimelineEnabled(void)
-{
-    static dispatch_once_t once;
-    static BOOL enabled;
-    static const char *trigger;
-    dispatch_once(&once, ^{
-        enabled = mglEnvFlagEnabled("MGL_PRESENT_TIMELINE");
-        const char *path = getenv("MGL_PRESENT_TIMELINE_START_FILE");
-        trigger = path && path[0] ? strdup(path) : NULL;
-    });
-    return enabled && (!trigger || access(trigger, F_OK) == 0);
-}
-
-static void mglPresentTimeline(const char *event, const char *format, ...)
-    __attribute__((format(printf, 2, 3)));
-static void mglPresentTimeline(const char *event, const char *format, ...)
-{
-    static unsigned int events;
-    unsigned int index = __atomic_fetch_add(&events, 1u, __ATOMIC_RELAXED);
-    if (index >= 8192u) return;
-    char fields[768];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(fields, sizeof(fields), format, args);
-    va_end(args);
-    fprintf(stderr, "MGL PRESENT TIMELINE event=%s t=%.9f seq=%u %s\n",
-            event, CACurrentMediaTime(), index, fields);
-}
-
-/* Trace log core infrastructure (3 static globals, mglInitTraceLogIfNeeded,
- * mglTraceLogIsEnabled, mglTraceLogV, mglTraceLog, mglTraceLogExternal,
- * MGLTraceNSLog) moved to mgl_trace_log.h/.m. */
-
-/* mglTraceRTYFlipDiagnosticsEnabled moved to MGLRenderer_Private.h */
-/* mglYFlipDecisionName moved to MGLRenderer_Private.h */
-
-/* Fragment texture trace binding helpers moved to mgl_trace_strategy.h/.m. */
-
-/* Frame activity breadcrumbs (19 volatile globals + MGLSwapDrawCounters
- * struct + mglSnapshotSwapDrawCounters/mglResetSwapDrawCounters inline
- * helpers) moved to mgl_frame_activity.h/.m. */
-
-/* mglRendererPointerInHashTable, mglRendererSafeFramebufferName, and
- * mglRendererGetValidatedFramebuffer declared in MGLRenderer_Private.h */
 static inline BOOL mglRendererContextLikelyValid(GLMContext ctx)
 {
     return (ctx != NULL) && ((uintptr_t)ctx >= 0x10000u);
@@ -3988,7 +3866,7 @@ static NSUInteger mglPlainUniformArenaCacheHash(const Buffer *sourceBuffer,
                      * each location. UBO/SSBO and writable buffers keep their
                      * regular backing and mutation rules. */
                     if (spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT &&
-                        mglPlainUniformArenaEnabled() &&
+                        mglDrawOptions()->plainUniformArena &&
                         (stage == _VERTEX_SHADER || stage == _FRAGMENT_SHADER) &&
                         baseBinding->offset >= 0 && baseBinding->size > 0 &&
                         buf->size > 0 && buf->data.buffer_data) {

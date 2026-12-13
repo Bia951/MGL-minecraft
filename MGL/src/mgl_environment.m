@@ -94,6 +94,13 @@ static uint32_t drawLimit(const char *name, uint32_t fallback, uint32_t maximum)
     return n > maximum ? maximum : (uint32_t)n;
 }
 
+// The arena switches historically accept any nonempty value except "0".
+static BOOL arenaFlag(const char *name)
+{
+    const char *value = getenv(name);
+    return value && *value && strcmp(value, "0") != 0;
+}
+
 const MGLDrawOptions *mglDrawOptions(void)
 {
     static MGLDrawOptions options;
@@ -103,6 +110,7 @@ const MGLDrawOptions *mglDrawOptions(void)
         options.maxDrawsPerBatch = drawLimit("MGL_BATCH_MAX_DRAWS", MGL_MAX_DRAWS_PER_BATCH, MGL_MAX_DRAWS_PER_BATCH);
         options.maxBatchCount = drawLimit("MGL_BATCH_MAX_COUNT", MGL_MAX_BATCHES, MGL_MAX_BATCHES);
         options.indexRangeScanLimit = drawLimit("MGL_INDEX_RANGE_SCAN_LIMIT", 512, 1024 * 1024);
+        options.plainUniformArena = arenaFlag("MGL_PLAIN_UNIFORM_ARENA");
         options.uniformVersions = mglEnvFlagEnabled("MGL_UNIFORM_VERSIONS");
         options.bindNoFlush = mglEnvFlagEnabledDefaultOn("MGL_BIND_NO_FLUSH");
         options.hazardMapFastPath = mglEnvFlagEnabledDefaultOn("MGL_HAZARD_MAP_FASTPATH");
@@ -125,12 +133,32 @@ const MGLDrawOptions *mglDrawOptions(void)
     return &options;
 }
 
+static int numericOption(const char *name)
+{
+    const char *value = getenv(name);
+    return value ? atoi(value) : 0;
+}
+
 const MGLDiagnostics *mglDiagnostics(void)
 {
     static MGLDiagnostics options;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         mglLoadEnvFileNextToDylibOnce();
+        options.perfSummary = numericOption("MGL_PERF_SUMMARY") > 0;
+        options.perfLockTiming = numericOption("MGL_PERF_LOCK_TIMING") > 0;
+        options.bufferSyncAudit = numericOption("MGL_BUFFER_SYNC_AUDIT") == 1;
+        options.signpost = numericOption("MGL_SIGNPOST") == 1;
+        options.traceArena = arenaFlag("MGL_PACKED_ARENA_TRACE");
+        const char *every = getenv("MGL_PERF_SUMMARY_EVERY");
+        long interval = every ? strtol(every, NULL, 10) : 0;
+        if (interval <= 0) interval = 60;
+        if (interval < 30 && numericOption("MGL_PERF_SUMMARY_UNSAFE_EVERY_FRAME") <= 0)
+            interval = 30;
+        options.perfSummaryInterval = (uint64_t)interval;
+        options.presentTimeline = mglEnvFlagEnabled("MGL_PRESENT_TIMELINE");
+        const char *trigger = getenv("MGL_PRESENT_TIMELINE_START_FILE");
+        if (options.presentTimeline && trigger && *trigger) options.timelineTrigger = strdup(trigger);
         options.captureFrames = getenv("MGL_CAPTURE_SWAP_FRAMES") != NULL;
         options.traceEncoderFailure = getenv("MGL_TRACE_ENCODER_FAILURE") != NULL;
         options.debugStructPack = getenv("MGL_DEBUG_STRUCT_PACK") != NULL;
