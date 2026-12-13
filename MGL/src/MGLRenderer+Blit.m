@@ -2,6 +2,7 @@
 // Blit/copy/resolve operations extracted from MGLRenderer.m
 
 #import "MGLRenderer_Private.h"
+#import "mgl_texture_transfer.h"
 #import "MGLRenderer+Blit_Private.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -4044,6 +4045,8 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                             dstX:(GLint)dstX dstY:(GLint)dstY dstZ:(GLint)dstZ
                            width:(GLsizei)width height:(GLsizei)height depth:(GLsizei)depth
 {
+    if (dstType == MTLTextureType3D || mglTextureHasCompressedInternalFormat(srcTex) ||
+        mglTextureHasCompressedInternalFormat(dstTex)) return NO;
     if (srcTex != dstTex && !srcTex->is_render_target && !dstTex->is_render_target &&
         srcLevel >= 0 && dstLevel >= 0 &&
         (NSUInteger)srcLevel < srcTexture.mipmapLevelCount &&
@@ -4077,8 +4080,8 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                      * within one level.  For cube textures, each slice is a
                      * separate face.  For 2D/rectangle, there is only one
                      * slice. */
-                    size_t srcSlicePitch = srcLvl->pitch * MAX(srcLvl->height, 1u);
-                    size_t dstSlicePitch = dstLvl->pitch * MAX(dstLvl->height, 1u);
+                    size_t srcSlicePitch = srcLvl->pitch * (srcTex->target == GL_TEXTURE_1D_ARRAY ? 1u : MAX(srcLvl->height, 1u));
+                    size_t dstSlicePitch = dstLvl->pitch * (dstTex->target == GL_TEXTURE_1D_ARRAY ? 1u : MAX(dstLvl->height, 1u));
                     bool srcSliced = (srcType == MTLTextureType3D ||
                                       srcType == MTLTextureType2DArray ||
                                       srcType == MTLTextureTypeCubeArray);
@@ -4090,33 +4093,25 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                     size_t dstSliceOff = dstSliced ?
                         ((NSUInteger)dstZ + s) * dstSlicePitch : 0;
 
-                    /* Copy region row by row */
-                    for (NSUInteger y = 0; y < copyHeight; y++) {
-                        size_t srcOff = srcSliceOff +
-                                        ((NSUInteger)srcY + y) * srcLvl->pitch +
-                                        (NSUInteger)srcX * srcPixelSize;
-                        size_t dstOff = dstSliceOff +
-                                        ((NSUInteger)dstY + y) * dstLvl->pitch +
-                                        (NSUInteger)dstX * dstPixelSize;
-                        if (srcOff + rowBytes > srcLvl->data_size ||
-                            dstOff + rowBytes > dstLvl->data_size) {
-                            cpuCopyOK = false;
-                            break;
-                        }
-                        memcpy((uint8_t *)(uintptr_t)dstLvl->data + dstOff,
-                               (const uint8_t *)(uintptr_t)srcLvl->data + srcOff,
-                               rowBytes);
-                    }
-
-                    if (!cpuCopyOK) break;
-                    // Reuse subimage packing and queue the upload after any pending writes.
-                    size_t offset = dstSliceOff + (NSUInteger)dstY * dstLvl->pitch +
-                                    (NSUInteger)dstX * dstPixelSize;
-                    cpuCopyOK = [self mtlTexSubImageBytes:glm_ctx tex:dstTex
-                        bytes:(const void *)(uintptr_t)dstLvl->data bytesSize:dstLvl->data_size
-                        src_offset:offset src_pitch:dstLvl->pitch src_image_size:dstSlicePitch
+                    size_t srcOff = srcSliceOff + srcY * srcLvl->pitch + srcX * srcPixelSize;
+                    size_t dstOff = dstSliceOff + dstY * dstLvl->pitch + dstX * dstPixelSize;
+                    if (srcOff > srcLvl->data_size || dstOff > dstLvl->data_size ||
+                        rowBytes > srcLvl->data_size - srcOff || rowBytes > dstLvl->data_size - dstOff ||
+                        !srcLvl->pitch || !dstLvl->pitch ||
+                        copyHeight - 1 > (srcLvl->data_size - srcOff - rowBytes) / srcLvl->pitch ||
+                        copyHeight - 1 > (dstLvl->data_size - dstOff - rowBytes) / dstLvl->pitch) return NO;
+                    BOOL rowsAsLayers = dstTex->target == GL_TEXTURE_1D_ARRAY;
+                    if (![self mtlTexSubImageBytes:glm_ctx tex:dstTex
+                        bytes:(const void *)(uintptr_t)srcLvl->data bytesSize:srcLvl->data_size
+                        src_offset:srcOff src_pitch:srcLvl->pitch src_image_size:srcSlicePitch
                         slice:dstFace level:dstLevel width:copyWidth height:copyHeight depth:1
-                        xoffset:dstX yoffset:dstY zoffset:(NSUInteger)dstZ + s];
+                        xoffset:dstX yoffset:(rowsAsLayers ? dstZ + s : dstY) zoffset:dstZ + s]) return NO;
+                    for (NSUInteger y = 0; y < copyHeight; ++y)
+                        memcpy((uint8_t *)(uintptr_t)dstLvl->data + dstOff + y * dstLvl->pitch,
+                               (const uint8_t *)(uintptr_t)srcLvl->data + srcOff + y * srcLvl->pitch, rowBytes);
+                    dstLvl->has_initialized_data = dstLvl->ever_written = GL_TRUE;
+                    dstLvl->suspicious_zero_upload = GL_FALSE;
+                    dstLvl->last_init_source = kTexImageCopy;
                 }
 
                 if (cpuCopyOK) {
@@ -4204,7 +4199,7 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                             size_t srcCpuBpp = srcLvl->pitch / srcLvl->width;
                             if (srcCpuBpp == srcMetalBpp) {
                                 size_t srcCpuPitch = srcLvl->pitch;
-                                size_t srcCpuImgSize = srcCpuPitch * MAX(srcLvl->height, 1u);
+                                size_t srcCpuImgSize = srcCpuPitch * (srcTex->target == GL_TEXTURE_1D_ARRAY ? 1u : MAX(srcLvl->height, 1u));
                                 size_t srcCpuOff = 0;
                                 if (srcType == MTLTextureType3D) {
                                     srcCpuOff = ((NSUInteger)srcZ + s) * srcCpuImgSize +
@@ -4295,7 +4290,7 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                             curDstLvl->width > 0) {
                             size_t dstCpuBpp = curDstLvl->pitch / curDstLvl->width;
                             if (dstCpuBpp == dstMetalBpp) {
-                                size_t dstSlicePitch = curDstLvl->pitch * MAX(curDstLvl->height, 1u);
+                                size_t dstSlicePitch = curDstLvl->pitch * (dstTex->target == GL_TEXTURE_1D_ARRAY ? 1u : MAX(curDstLvl->height, 1u));
                                 bool dstSliced = (dstType == MTLTextureType3D ||
                                                   dstType == MTLTextureType2DArray ||
                                                   dstType == MTLTextureTypeCubeArray);
@@ -4316,7 +4311,10 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                                 }
                             }
                         }
-                        if (!updatedShadow) mglMarkTextureGPUWritten(dstTex, dstLevel, dstZ + s, 1u);
+                        if (updatedShadow) {
+                            curDstLvl->has_initialized_data = curDstLvl->ever_written = GL_TRUE;
+                            curDstLvl->last_init_source = kTexImageCopy;
+                        } else mglMarkTextureGPUWritten(dstTex, dstLevel, dstZ + s, 1u);
                     }
                 }
                 free(stagingBuf);
@@ -4425,7 +4423,7 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                 break;
             }
             size_t plane = srcType == MTLTextureTypeCube ? 0 : layer;
-            size_t offset = (plane * MAX(image->height, 1u) + (NSUInteger)srcY) * image->pitch +
+            size_t offset = (plane * (srcTex->target == GL_TEXTURE_1D_ARRAY ? 1u : MAX(image->height, 1u)) + (NSUInteger)srcY) * image->pitch +
                             (NSUInteger)srcX * bpp;
             for (NSUInteger y = 0; y < copyHeight; ++y, offset += image->pitch) {
                 if (offset > image->data_size || rowBytes > image->data_size - offset) {
@@ -4438,6 +4436,7 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
         }
 
         if (!srcReadFromCPU) {
+        if (srcTexture.storageMode != MTLStorageModePrivate) [self flushCommandBuffer:YES];
         /* Read from source Metal texture.
          * For 3D sources, read the entire 3D region in one call.
          * For non-3D sources (2D array, cube, etc.), loop over slices
@@ -4651,6 +4650,8 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
 
             /* Update CPU data to reflect the merged result */
             memcpy((void *)dstLevelInfo->data, fullLevelBytes, fullTotalBytes);
+            dstLevelInfo->has_initialized_data = dstLevelInfo->ever_written = GL_TRUE;
+            dstLevelInfo->last_init_source = kTexImageCopy;
 
             free(fullLevelBytes);
             free(stagingBytes);
@@ -4680,13 +4681,14 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                                   width:(GLsizei)width height:(GLsizei)height depth:(GLsizei)depth
 {
     // Avoid getBytes on 3D textures affected by the AGX slice bounds bug.
-    if (dstType == MTLTextureType3D || dstType == MTLTextureType1DArray ||
+    if (mglTextureHasCompressedInternalFormat(dstTex) || dstTex->compressed_internalformat ||
+        dstType == MTLTextureType3D || dstType == MTLTextureType1DArray ||
         dstTexture.storageMode == MTLStorageModePrivate ||
         !mglCopyImageHasCurrentCPULevels(dstTex, dstType, dstLevel, dstZ, depth)) return NO;
 
     TextureLevel *first = mglTextureLevelForFace(dstTex, mglCopyImageFace(dstType, dstZ), dstLevel);
     NSUInteger metalBpp = mglMetalReadbackBytesPerPixel(dstTexture.pixelFormat);
-    if (!first || !first->width || !first->pitch || !metalBpp) return NO;
+    if (!first || !first->width || !first->pitch || first->pitch % first->width || !metalBpp) return NO;
     NSUInteger cpuBpp = first->pitch / first->width;
     BOOL convert = cpuBpp != metalBpp;
     GLenum format = 0, type = 0;
@@ -4709,7 +4711,7 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
         for (GLsizei s = 0; s < depth; ++s) {
             GLuint layer = (GLuint)dstZ + s;
             TextureLevel *image = mglTextureLevelForFace(dstTex, mglCopyImageFace(dstType, layer), dstLevel);
-            if (!image || !image->width || image->pitch / image->width != cpuBpp) return NO;
+            if (!image || !image->width || image->pitch % image->width || image->pitch / image->width != cpuBpp) return NO;
             [dstTexture getBytes:metal bytesPerRow:metalRow bytesPerImage:metalRow * height
                       fromRegion:region mipmapLevel:dstLevel slice:layer];
             if (convert && !mglMetalCopyBGRA8CompatibleTextureBytesToGL(
@@ -4717,7 +4719,7 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                     dstTexture.pixelFormat, format, type, NO)) return NO;
 
             size_t plane = dstType == MTLTextureTypeCube ? 0 : layer;
-            size_t offset = (plane * MAX(image->height, 1u) + (NSUInteger)dstY) * image->pitch +
+            size_t offset = (plane * (dstTex->target == GL_TEXTURE_1D_ARRAY ? 1u : MAX(image->height, 1u)) + (NSUInteger)dstY) * image->pitch +
                             (NSUInteger)dstX * cpuBpp;
             for (GLsizei y = 0; y < height; ++y, offset += image->pitch) {
                 if (offset > image->data_size || cpuRow > image->data_size - offset) return NO;
@@ -4725,6 +4727,9 @@ static BOOL mglCopyImageHasCurrentCPULevels(Texture *tex, MTLTextureType type,
                 memcpy((uint8_t *)(uintptr_t)image->data + offset,
                        (convert ? converted : metal) + row * cpuRow, cpuRow);
             }
+            image->has_initialized_data = image->ever_written = GL_TRUE;
+            image->suspicious_zero_upload = GL_FALSE;
+            image->last_init_source = kTexImageCopy;
         }
         return YES;
     } @catch (NSException *exception) {
