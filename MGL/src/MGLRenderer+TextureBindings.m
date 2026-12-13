@@ -9,6 +9,30 @@
 
 static const NSUInteger kMaxFragmentSamplerSlots = 16;
 
+static bool mglShouldLogTextureSummary(void)
+{
+    static uint64_t count;
+    uint64_t hit = __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED);
+    return hit <= 64 || hit % 512 == 0;
+}
+
+static void mglTraceSamplerResolution(const char *stage, GLuint program, GLuint binding,
+                                      GLuint unit, Texture *tex, Sampler *sampler,
+                                      id<MTLTexture> texture)
+{
+    if (!mglTraceLogIsEnabled()) return;
+    const TextureParameter *params = sampler ? &sampler->params : &tex->params;
+    mglTraceLogExternal("%s_SAMPLER_RESOLVE program=%u binding=%u unit=%u source=%s samplerName=%u "
+                        "minFilter=0x%x magFilter=0x%x wrapS=0x%x wrapT=0x%x minLod=%.3f maxLod=%.3f "
+                        "glTex=%u base=%u max=%u texSize=%ux%u boundSize=%lux%lu boundLevels=%lu",
+                        stage, program, binding, unit, sampler ? "glSampler" : "texParamsFallback",
+                        sampler ? sampler->name : 0u, params->min_filter, params->mag_filter,
+                        params->wrap_s, params->wrap_t, (double)params->min_lod, (double)params->max_lod,
+                        tex->name, tex->params.base_level, tex->params.max_level, tex->width, tex->height,
+                        (unsigned long)texture.width, (unsigned long)texture.height,
+                        (unsigned long)texture.mipmapLevelCount);
+}
+
 #define MGL_ABORT_TBIND_IF_ENCODER_CLOSED() do { \
     if (!_currentRenderEncoder) { \
         if (ctx) { \
@@ -21,9 +45,10 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
 - (bool) bindTexturesToCurrentRenderEncoder
 {
     id<MTLRenderCommandEncoder> bindingEncoder = _currentRenderEncoder;
-    static uint64_t s_bindTexturesCallCount = 0;
-    uint64_t bindCall = ++s_bindTexturesCallCount;
-    bool traceBind = mglShouldTraceCall(bindCall);
+    // Zero disables per-binding diagnostics. The copy flag is also used by culling.
+    static uint64_t s_bindTexturesCallCount;
+    uint64_t bindCall = mglTraceLogIsEnabled()
+        ? __atomic_add_fetch(&s_bindTexturesCallCount, 1, __ATOMIC_RELAXED) : 0;
     GLuint vertexSampledCount = 0;
     GLuint vertexBoundTextures = 0;
     GLuint vertexFallbackTextures = 0;
@@ -47,7 +72,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
      * and by the RT-sampled-copy cull bypass decision.  Do not let bindings from
      * the previous program survive in slots the current program does not touch.
      */
-    if (mglTraceLogIsEnabled()) {
+    if (bindCall) {
         mglTraceFragmentTextureTraceBindings("CLEAR",
                                              "bind_textures_begin",
                                              _fragmentTextureTraceBindings,
@@ -87,7 +112,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                   vertexProgramName:vertexProgramName
                                      defaultSampler:defaultSampler
                                             bindCall:bindCall
-                                          traceBind:traceBind
                                   vertexSampledCount:vertexSampledCount
                                          boundCount:&vertexBoundTextures
                                       fallbackCount:&vertexFallbackTextures]) {
@@ -100,7 +124,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                      vertexProgramName:vertexProgramName
                                         defaultSampler:defaultSampler
                                                bindCall:bindCall
-                                             traceBind:traceBind
                                   boundSampledTextures:&boundSampledTextures
                                     nilSampledTextures:&nilSampledTextures
                                fallbackSampledTextures:&fallbackSampledTextures
@@ -121,8 +144,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                         fragmentProgramName:fragmentProgramName
                           vertexProgramName:vertexProgramName
                              defaultSampler:defaultSampler
-                                    bindCall:bindCall
-                                  traceBind:traceBind
                          separateSamplerCount:&separateSamplerCount
                            boundSeparateSamplers:&boundSeparateSamplers];
 
@@ -130,15 +151,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         (sampledCount > 0 && boundSampledTextures == 0) ||
         fallbackSampledTextures > 0 ||
         vertexFallbackTextures > 0;
-    BOOL logTextureSummary = traceBind;
-    if (interestingTextureBind) {
-        static uint64_t s_interestingTextureSummaryCount = 0;
-        uint64_t hit = ++s_interestingTextureSummaryCount;
-        if (hit <= 64ull || (hit % 512ull) == 0ull) {
-            logTextureSummary = YES;
-        }
-    }
-    if (logTextureSummary) {
+    if (bindCall && interestingTextureBind && mglShouldLogTextureSummary()) {
         GLuint programName = mglCurrentRenderProgramKey(ctx);
         MGLTraceNSLog(@"MGL TRACE texbind.summary call=%llu program=%u vertexSampled=%u vertexBoundTex=%u vertexFallback=%u sampled=%u boundTex=%u nilTex=%u fallbackTex=%u sampledSamplers=%u separateSamplers=%u boundSeparate=%u",
               (unsigned long long)bindCall,
@@ -165,7 +178,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                           vertexProgramName:(GLuint)vertexProgramName
                              defaultSampler:(id<MTLSamplerState>)defaultSampler
                                     bindCall:(uint64_t)bindCall
-                                  traceBind:(bool)traceBind
                           vertexSampledCount:(GLuint)vertexSampledCount
                                  boundCount:(GLuint *)boundCount
                               fallbackCount:(GLuint *)fallbackCount
@@ -228,7 +240,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             }
             if (texture && expectedType != 0 && texture.textureType != expectedType) {
                 static uint64_t s_vertexTypeMismatchLogCount = 0;
-                uint64_t hit = ++s_vertexTypeMismatchLogCount;
+                uint64_t hit = __atomic_add_fetch(&s_vertexTypeMismatchLogCount, 1, __ATOMIC_RELAXED);
                 if (hit <= 32ull || (hit % 512ull) == 0ull) {
                     NSLog(@"MGL TEX TYPE MISMATCH vertex binding=%u program=%u glTex=%u glTarget=0x%x mtlType=%lu expected=%lu hit=%llu",
                           (unsigned)spirvBinding,
@@ -250,7 +262,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             if (texture &&
                 !mglTexturePixelFormatCompatibleWithExpectedDataKind(texture.pixelFormat, expectedKind)) {
                 static uint64_t s_vertexDataKindMismatchLogCount = 0;
-                uint64_t hit = ++s_vertexDataKindMismatchLogCount;
+                uint64_t hit = __atomic_add_fetch(&s_vertexDataKindMismatchLogCount, 1, __ATOMIC_RELAXED);
                 if (hit <= 32ull || (hit % 512ull) == 0ull) {
                     NSLog(@"MGL TEX DATA MISMATCH vertex binding=%u program=%u glTex=%u glTarget=0x%x format=%lu actualKind=%s expectedKind=%s expectedType=%lu hit=%llu",
                           (unsigned)spirvBinding,
@@ -282,45 +294,10 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                     glSampler->dirty_bits = 0;
                 }
                 sampler = (__bridge id<MTLSamplerState>)(glSampler->mtl_data);
-                mglTraceLogExternal("VERT_SAMPLER_RESOLVE program=%u binding=%u unit=%u source=glSampler samplerName=%u minFilter=0x%x magFilter=0x%x wrapS=0x%x wrapT=0x%x minLod=%.3f maxLod=%.3f glTex=%u base=%u max=%u texSize=%ux%u boundSize=%lux%lu boundLevels=%lu",
-                                    (unsigned)vertexProgramName,
-                                    (unsigned)spirvBinding,
-                                    (unsigned)textureUnit,
-                                    (unsigned)glSampler->name,
-                                    (unsigned)glSampler->params.min_filter,
-                                    (unsigned)glSampler->params.mag_filter,
-                                    (unsigned)glSampler->params.wrap_s,
-                                    (unsigned)glSampler->params.wrap_t,
-                                    (double)glSampler->params.min_lod,
-                                    (double)glSampler->params.max_lod,
-                                    (unsigned)ptr->name,
-                                    (unsigned)ptr->params.base_level,
-                                    (unsigned)ptr->params.max_level,
-                                    (unsigned)ptr->width,
-                                    (unsigned)ptr->height,
-                                    (unsigned long)(texture ? texture.width : 0u),
-                                    (unsigned long)(texture ? texture.height : 0u),
-                                    (unsigned long)(texture ? texture.mipmapLevelCount : 0u));
+                mglTraceSamplerResolution("VERT", vertexProgramName, spirvBinding, textureUnit, ptr, glSampler, texture);
             } else if (ptr->params.mtl_data) {
                 sampler = (__bridge id<MTLSamplerState>)(ptr->params.mtl_data);
-                mglTraceLogExternal("VERT_SAMPLER_RESOLVE program=%u binding=%u unit=%u source=texParamsFallback samplerName=0 minFilter=0x%x magFilter=0x%x wrapS=0x%x wrapT=0x%x minLod=%.3f maxLod=%.3f glTex=%u base=%u max=%u texSize=%ux%u boundSize=%lux%lu boundLevels=%lu",
-                                    (unsigned)vertexProgramName,
-                                    (unsigned)spirvBinding,
-                                    (unsigned)textureUnit,
-                                    (unsigned)ptr->params.min_filter,
-                                    (unsigned)ptr->params.mag_filter,
-                                    (unsigned)ptr->params.wrap_s,
-                                    (unsigned)ptr->params.wrap_t,
-                                    (double)ptr->params.min_lod,
-                                    (double)ptr->params.max_lod,
-                                    (unsigned)ptr->name,
-                                    (unsigned)ptr->params.base_level,
-                                    (unsigned)ptr->params.max_level,
-                                    (unsigned)ptr->width,
-                                    (unsigned)ptr->height,
-                                    (unsigned long)(texture ? texture.width : 0u),
-                                    (unsigned long)(texture ? texture.height : 0u),
-                                    (unsigned long)(texture ? texture.mipmapLevelCount : 0u));
+                mglTraceSamplerResolution("VERT", vertexProgramName, spirvBinding, textureUnit, ptr, NULL, texture);
             }
         }
 
@@ -424,12 +401,12 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                 canUse ? 1 : 0,
                                 (unsigned long)expectedType);
                 }
-            } else {
+            } else if (mglTraceLogIsEnabled()) {
                 /* MGL_YFLIP_USE_ORIGINAL:
                  * keep the original texture; no copy needed. */
                 static uint64_t s_vertexRTSampleCopySkipExistingFlipLogCount = 0;
-                uint64_t hit = ++s_vertexRTSampleCopySkipExistingFlipLogCount;
-                if (mglTraceLogIsEnabled() && (hit <= 32ull || (hit % 512ull) == 0ull)) {
+                uint64_t hit = __atomic_add_fetch(&s_vertexRTSampleCopySkipExistingFlipLogCount, 1, __ATOMIC_RELAXED);
+                if (hit <= 32ull || (hit % 512ull) == 0ull) {
                     mglTraceLog("RT_SAMPLE_COPY_SKIP_EXISTING_YFLIP hit=%llu stage=vertex program=%u name=%s binding=%u tex=%u label=\"%s\" decision=%s(%d)",
                                 (unsigned long long)hit,
                                 (unsigned)vertexProgramName,
@@ -448,7 +425,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             if (texture) {
                 vertexFallbackTextures++;
                 static uint64_t s_vertexFallbackLogCount = 0;
-                uint64_t hit = ++s_vertexFallbackLogCount;
+                uint64_t hit = __atomic_add_fetch(&s_vertexFallbackLogCount, 1, __ATOMIC_RELAXED);
                 if (hit <= 32ull || (hit % 512ull) == 0ull) {
                     NSLog(@"MGL TEX FALLBACK vertex sampled binding=%u program=%u name=%s unit=%u glTex=%u kind=%s size=%lux%lu hit=%llu",
                           (unsigned)spirvBinding,
@@ -469,7 +446,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             [self setVertexSamplerStateIfNeeded:sampler atIndex:spirvBinding];
         }
         Program *focusedTextureProgram = currentProgram;
-        if (mglProgramNeedsBindingTrace(focusedTextureProgram)) {
+        if (bindCall && mglProgramNeedsBindingTrace(focusedTextureProgram)) {
             static uint64_t s_focusedVertexTextureBindLogs = 0;
             if (mglShouldLogFocusedBinding(&s_focusedVertexTextureBindLogs)) {
                 TextureLevel *level0 = mglTraceTextureBaseLevel(ptr);
@@ -492,7 +469,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             }
         }
         static uint64_t s_traceFileVertexTextureBindLogs = 0;
-        if (mglProgramNeedsTraceLog(focusedTextureProgram) &&
+        if (bindCall && mglProgramNeedsTraceLog(focusedTextureProgram) &&
             mglShouldLogTraceFileBindingForProgram(focusedTextureProgram, &s_traceFileVertexTextureBindLogs)) {
             TextureLevel *level0 = mglTraceTextureBaseLevel(ptr);
             int expectedIndex = [self textureIndexForExpectedMetalType:(lookupType ? lookupType : expectedType)];
@@ -533,7 +510,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         }
         if (ptr && ptr->target == GL_TEXTURE_BUFFER && mglTraceLogIsEnabled()) {
             static uint64_t s_vertexTexelBufferBindLogs = 0;
-            uint64_t hit = ++s_vertexTexelBufferBindLogs;
+            uint64_t hit = __atomic_add_fetch(&s_vertexTexelBufferBindLogs, 1, __ATOMIC_RELAXED);
             if (hit <= 32ull || (hit % 512ull) == 0ull) {
                 Texture *unitActive = textureUnit < TEXTURE_UNITS ? STATE(active_textures[textureUnit]) : NULL;
                 Texture *unitBuffer = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_BUFFER_TARGET]) : NULL;
@@ -555,7 +532,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                       sampler);
             }
         }
-        if (ptr && ptr->target != GL_TEXTURE_BUFFER) {
+        if (bindCall && ptr && ptr->target != GL_TEXTURE_BUFFER) {
             Program *sampleProgram = currentProgram;
             GLuint sampleProgramName = sampleProgram ? sampleProgram->name : vertexProgramName;
             TextureLevel *sampleLevel0 = mglTraceTextureBaseLevel(ptr);
@@ -566,7 +543,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                   !sampleLevel0->has_initialized_data));
             if (focusedVertexSample) {
                 static uint64_t s_vertexSampleDetailLogCount = 0;
-                uint64_t hit = ++s_vertexSampleDetailLogCount;
+                uint64_t hit = __atomic_add_fetch(&s_vertexSampleDetailLogCount, 1, __ATOMIC_RELAXED);
                 if (hit <= 128ull || (hit % 512ull) == 0ull) {
                     int expectedIndex = [self textureIndexForExpectedMetalType:expectedType];
                     Texture *unitActive = textureUnit < TEXTURE_UNITS ? STATE(active_textures[textureUnit]) : NULL;
@@ -632,7 +609,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                              vertexProgramName:(GLuint)vertexProgramName
                                 defaultSampler:(id<MTLSamplerState>)defaultSampler
                                        bindCall:(uint64_t)bindCall
-                                     traceBind:(bool)traceBind
                           boundSampledTextures:(GLuint *)boundSampledTexturesPtr
                             nilSampledTextures:(GLuint *)nilSampledTexturesPtr
                        fallbackSampledTextures:(GLuint *)fallbackSampledTexturesPtr
@@ -735,7 +711,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                 }
                 if (directFlip && mglEnvFlagEnabled("MGL_SAMPLE_FLIP_TRACE")) {
                     static unsigned traceCount;
-                    if (traceCount++ < 64u) NSLog(@"MGL SAMPLE FLIP DIRECT program=%u resource=%u texture=%u format=%lu levels=%lu",
+                    if (__atomic_fetch_add(&traceCount, 1, __ATOMIC_RELAXED) < 64u) NSLog(@"MGL SAMPLE FLIP DIRECT program=%u resource=%u texture=%u format=%lu levels=%lu",
                         sampleProgram->name, sampledResource->_id, ptr->name,
                         (unsigned long)texture.pixelFormat, (unsigned long)texture.mipmapLevelCount);
                 }
@@ -775,7 +751,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                        bindCall);
                 fallbackSampledTextures++;
                 static uint64_t s_fragmentFallbackLogCount = 0;
-                uint64_t hit = ++s_fragmentFallbackLogCount;
+                uint64_t hit = __atomic_add_fetch(&s_fragmentFallbackLogCount, 1, __ATOMIC_RELAXED);
                 if (hit <= 32ull || (hit % 512ull) == 0ull) {
                     NSLog(@"MGL TEX FALLBACK fragment sampled binding=%u program=%u glTex=%u hit=%llu",
                           (unsigned)spirvBinding,
@@ -786,7 +762,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             }
         } else if (!texture && suppressMissingTextureFallback) {
             static uint64_t s_fragmentFallbackSuppressedLogCount = 0;
-            uint64_t hit = ++s_fragmentFallbackSuppressedLogCount;
+            uint64_t hit = __atomic_add_fetch(&s_fragmentFallbackSuppressedLogCount, 1, __ATOMIC_RELAXED);
             if (hit <= 64ull || (hit % 512ull) == 0ull) {
                 NSLog(@"MGL TEX FALLBACK SUPPRESSED fragment sampled binding=%u program=%u name=%s glTex=%u unit=%u reason=insampler-current-target-no-copy hit=%llu",
                       (unsigned)spirvBinding,
@@ -805,79 +781,72 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             sampler = defaultSampler;
         }
 
-                GLuint sampleProgramName = sampleProgram ? sampleProgram->name : fragmentProgramName;
-                TextureLevel *sampleLevel0 = mglTraceTextureBaseLevel(ptr);
-	        BOOL focusedSample =
-		            mglIsFocusedLoadingProgram(sampleProgramName) &&
-		            (bindCall <= 2048ull || ((bindCall % 512ull) == 0ull));
-                BOOL guiRTSample =
-                    ptr &&
-                    mglTextureCanUseGLSampledRenderTargetCopy(ptr);
-                BOOL suspiciousSample =
-                    usedFallbackTexture ||
-                    guiRTSample ||
-		    focusedSample ||
-		            (sampleLevel0 &&
-		             (sampleLevel0->suspicious_zero_upload ||
-		              !sampleLevel0->ever_written ||
-		              !sampleLevel0->has_initialized_data));
-        if (suspiciousSample) {
-            static uint64_t s_fragmentSampleDetailLogCount = 0;
-            uint64_t hit = ++s_fragmentSampleDetailLogCount;
-            if (hit <= 256ull || (hit % 512ull) == 0ull) {
-	                int expectedIndex = [self textureIndexForExpectedMetalType:expectedType];
-	                Texture *unitActive = textureUnit < TEXTURE_UNITS ? STATE(active_textures[textureUnit]) : NULL;
-	                Texture *unitExpected = (expectedIndex >= 0 && expectedIndex < _MAX_TEXTURE_TYPES)
-	                    ? STATE(texture_units[textureUnit].textures[expectedIndex])
-	                    : NULL;
-	                Texture *unit2D = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_2D]) : NULL;
-	                Texture *unitCube = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_CUBE_MAP]) : NULL;
-	                MTLTextureType actualType = texture ? texture.textureType : 0;
-	                uint64_t levelDataHash = (sampleLevel0 && sampleLevel0->data && sampleLevel0->data_size > 0)
-	                    ? mglTraceHashBytes((const void *)(uintptr_t)sampleLevel0->data, sampleLevel0->data_size)
-	                    : 0ull;
+        GLuint sampleProgramName = sampleProgram ? sampleProgram->name : fragmentProgramName;
+        if (bindCall) {
+            TextureLevel *sampleLevel0 = mglTraceTextureBaseLevel(ptr);
+            BOOL focusedSample = mglIsFocusedLoadingProgram(sampleProgramName) &&
+                (bindCall <= 2048ull || bindCall % 512ull == 0ull);
+            BOOL guiRTSample = ptr && mglTextureCanUseGLSampledRenderTargetCopy(ptr);
+            BOOL suspiciousSample = usedFallbackTexture || guiRTSample || focusedSample ||
+                (sampleLevel0 && (sampleLevel0->suspicious_zero_upload ||
+                 !sampleLevel0->ever_written || !sampleLevel0->has_initialized_data));
+            if (suspiciousSample) {
+                static uint64_t s_fragmentSampleDetailLogCount = 0;
+                uint64_t hit = __atomic_add_fetch(&s_fragmentSampleDetailLogCount, 1, __ATOMIC_RELAXED);
+                if (hit <= 256ull || (hit % 512ull) == 0ull) {
+                    int expectedIndex = [self textureIndexForExpectedMetalType:expectedType];
+                    Texture *unitActive = textureUnit < TEXTURE_UNITS ? STATE(active_textures[textureUnit]) : NULL;
+                    Texture *unitExpected = (expectedIndex >= 0 && expectedIndex < _MAX_TEXTURE_TYPES)
+                        ? STATE(texture_units[textureUnit].textures[expectedIndex])
+                        : NULL;
+                    Texture *unit2D = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_2D]) : NULL;
+                    Texture *unitCube = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_CUBE_MAP]) : NULL;
+                    MTLTextureType actualType = texture ? texture.textureType : 0;
+                    uint64_t levelDataHash = (sampleLevel0 && sampleLevel0->data && sampleLevel0->data_size > 0)
+                        ? mglTraceHashBytes((const void *)(uintptr_t)sampleLevel0->data, sampleLevel0->data_size)
+                        : 0ull;
 
-	                MGLTraceNSLog(@"MGL TRACE texbind.sample-detail call=%llu hit=%llu stage=fragment program=%u name=%s binding=%u "
-	                      "unit=%u expectedType=%lu expectedIndex=%d ptrTex=%u ptr=%p target=0x%x fallback=%d mtlTex=%p mtlType=%lu mtlSize=%lux%lu "
-	                      "unit(active=%u expected=%u tex2D=%u cube=%u) "
-	                      "l0=%ux%ux%u bytes=%lu init(ever=%u full=%u zero=%u source=%u upload=%lu src=%p hash=0x%016llx dataHash=0x%016llx)",
-	                      (unsigned long long)bindCall,
-	                      (unsigned long long)hit,
-		                      sampleProgramName,
-                          sampledName ? sampledName : "",
-	                      (unsigned)spirvBinding,
-	                      (unsigned)textureUnit,
-	                      (unsigned long)expectedType,
-	                      expectedIndex,
-	                      mglTraceTextureName(ptr),
-	                      ptr,
-	                      ptr ? (unsigned)ptr->target : 0u,
-	                      usedFallbackTexture ? 1 : 0,
-	                      texture,
-	                      (unsigned long)actualType,
-	                      (unsigned long)(texture ? texture.width : 0),
-	                      (unsigned long)(texture ? texture.height : 0),
-	                      mglTraceTextureName(unitActive),
-	                      mglTraceTextureName(unitExpected),
-	                      mglTraceTextureName(unit2D),
-	                      mglTraceTextureName(unitCube),
-	                      sampleLevel0 ? (unsigned)sampleLevel0->width : 0u,
-	                      sampleLevel0 ? (unsigned)sampleLevel0->height : 0u,
-	                      sampleLevel0 ? (unsigned)sampleLevel0->depth : 0u,
-	                      (unsigned long)(sampleLevel0 ? sampleLevel0->data_size : 0u),
-	                      sampleLevel0 ? (unsigned)sampleLevel0->ever_written : 0u,
-	                      sampleLevel0 ? (unsigned)sampleLevel0->has_initialized_data : 0u,
-	                      sampleLevel0 ? (unsigned)sampleLevel0->suspicious_zero_upload : 0u,
-	                      sampleLevel0 ? (unsigned)sampleLevel0->last_init_source : 0u,
-	                      (unsigned long)(sampleLevel0 ? sampleLevel0->last_upload_size : 0u),
-	                      sampleLevel0 ? (void *)sampleLevel0->last_src_ptr : NULL,
-	                      (unsigned long long)(sampleLevel0 ? sampleLevel0->last_src_hash : 0ull),
-	                      (unsigned long long)levelDataHash);
-	            }
+                    MGLTraceNSLog(@"MGL TRACE texbind.sample-detail call=%llu hit=%llu stage=fragment program=%u name=%s binding=%u "
+                          "unit=%u expectedType=%lu expectedIndex=%d ptrTex=%u ptr=%p target=0x%x fallback=%d mtlTex=%p mtlType=%lu mtlSize=%lux%lu "
+                          "unit(active=%u expected=%u tex2D=%u cube=%u) "
+                          "l0=%ux%ux%u bytes=%lu init(ever=%u full=%u zero=%u source=%u upload=%lu src=%p hash=0x%016llx dataHash=0x%016llx)",
+                          (unsigned long long)bindCall,
+                          (unsigned long long)hit,
+                          sampleProgramName,
+                              sampledName ? sampledName : "",
+                          (unsigned)spirvBinding,
+                          (unsigned)textureUnit,
+                          (unsigned long)expectedType,
+                          expectedIndex,
+                          mglTraceTextureName(ptr),
+                          ptr,
+                          ptr ? (unsigned)ptr->target : 0u,
+                          usedFallbackTexture ? 1 : 0,
+                          texture,
+                          (unsigned long)actualType,
+                          (unsigned long)(texture ? texture.width : 0),
+                          (unsigned long)(texture ? texture.height : 0),
+                          mglTraceTextureName(unitActive),
+                          mglTraceTextureName(unitExpected),
+                          mglTraceTextureName(unit2D),
+                          mglTraceTextureName(unitCube),
+                          sampleLevel0 ? (unsigned)sampleLevel0->width : 0u,
+                          sampleLevel0 ? (unsigned)sampleLevel0->height : 0u,
+                          sampleLevel0 ? (unsigned)sampleLevel0->depth : 0u,
+                          (unsigned long)(sampleLevel0 ? sampleLevel0->data_size : 0u),
+                          sampleLevel0 ? (unsigned)sampleLevel0->ever_written : 0u,
+                          sampleLevel0 ? (unsigned)sampleLevel0->has_initialized_data : 0u,
+                          sampleLevel0 ? (unsigned)sampleLevel0->suspicious_zero_upload : 0u,
+                          sampleLevel0 ? (unsigned)sampleLevel0->last_init_source : 0u,
+                          (unsigned long)(sampleLevel0 ? sampleLevel0->last_upload_size : 0u),
+                          sampleLevel0 ? (void *)sampleLevel0->last_src_ptr : NULL,
+                          (unsigned long long)(sampleLevel0 ? sampleLevel0->last_src_hash : 0ull),
+                          (unsigned long long)levelDataHash);
+                }
 
                 if (guiRTSample) {
                     static uint64_t s_guiRTSampleLogCount = 0;
-	                    uint64_t atlasHit = ++s_guiRTSampleLogCount;
+                    uint64_t atlasHit = __atomic_add_fetch(&s_guiRTSampleLogCount, 1, __ATOMIC_RELAXED);
                     if (atlasHit <= 128ull || (atlasHit % 256ull) == 0ull) {
                             int atlasExpectedIndex = [self textureIndexForExpectedMetalType:expectedType];
                             Texture *atlasUnitActive = textureUnit < TEXTURE_UNITS ? STATE(active_textures[textureUnit]) : NULL;
@@ -886,8 +855,8 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                 : NULL;
                             Texture *atlasUnit2D = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_2D]) : NULL;
                             Texture *atlasUnitCube = textureUnit < TEXTURE_UNITS ? STATE(texture_units[textureUnit].textures[_TEXTURE_CUBE_MAP]) : NULL;
-	                        id<MTLTexture> rpColor0 = _renderPassDescriptor ? _renderPassDescriptor.colorAttachments[0].texture : nil;
-	                        id<MTLTexture> rpDepth = _renderPassDescriptor ? _renderPassDescriptor.depthAttachment.texture : nil;
+                        id<MTLTexture> rpColor0 = _renderPassDescriptor ? _renderPassDescriptor.colorAttachments[0].texture : nil;
+                        id<MTLTexture> rpDepth = _renderPassDescriptor ? _renderPassDescriptor.depthAttachment.texture : nil;
                         mglTraceLog("RT_SAMPLE_COPY_SAMPLE hit=%llu bindCall=%llu program=%u stateProgram=%u current=%u pipeline=%u vs=%u fs=%u pipelineProgram=%u name=%s binding=%u unit=%u "
                                     "rtTex=%u label=\"%s\" fallback=%d useCopy=%d ptr=%p mtl=%p direct=%p copy=%p fmt=%lu type=%lu size=%lux%lu "
                                     "unit(active=%u expected=%u tex2D=%u cube=%u) "
@@ -934,32 +903,33 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                                     ctx && ctx->state.caps.blend ? 1 : 0);
                     }
                 }
-
-	        }
+            }
+        }
 
         [self setFragmentTextureIfNeeded:texture atIndex:spirvBinding];
         if (spirvBinding < TEXTURE_UNITS) {
             MGLFragmentTextureTraceBinding *traceBinding = &_fragmentTextureTraceBindings[spirvBinding];
-            memset(traceBinding, 0, sizeof(*traceBinding));
-            traceBinding->gl_texture_name = ptr ? ptr->name : 0u;
-            traceBinding->sampler_unit = textureUnit;
-            traceBinding->metal_binding = spirvBinding;
-            traceBinding->program_name = sampleProgramName;
-            traceBinding->rt_write_version = ptr ? ptr->mtl_render_target_write_version : 0u;
-            traceBinding->sampled_write_version = ptr ? ptr->mtl_gl_sampled_write_version : 0u;
-            traceBinding->gl_texture_ptr = ptr;
-            traceBinding->mtl_texture_ptr = (__bridge void *)texture;
-            traceBinding->direct_mtl_texture_ptr = (__bridge void *)(directTextureForTrace ? directTextureForTrace : texture);
-            traceBinding->sampled_copy_ptr = (__bridge void *)sampledCopyForTrace;
-            traceBinding->width = texture ? texture.width : 0u;
-            traceBinding->height = texture ? texture.height : 0u;
-            traceBinding->pixel_format = texture ? texture.pixelFormat : MTLPixelFormatInvalid;
-            traceBinding->texture_type = texture ? texture.textureType : 0u;
-            traceBinding->used_sampled_copy = usedSampledCopyForTrace ? 1u : 0u;
-            traceBinding->used_fallback = usedFallbackTexture ? 1u : 0u;
+            traceBinding->used_sampled_copy = usedSampledCopyForTrace;
+            if (bindCall) {
+                traceBinding->gl_texture_name = ptr ? ptr->name : 0u;
+                traceBinding->sampler_unit = textureUnit;
+                traceBinding->metal_binding = spirvBinding;
+                traceBinding->program_name = sampleProgramName;
+                traceBinding->rt_write_version = ptr ? ptr->mtl_render_target_write_version : 0u;
+                traceBinding->sampled_write_version = ptr ? ptr->mtl_gl_sampled_write_version : 0u;
+                traceBinding->gl_texture_ptr = ptr;
+                traceBinding->mtl_texture_ptr = (__bridge void *)texture;
+                traceBinding->direct_mtl_texture_ptr = (__bridge void *)(directTextureForTrace ? directTextureForTrace : texture);
+                traceBinding->sampled_copy_ptr = (__bridge void *)sampledCopyForTrace;
+                traceBinding->width = texture ? texture.width : 0u;
+                traceBinding->height = texture ? texture.height : 0u;
+                traceBinding->pixel_format = texture ? texture.pixelFormat : MTLPixelFormatInvalid;
+                traceBinding->texture_type = texture ? texture.textureType : 0u;
+                traceBinding->used_fallback = usedFallbackTexture;
+            }
         }
         Program *focusedTextureProgram = sampleProgram;
-        if (mglProgramNeedsBindingTrace(focusedTextureProgram)) {
+        if (bindCall && mglProgramNeedsBindingTrace(focusedTextureProgram)) {
             static uint64_t s_focusedFragmentTextureBindLogs = 0;
             if (mglShouldLogFocusedBinding(&s_focusedFragmentTextureBindLogs)) {
                 TextureLevel *level0 = mglTraceTextureBaseLevel(ptr);
@@ -982,7 +952,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             }
         }
         static uint64_t s_traceFileFragmentTextureBindLogs = 0;
-        if (mglProgramNeedsTraceLog(focusedTextureProgram) &&
+        if (bindCall && mglProgramNeedsTraceLog(focusedTextureProgram) &&
             mglShouldLogTraceFileBindingForProgram(focusedTextureProgram, &s_traceFileFragmentTextureBindLogs)) {
             TextureLevel *level0 = mglTraceTextureBaseLevel(ptr);
             int expectedIndex = [self textureIndexForExpectedMetalType:(lookupType ? lookupType : expectedType)];
@@ -1032,49 +1002,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         if (sampler && spirvBinding < kMaxFragmentSamplerSlots) {
             [self setFragmentSamplerStateIfNeeded:sampler atIndex:spirvBinding];
             boundSampledSamplers++;
-        }
-
-        if (traceBind && i < 6) {
-            TextureLevel *level0 = NULL;
-            if (ptr && ptr->faces[0].levels) {
-                level0 = &ptr->faces[0].levels[0];
-            }
-            uint32_t cpuFirstTexel = 0u;
-            bool cpuFirstTexelValid = false;
-            if (level0 && level0->data && level0->data_size >= sizeof(cpuFirstTexel) &&
-                ((uintptr_t)level0->data >= 0x1000ull)) {
-                memcpy(&cpuFirstTexel, (const void *)level0->data, sizeof(cpuFirstTexel));
-                cpuFirstTexelValid = true;
-            }
-
-            MGLTraceNSLog(@"MGL TRACE texbind.sampled call=%llu idx=%u binding=%u glTex=%u target=0x%x internal=0x%x "
-                  "l0=%ux%ux%u l0bytes=%lu l0first=0x%08x(valid=%d) "
-                  "l0src(source=%u upload=%lu srcPtr=%p hash=0x%016llx init(ever=%u full=%u zero=%u)) "
-                  "mtlTex=%p size=%lux%lu sampler=%p fallback=%d",
-                  (unsigned long long)bindCall,
-                  (unsigned)i,
-                  (unsigned)spirvBinding,
-                  ptr ? (unsigned)ptr->name : 0u,
-                  ptr ? (unsigned)ptr->target : 0u,
-                  ptr ? (unsigned)ptr->internalformat : 0u,
-                  level0 ? (unsigned)level0->width : 0u,
-                  level0 ? (unsigned)level0->height : 0u,
-                  level0 ? (unsigned)level0->depth : 0u,
-                  (unsigned long)(level0 ? level0->data_size : 0u),
-                  (unsigned)cpuFirstTexel,
-                  cpuFirstTexelValid ? 1 : 0,
-                  (unsigned)(level0 ? level0->last_init_source : 0u),
-                  (unsigned long)(level0 ? level0->last_upload_size : 0u),
-                  (void *)(level0 ? level0->last_src_ptr : NULL),
-                  (unsigned long long)(level0 ? level0->last_src_hash : 0ull),
-                  (unsigned)(level0 ? level0->ever_written : 0u),
-                  (unsigned)(level0 ? level0->has_initialized_data : 0u),
-                  (unsigned)(level0 ? level0->suspicious_zero_upload : 0u),
-                  texture,
-                  (unsigned long)(texture ? texture.width : 0),
-                  (unsigned long)(texture ? texture.height : 0),
-                  sampler,
-                  usedFallbackTexture ? 1 : 0);
         }
     }
 
@@ -1250,12 +1177,12 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                             canUse ? 1 : 0,
                             (unsigned long)expectedType);
             }
-        } else {
+        } else if (mglTraceLogIsEnabled()) {
             /* MGL_YFLIP_USE_ORIGINAL:
              * keep the original texture; no copy needed. */
             static uint64_t s_rtSampleCopySkipExistingFlipLogCount = 0;
-            uint64_t hit = ++s_rtSampleCopySkipExistingFlipLogCount;
-            if (mglTraceLogIsEnabled() && (hit <= 32ull || (hit % 512ull) == 0ull)) {
+            uint64_t hit = __atomic_add_fetch(&s_rtSampleCopySkipExistingFlipLogCount, 1, __ATOMIC_RELAXED);
+            if (hit <= 32ull || (hit % 512ull) == 0ull) {
                 mglTraceLog("RT_SAMPLE_COPY_SKIP_EXISTING_YFLIP hit=%llu stage=fragment program=%u name=%s binding=%u tex=%u label=\"%s\" decision=%s(%d)",
                             (unsigned long long)hit,
                             (unsigned)fragmentProgramName,
@@ -1270,7 +1197,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     }
     if (texture && expectedType != 0 && texture.textureType != expectedType) {
         static uint64_t s_fragmentTypeMismatchLogCount = 0;
-        uint64_t hit = ++s_fragmentTypeMismatchLogCount;
+        uint64_t hit = __atomic_add_fetch(&s_fragmentTypeMismatchLogCount, 1, __ATOMIC_RELAXED);
         if (hit <= 32ull || (hit % 512ull) == 0ull) {
             NSLog(@"MGL TEX TYPE MISMATCH fragment binding=%u program=%u glTex=%u glTarget=0x%x mtlType=%lu expected=%lu hit=%llu",
                   (unsigned)spirvBinding,
@@ -1293,7 +1220,7 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
     if (texture &&
         !mglTexturePixelFormatCompatibleWithExpectedDataKind(texture.pixelFormat, expectedKind)) {
         static uint64_t s_fragmentDataKindMismatchLogCount = 0;
-        uint64_t hit = ++s_fragmentDataKindMismatchLogCount;
+        uint64_t hit = __atomic_add_fetch(&s_fragmentDataKindMismatchLogCount, 1, __ATOMIC_RELAXED);
         if (hit <= 32ull || (hit % 512ull) == 0ull) {
             NSLog(@"MGL TEX DATA MISMATCH fragment binding=%u program=%u glTex=%u glTarget=0x%x format=%lu actualKind=%s expectedKind=%s expectedType=%lu hit=%llu",
                   (unsigned)spirvBinding,
@@ -1327,45 +1254,10 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
             glSampler->dirty_bits = 0;
         }
         sampler = (__bridge id<MTLSamplerState>)(glSampler->mtl_data);
-        mglTraceLogExternal("FRAG_SAMPLER_RESOLVE program=%u binding=%u unit=%u source=glSampler samplerName=%u minFilter=0x%x magFilter=0x%x wrapS=0x%x wrapT=0x%x minLod=%.3f maxLod=%.3f glTex=%u base=%u max=%u texSize=%ux%u boundSize=%lux%lu boundLevels=%lu",
-                            (unsigned)fragmentProgramName,
-                            (unsigned)spirvBinding,
-                            (unsigned)textureUnit,
-                            (unsigned)glSampler->name,
-                            (unsigned)glSampler->params.min_filter,
-                            (unsigned)glSampler->params.mag_filter,
-                            (unsigned)glSampler->params.wrap_s,
-                            (unsigned)glSampler->params.wrap_t,
-                            (double)glSampler->params.min_lod,
-                            (double)glSampler->params.max_lod,
-                            (unsigned)ptr->name,
-                            (unsigned)ptr->params.base_level,
-                            (unsigned)ptr->params.max_level,
-                            (unsigned)ptr->width,
-                            (unsigned)ptr->height,
-                            (unsigned long)(texture ? texture.width : 0u),
-                            (unsigned long)(texture ? texture.height : 0u),
-                            (unsigned long)(texture ? texture.mipmapLevelCount : 0u));
+        mglTraceSamplerResolution("FRAG", fragmentProgramName, spirvBinding, textureUnit, ptr, glSampler, texture);
     } else {
         sampler = (__bridge id<MTLSamplerState>)(ptr->params.mtl_data);
-        mglTraceLogExternal("FRAG_SAMPLER_RESOLVE program=%u binding=%u unit=%u source=texParamsFallback samplerName=0 minFilter=0x%x magFilter=0x%x wrapS=0x%x wrapT=0x%x minLod=%.3f maxLod=%.3f glTex=%u base=%u max=%u texSize=%ux%u boundSize=%lux%lu boundLevels=%lu",
-                            (unsigned)fragmentProgramName,
-                            (unsigned)spirvBinding,
-                            (unsigned)textureUnit,
-                            (unsigned)ptr->params.min_filter,
-                            (unsigned)ptr->params.mag_filter,
-                            (unsigned)ptr->params.wrap_s,
-                            (unsigned)ptr->params.wrap_t,
-                            (double)ptr->params.min_lod,
-                            (double)ptr->params.max_lod,
-                            (unsigned)ptr->name,
-                            (unsigned)ptr->params.base_level,
-                            (unsigned)ptr->params.max_level,
-                            (unsigned)ptr->width,
-                            (unsigned)ptr->height,
-                            (unsigned long)(texture ? texture.width : 0u),
-                            (unsigned long)(texture ? texture.height : 0u),
-                            (unsigned long)(texture ? texture.mipmapLevelCount : 0u));
+        mglTraceSamplerResolution("FRAG", fragmentProgramName, spirvBinding, textureUnit, ptr, NULL, texture);
     }
 
     *texturePtr = texture;
@@ -1535,8 +1427,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
                         fragmentProgramName:(GLuint)fragmentProgramName
                           vertexProgramName:(GLuint)vertexProgramName
                              defaultSampler:(id<MTLSamplerState>)defaultSampler
-                                    bindCall:(uint64_t)bindCall
-                                  traceBind:(bool)traceBind
                          separateSamplerCount:(GLuint *)separateSamplerCount
                            boundSeparateSamplers:(GLuint *)boundSeparateSamplers
 {
@@ -1585,15 +1475,6 @@ static const NSUInteger kMaxFragmentSamplerSlots = 16;
         if (sampler && spirvBinding < kMaxFragmentSamplerSlots) {
             [self setFragmentSamplerStateIfNeeded:sampler atIndex:spirvBinding];
             boundSeparateSamplers++;
-        }
-
-        if (traceBind && i < 6) {
-            MGLTraceNSLog(@"MGL TRACE texbind.separateSampler call=%llu idx=%u binding=%u unit=%u sampler=%p",
-                  (unsigned long long)bindCall,
-                  (unsigned)i,
-                  (unsigned)spirvBinding,
-                  (unsigned)textureUnit,
-                  sampler);
         }
     }
 
