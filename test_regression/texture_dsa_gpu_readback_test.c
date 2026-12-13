@@ -398,6 +398,33 @@ static int check_cube_array_mip_gpu_copy(void)
     return failed;
 }
 
+static void check_packed_readback(void)
+{
+    GLuint tex;
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 2, GL_R32F, 4, 4);
+    const GLfloat value = 0.625f;
+    glClearTexImage(tex, 0, GL_RED, GL_FLOAT, &value);
+    glGenerateTextureMipmap(tex);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 4);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    // Only indices 1,2,5,6 belong to the image. The final row needs no padding.
+    GLfloat out[10];
+    for (int i = 0; i < 10; ++i) out[i] = -1;
+    glGetTextureImage(tex, 1, GL_RED, GL_FLOAT, 7 * sizeof(GLfloat) - 1, out);
+    int ok = glGetError() == GL_INVALID_OPERATION;
+    for (int i = 0; i < 10; ++i) ok &= out[i] == -1;
+    glGetTextureImage(tex, 1, GL_RED, GL_FLOAT, 7 * sizeof(GLfloat), out);
+    ok &= !glGetError();
+    for (int i = 0; i < 10; ++i)
+        ok &= out[i] == ((i == 1 || i == 2 || i == 5 || i == 6) ? value : -1);
+    fprintf(stderr, "[%s] generated R32F mip preserves pack gaps and tail\n", ok ? "PASS" : "FAIL");
+    failures += !ok;
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glDeleteTextures(1, &tex);
+}
+
 static void check_mip_range(void)
 {
     GLuint tex;
@@ -532,6 +559,7 @@ int main(void) {
     glGetTextureImage(textures[0],1,GL_RGBA,GL_UNSIGNED_BYTE,16,pixels);
     check_pixels("derived mip after GPU generation",pixels,4);
     failures += check_partial_framebuffer_copy(fbo);
+    check_packed_readback();
     check_mip_range();
     check_mip_dimensions();
     check_unpack_conversion();

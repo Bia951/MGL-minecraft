@@ -1737,194 +1737,84 @@ mglMetalCopyTextureBytesToBGRA8((const uint8_t *)readBuffer.contents,
          !directR32FloatRead &&
          mglMetalReadbackFormatIsBGRA8Compatible(texture.pixelFormat));
 
-    // MTLStorageModePrivate textures cannot be read directly with getBytes:.
-    // Use a blit-to-buffer path to convert GPU-private tiled memory to linear CPU memory.
-    if (texture.storageMode == MTLStorageModePrivate) {
-        /* When useBGRA8Conversion is set but the source texture is not actually
-         * 4 bytes-per-pixel (e.g. RGBA32Float is 16 bpp), the staging buffer
-         * must be sized for the *source* pixel format, not the BGRA8 intermediate.
-         * The blit copies raw source data into staging; conversion happens afterwards. */
-        NSUInteger sourceBpp = mglMetalReadbackBytesPerPixel(texture.pixelFormat);
-        BOOL sourceIsBGRA8 =
-            (texture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
-             texture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
-             texture.pixelFormat == MTLPixelFormatRGBA8Unorm ||
-             texture.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
-        NSUInteger rowBytes;
-        if (useBGRA8Conversion && !sourceIsBGRA8 && sourceBpp > 0u) {
-            rowBytes = readRegion.size.width * sourceBpp;
-        } else if (useBGRA8Conversion) {
-            rowBytes = readRegion.size.width * 4u;
-        } else {
-            rowBytes = (bytesPerRow > 0 ? bytesPerRow : readRegion.size.width * MAX(dstPixelBytes, (NSUInteger)1u));
-        }
-        NSUInteger imageBytes = rowBytes * readRegion.size.height;
-        NSUInteger totalBytes = imageBytes;
-        if (!useBGRA8Conversion && bytesPerImage > 0 && readRegion.size.depth > 1) {
-            totalBytes = bytesPerImage * readRegion.size.depth;
-        }
+    // Stage tightly packed rows. GL pack strides include gaps that do not
+    // belong to this read, including padding beyond the last requested pixel.
+    NSUInteger sourceBpp = useBGRA8Conversion ? mglMetalReadbackBytesPerPixel(texture.pixelFormat)
+                                               : dstPixelBytes;
+    NSUInteger rowBytes = readRegion.size.width * sourceBpp;
+    NSUInteger totalBytes = rowBytes * readRegion.size.height;
+    @try {
+        id<MTLBuffer> stagingBuffer = nil;
+        NSMutableData *readback = nil;
+        if (texture.storageMode == MTLStorageModePrivate) {
+            stagingBuffer = [_device newBufferWithLength:totalBytes
+                                                               options:MTLResourceStorageModeShared];
+            if (!stagingBuffer) {
+                NSLog(@"MGL ERROR: mtlGetTexImage failed to allocate staging buffer for texture %u", tex->name);
+                mglDispatchError(glm_ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
+                return;
+            }
 
-        id<MTLBuffer> stagingBuffer = [_device newBufferWithLength:totalBytes
-                                                           options:MTLResourceStorageModeShared];
-        if (!stagingBuffer) {
-            NSLog(@"MGL ERROR: mtlGetTexImage failed to allocate staging buffer for texture %u", tex->name);
-            mglDispatchError(glm_ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
-            return;
-        }
+            id<MTLCommandBuffer> blitCB = [_commandQueue commandBuffer];
+            if (!blitCB) {
+                NSLog(@"MGL ERROR: mtlGetTexImage failed to create blit command buffer for texture %u", tex->name);
+                mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                return;
+            }
 
-        id<MTLCommandBuffer> blitCB = [_commandQueue commandBuffer];
-        if (!blitCB) {
-            NSLog(@"MGL ERROR: mtlGetTexImage failed to create blit command buffer for texture %u", tex->name);
-            mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
-            return;
-        }
+            id<MTLBlitCommandEncoder> blitEncoder = mglProfileBlit(blitCB, __func__, __LINE__);
+            if (!blitEncoder) {
+                NSLog(@"MGL ERROR: mtlGetTexImage failed to create blit encoder for texture %u", tex->name);
+                mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                return;
+            }
 
-        id<MTLBlitCommandEncoder> blitEncoder = mglProfileBlit(blitCB, __func__, __LINE__);
-        if (!blitEncoder) {
-            NSLog(@"MGL ERROR: mtlGetTexImage failed to create blit encoder for texture %u", tex->name);
-            mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
-            return;
-        }
+            @try {
+                [blitEncoder copyFromTexture:texture
+                              sourceSlice:slice
+                              sourceLevel:level
+                             sourceOrigin:readRegion.origin
+                               sourceSize:readRegion.size
+                                 toBuffer:stagingBuffer
+                        destinationOffset:0
+                   destinationBytesPerRow:rowBytes
+                 destinationBytesPerImage:totalBytes];
 
-        [blitEncoder copyFromTexture:texture
-                          sourceSlice:slice
-                          sourceLevel:level
-                         sourceOrigin:readRegion.origin
-                           sourceSize:readRegion.size
-                             toBuffer:stagingBuffer
-                    destinationOffset:0
-               destinationBytesPerRow:rowBytes
-             destinationBytesPerImage:imageBytes];
+            } @finally {
+                [blitEncoder endEncoding];
+            }
+            [blitCB commit];
+            [blitCB waitUntilCompleted];
 
-        [blitEncoder endEncoding];
-        [blitCB commit];
-        [blitCB waitUntilCompleted];
+            if (blitCB.error) {
+                NSLog(@"MGL ERROR: mtlGetTexImage blit failed for texture %u: %@", tex->name, blitCB.error);
+                mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                return;
+            }
 
-        if (blitCB.error) {
-            NSLog(@"MGL ERROR: mtlGetTexImage blit failed for texture %u: %@", tex->name, blitCB.error);
-            mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
-            return;
-        }
-
-        if (useBGRA8Conversion) {
-            if (!mglMetalCopyBGRA8CompatibleTextureBytesToGL((const uint8_t *)stagingBuffer.contents,
-                                                             rowBytes,
-                                                             (uint8_t *)pixelBytes,
-                                                             bytesPerRow,
-                                                             readRegion.size.width,
-                                                             readRegion.size.height,
-	                                                             texture.pixelFormat,
-	                                                             format,
-	                                                             type,
-	                                                             flipRenderTargetRows)) {
-	                NSLog(@"MGL ERROR: mtlGetTexImage unsupported BGRA8 conversion texture=%u format=0x%x type=0x%x",
-	                      tex->name,
-	                      (unsigned)format,
-	                      (unsigned)type);
-	                mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
-	            }
-        } else if (flipRenderTargetRows && readRegion.size.depth == 1u) {
-            mglMetalCopyRows((const uint8_t *)stagingBuffer.contents,
-                             rowBytes,
-                             (uint8_t *)pixelBytes,
-	                             bytesPerRow,
-	                             rowBytes,
-                             readRegion.size.height,
-                             YES);
-        } else {
-            memcpy(pixelBytes, stagingBuffer.contents, totalBytes);
-        }
-        if (mglTraceLogIsEnabled() &&
-            tex->internalformat == GL_R8 &&
-            format == GL_RED &&
-            type == GL_UNSIGNED_BYTE &&
-            readRegion.size.width > 0 &&
-            readRegion.size.height > 0) {
-            const uint8_t *rb = (const uint8_t *)pixelBytes;
-            mglTraceLog("GET_TEX_IMAGE_R8 tex=%u target=0x%x isRT=%d fmt=%lu rowBytes=%lu dstBPR=%lu size=%lux%lu first=%u,%u,%u,%u,%u,%u,%u,%u",
-                        (unsigned)tex->name,
-                        (unsigned)tex->target,
-                        tex->is_render_target ? 1 : 0,
-                        (unsigned long)texture.pixelFormat,
-                        (unsigned long)rowBytes,
-                        (unsigned long)bytesPerRow,
-                        (unsigned long)readRegion.size.width,
-                        (unsigned long)readRegion.size.height,
-                        rb[0],
-                        rb[MIN((NSUInteger)1, totalBytes - 1)],
-                        rb[MIN((NSUInteger)2, totalBytes - 1)],
-                        rb[MIN((NSUInteger)3, totalBytes - 1)],
-                        rb[MIN((NSUInteger)4, totalBytes - 1)],
-                        rb[MIN((NSUInteger)5, totalBytes - 1)],
-                        rb[MIN((NSUInteger)6, totalBytes - 1)],
-                        rb[MIN((NSUInteger)7, totalBytes - 1)]);
-        }
-        return;
-	    }
-
-	    @try {
-	        if (useBGRA8Conversion || (flipRenderTargetRows && readRegion.size.depth == 1u)) {
-	            NSUInteger rowBytes;
-	            if (useBGRA8Conversion) {
-                    NSUInteger sourceBpp = mglMetalReadbackBytesPerPixel(texture.pixelFormat);
-                    BOOL sourceIsBGRA8 =
-                        (texture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
-                         texture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
-                         texture.pixelFormat == MTLPixelFormatRGBA8Unorm ||
-                         texture.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
-                    if (!sourceIsBGRA8 && sourceBpp > 0u) {
-                        rowBytes = readRegion.size.width * sourceBpp;
-                    } else {
-                        rowBytes = readRegion.size.width * 4u;
-                    }
-                } else {
-                    rowBytes = (bytesPerRow > 0 ? bytesPerRow : readRegion.size.width * MAX(dstPixelBytes, (NSUInteger)1u));
-                }
-            NSUInteger totalBytes = rowBytes * readRegion.size.height;
-            NSMutableData *readback = [NSMutableData dataWithLength:totalBytes];
+        } else if (useBGRA8Conversion || flipRenderTargetRows || bytesPerRow < rowBytes) {
+            readback = [NSMutableData dataWithLength:totalBytes];
             if (!readback) {
                 mglDispatchError(glm_ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
                 return;
             }
-            [texture getBytes:readback.mutableBytes
-                  bytesPerRow:rowBytes
-                bytesPerImage:bytesPerImage
-                   fromRegion:readRegion
-                  mipmapLevel:level
-                        slice:slice];
-            if (useBGRA8Conversion) {
-                if (!mglMetalCopyBGRA8CompatibleTextureBytesToGL((const uint8_t *)readback.bytes,
-                                                                 rowBytes,
-                                                                 (uint8_t *)pixelBytes,
-                                                                 bytesPerRow,
-                                                                 readRegion.size.width,
-                                                                 readRegion.size.height,
-	                                                                 texture.pixelFormat,
-	                                                                 format,
-	                                                                 type,
-	                                                                 flipRenderTargetRows)) {
-	                    NSLog(@"MGL ERROR: mtlGetTexImage unsupported BGRA8 conversion texture=%u format=0x%x type=0x%x",
-	                          tex->name,
-	                          (unsigned)format,
-	                          (unsigned)type);
-                    mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
-                }
-            } else {
-                mglMetalCopyRows((const uint8_t *)readback.bytes,
-                                 rowBytes,
-                                 (uint8_t *)pixelBytes,
-                                 bytesPerRow,
-                                 rowBytes,
-                                 readRegion.size.height,
-                                 YES);
-            }
+            [texture getBytes:readback.mutableBytes bytesPerRow:rowBytes bytesPerImage:totalBytes
+                   fromRegion:readRegion mipmapLevel:level slice:slice];
         } else {
-            [texture getBytes:pixelBytes
-                  bytesPerRow:bytesPerRow
-                bytesPerImage:bytesPerImage
-                   fromRegion:readRegion
-                  mipmapLevel:level
-                        slice:slice];
+            [texture getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage
+                   fromRegion:readRegion mipmapLevel:level slice:slice];
+            return;
+        }
+
+        if (useBGRA8Conversion) {
+            if (!mglMetalCopyBGRA8CompatibleTextureBytesToGL(
+                    stagingBuffer ? stagingBuffer.contents : readback.bytes, rowBytes,
+                    pixelBytes, bytesPerRow, readRegion.size.width, readRegion.size.height,
+                    texture.pixelFormat, format, type, flipRenderTargetRows))
+                mglDispatchError(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        } else {
+            mglMetalCopyRows(stagingBuffer ? stagingBuffer.contents : readback.bytes, rowBytes,
+                             pixelBytes, bytesPerRow, rowBytes, readRegion.size.height, flipRenderTargetRows);
         }
     } @catch (NSException *exception) {
         NSLog(@"MGL ERROR: mtlGetTexImage texture read failed for texture %u: %@",
