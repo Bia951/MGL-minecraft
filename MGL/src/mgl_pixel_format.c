@@ -32,27 +32,6 @@ extern GLint mglCompressedInternalFormatToSizedUncompressed(GLint internalformat
 extern GLint mglTexLevelComponentBits(GLint internalformat, GLenum pname);
 extern GLint mglTexLevelComponentType(GLint internalformat, GLenum pname);
 
-bool mglFindFirstNonZeroByte(const uint8_t *bytes, size_t len, size_t *offset_out, uint8_t *value_out)
-{
-    if (!bytes || len == 0) {
-        return false;
-    }
-
-    for (size_t i = 0; i < len; i++) {
-        if (bytes[i] != 0u) {
-            if (offset_out) {
-                *offset_out = i;
-            }
-            if (value_out) {
-                *value_out = bytes[i];
-            }
-            return true;
-        }
-    }
-
-    return false;
-}
-
 GLenum mglTextureComponentSizePname(GLuint component)
 {
     switch (component) {

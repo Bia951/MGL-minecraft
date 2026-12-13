@@ -48,7 +48,6 @@ typedef struct MGLCPUPixelLayout_t {
 } MGLCPUPixelLayout;
 
 /* --- Function declarations (moved from textures.c, static removed) --- */
-bool mglFindFirstNonZeroByte(const uint8_t *bytes, size_t len, size_t *offset_out, uint8_t *value_out);
 GLenum mglTextureComponentSizePname(GLuint component);
 GLenum mglTextureComponentTypePname(GLuint component);
 bool mglPackedCPUPixelLayoutForInternalFormat(GLenum internalformat, size_t storage_pixel_size, MGLCPUPixelLayout *layout);

@@ -1430,8 +1430,6 @@ bool mglResolveTexSubImageSource(GLMContext ctx,
     const char *source_class = unpack_buf ? "PBO" : "CPU";
     const uint8_t *resolved_src = NULL;
     uintptr_t raw_value = (uintptr_t)pixels_raw;
-    uint64_t src_hash = 0ull;
-    bool source_range_is_bounded = false;
 
     if (unpack_buf) {
         if (unpack_buf->mapped) {
@@ -1504,7 +1502,6 @@ bool mglResolveTexSubImageSource(GLMContext ctx,
         }
 
         resolved_src = pbo_data + effective_off;
-        source_range_is_bounded = true;
     } else {
         if (pixels_raw) {
             if (raw_value < 4096u) {
@@ -1528,21 +1525,11 @@ bool mglResolveTexSubImageSource(GLMContext ctx,
         }
     }
 
-    /*
-     * Only PBO-backed uploads give us a known readable range.  For CPU pointers
-     * we cannot prove the mapped allocation is at least required_bytes long;
-     * probing head/mid/tail for diagnostics can SIGBUS before the real upload
-     * path gets a chance to validate/copy row-by-row.
-     */
-    if (resolved_src && source_range_is_bounded) {
-        src_hash = mglHashBytesSampled(resolved_src, required_bytes);
-    }
-
     if (trace_upload) {
         fprintf(stderr,
                 "MGL TRACE TexSubImage.source tex=%u target=0x%x face=%u level=%d fmt=0x%x type=0x%x "
                 "label=\"%s\" dims=%dx%dx%d off=(%d,%d,%d) unpackBufferName=%u pixelsRaw=%p resolvedSrcPtr=%p "
-                "sourceClass=%s rowLength=%d alignment=%d skipPixels=%d skipRows=%d skipImages=%d skipOffsetBytes=%zu requiredBytes=%zu srcHash=0x%016" PRIx64 "\n",
+                "sourceClass=%s rowLength=%d alignment=%d skipPixels=%d skipRows=%d skipImages=%d skipOffsetBytes=%zu requiredBytes=%zu\n",
                 tex ? tex->name : 0u,
                 tex ? tex->target : 0u,
                 face,
@@ -1566,48 +1553,7 @@ bool mglResolveTexSubImageSource(GLMContext ctx,
                 ctx->state.unpack.skip_rows,
                 ctx->state.unpack.skip_images,
                 skip_offset_bytes,
-                required_bytes,
-                src_hash);
-    }
-
-    if (resolved_src && source_range_is_bounded) {
-        size_t dump_len = required_bytes;
-        if (dump_len > 32u) {
-            dump_len = 32u;
-        }
-        if (dump_len == 0u) {
-            dump_len = 32u;
-        }
-
-        if (trace_upload) {
-            mglDumpBytesToStderr("TexSubImage.source.head32", resolved_src, dump_len, 0u);
-        }
-
-        if (trace_upload && mglLooksAllZeroSampled(resolved_src, required_bytes)) {
-            size_t first_nonzero = 0u;
-            uint8_t first_value = 0u;
-            bool has_nonzero = mglFindFirstNonZeroByte(resolved_src, required_bytes, &first_nonzero, &first_value);
-            fprintf(stderr,
-                    "MGL WARNING: TexSubImage source sampled head/mid/tail chunks are all zero "
-                    "(tex=%u target=0x%x unpack=%u raw=%p resolved=%p required=%zu fullZero=%d firstNonZero=0x%zx value=0x%02x)\n",
-                    tex ? tex->name : 0u,
-                    tex ? tex->target : 0u,
-                    unpack_name,
-                    pixels_raw,
-                    resolved_src,
-                    required_bytes,
-                    has_nonzero ? 0 : 1,
-                    has_nonzero ? first_nonzero : 0u,
-                    has_nonzero ? first_value : 0u);
-            if (has_nonzero) {
-                size_t dump_offset = first_nonzero;
-                size_t dump_available = required_bytes - first_nonzero;
-                if (dump_available > 64u) {
-                    dump_available = 64u;
-                }
-                mglDumpBytesToStderr("TexSubImage.source.firstNonZero", resolved_src + dump_offset, dump_available, dump_offset);
-            }
-        }
+                required_bytes);
     }
 
     if (resolved_src_out) {

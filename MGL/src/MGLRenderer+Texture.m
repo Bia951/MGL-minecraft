@@ -70,13 +70,6 @@
 
     MTLTextureType textureType = texture.textureType;
     BOOL is3DTexture = (textureType == MTLTextureType3D);
-    BOOL isArrayOrCubeTexture =
-        (textureType == MTLTextureTypeCube ||
-         textureType == MTLTextureTypeCubeArray ||
-         textureType == MTLTextureType2DArray ||
-         textureType == MTLTextureType1DArray ||
-         textureType == MTLTextureType2DMultisampleArray);
-
     NSUInteger safeHeight = (height > 0) ? height : 1;
     NSUInteger safeDepth = (depth > 0) ? depth : 1;
     NSUInteger uploadRows = mglMetalUploadRowsForPixelFormat(texture.pixelFormat, safeHeight);
@@ -98,34 +91,8 @@
         return false;
     }
 
-    if (isArrayOrCubeTexture) {
-        // For array/cubemap uploads each slice is uploaded independently.
-        // Clamp to per-slice bytes to avoid accidentally treating N slices as one image.
-        if (safeBytesPerImage != expectedBytesPerImage) {
-            NSLog(@"MGL INFO: Normalizing bytesPerImage for array/cube upload (slice=%lu level=%lu old=%lu expected=%lu)",
-                  (unsigned long)slice, (unsigned long)level,
-                  (unsigned long)safeBytesPerImage, (unsigned long)expectedBytesPerImage);
-        }
-        safeBytesPerImage = expectedBytesPerImage;
-    } else {
-        // Non-array/non-3D uploads should still represent a single image.
-        safeBytesPerImage = expectedBytesPerImage;
-    }
-
-    if (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) {
-        NSLog(@"MGL CUBE UPLOAD tex=%u glTarget=0x%x face=%lu slice=%lu level=%lu origin=(0,0,0) size=%lux%lux%lu bpr=%lu bpi=%lu ptr=%p",
-              texName,
-              texTarget,
-              (unsigned long)slice,
-              (unsigned long)slice,
-              (unsigned long)level,
-              (unsigned long)width,
-              (unsigned long)safeHeight,
-              (unsigned long)copyDepth,
-              (unsigned long)bytesPerRow,
-              (unsigned long)safeBytesPerImage,
-              bytes);
-    }
+    // Each call uploads one slice, even for arrays and cubes.
+    safeBytesPerImage = expectedBytesPerImage;
 
     /* 1D texture upload via replaceRegion branch:
      * - 1D textures are a low-frequency update path; replaceRegion is safe in this scenario;

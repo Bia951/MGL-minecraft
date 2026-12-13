@@ -2964,7 +2964,8 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
             }
 
             tex->faces[face].levels[level].last_upload_size = unpack_layout.required_bytes;
-            tex->faces[face].levels[level].last_src_hash = mglHashBytesSampled(resolved_src, unpack_layout.required_bytes);
+            lvl->last_src_hash = (MGL_VERBOSE_TEXTURE_UPLOAD_LOGS || mglTraceLogIsEnabled())
+                ? mglHashBytesSampled(resolved_src, unpack_layout.required_bytes) : 0;
         }
 
         if (resolved_src) {
@@ -2973,34 +2974,6 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
             tex->faces[face].levels[level].ever_written = GL_TRUE;
             tex->faces[face].levels[level].has_initialized_data = GL_TRUE;
             tex->faces[face].levels[level].suspicious_zero_upload = GL_FALSE;
-        }
-
-        if (unpack_layout.required_bytes > 0u && resolved_src) {
-            if (mglLooksAllZeroSampled(resolved_src, unpack_layout.required_bytes)) {
-                size_t first_nonzero = 0u;
-                uint8_t first_value = 0u;
-                bool has_nonzero = mglFindFirstNonZeroByte(resolved_src,
-                                                           unpack_layout.required_bytes,
-                                                           &first_nonzero,
-                                                           &first_value);
-                if (!has_nonzero) {
-                    tex->faces[face].levels[level].suspicious_zero_upload = GL_FALSE;
-                    tex->faces[face].levels[level].has_initialized_data = GL_TRUE;
-                }
-                fprintf(stderr,
-                        "MGL WARNING: createTextureLevel upload sampled head/mid/tail all-zero tex=%u face=%u level=%d bytes=%zu src=%p fullZero=%d firstNonZero=0x%zx value=0x%02x\n",
-                        tex->name,
-                        face,
-                        level,
-                        unpack_layout.required_bytes,
-                        resolved_src,
-                        has_nonzero ? 0 : 1,
-                        has_nonzero ? first_nonzero : 0u,
-                        has_nonzero ? first_value : 0u);
-            }
-        }
-
-        if (resolved_src) {
             tex->dirty_bits |= DIRTY_TEXTURE_DATA;
         }
     };
@@ -3491,15 +3464,16 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 {
     static uint64_t s_tex_sub_image_calls = 0u;
     static int s_dumped_upload_source = 0;
-    uint64_t call_id = ++s_tex_sub_image_calls;
-    double start_ms = mglTextureNowMs();
+    bool diagnostics = MGL_VERBOSE_TEXTURE_UPLOAD_LOGS || mglTraceLogIsEnabled();
+    uint64_t call_id = diagnostics ? __atomic_add_fetch(&s_tex_sub_image_calls, 1, __ATOMIC_RELAXED) : 0;
+    double start_ms = diagnostics ? mglTextureNowMs() : 0;
     const void *pixels_raw = pixels;
     const uint8_t *resolved_src = NULL;
     Buffer *resolved_unpack_buf = NULL;
     uint64_t resolved_src_hash = 0ull;
     Buffer *initial_unpack_buf = STATE(buffers[_PIXEL_UNPACK_BUFFER]);
     GLuint initial_unpack_name = initial_unpack_buf ? initial_unpack_buf->name : 0u;
-    bool trace_upload = mglShouldTraceTextureUpload(tex,
+    bool trace_upload = diagnostics && mglShouldTraceTextureUpload(tex,
                                                     initial_unpack_name,
                                                     width,
                                                     height,
@@ -3513,12 +3487,6 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                             tex ? tex->name : 0u, width, height, depth);
         mglFlushCommandBuffer(ctx);
         ctx->mtl_funcs.mtlFlush(ctx, true);
-    }
-
-    // Debug: Log large texture uploads (VM framebuffer size)
-    if (MGL_VERBOSE_TEXTURE_UPLOAD_LOGS && width >= 640 && height >= 400) {
-        fprintf(stderr, "MGL DEBUG: texSubImage tex_id=%u face=%u level=%d %dx%dx%d at (%d,%d,%d) pixels=%p\n",
-                tex ? tex->name : 0, face, level, width, height, depth, xoffset, yoffset, zoffset, pixels);
     }
 
     if (trace_upload) {
@@ -3616,7 +3584,7 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
     skip_offset_bytes = unpack_layout.skip_offset_bytes;
     required_bytes = unpack_layout.required_bytes;
 
-    if (!trace_upload) {
+    if (diagnostics && !trace_upload) {
         trace_upload = mglShouldTraceTextureUpload(tex,
                                                    initial_unpack_name,
                                                    width,
@@ -3670,80 +3638,7 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
             if (!ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, pbo, offset, required_bytes, GL_READ_ONLY, true))
                 ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
         }
-        resolved_src_hash = mglHashBytesSampled(resolved_src, required_bytes);
-    } else {
-        /*
-         * CPU uploads can point at a direct/native buffer whose exact mapped
-         * extent is unknown to us. Avoid diagnostic scans here; the actual
-         * row-wise unpack below is the first safe consumer, and the destination
-         * texture backing store can be inspected after that.
-         */
-        resolved_src_hash = 0u;
-    }
-
-    if (resolved_unpack_buf && mglLooksAllZeroSampled(resolved_src, required_bytes)) {
-        static uint64_t s_zero_upload_warning_count = 0u;
-        uint64_t zero_warning_id = ++s_zero_upload_warning_count;
-        size_t first_nonzero = 0u;
-        uint8_t first_value = 0u;
-        bool has_nonzero = mglFindFirstNonZeroByte(resolved_src,
-                                                   required_bytes,
-                                                   &first_nonzero,
-                                                   &first_value);
-        if (trace_upload || zero_warning_id <= 32u || (zero_warning_id % 512u) == 0u) {
-            fprintf(stderr,
-                    "MGL WARNING: texSubImage source sampled head/mid/tail all-zero tex=%u face=%u level=%d required=%zu src=%p fullZero=%d firstNonZero=0x%zx value=0x%02x warn=%" PRIu64 "\n",
-                    tex->name,
-                    face,
-                    level,
-                    required_bytes,
-                    resolved_src,
-                    has_nonzero ? 0 : 1,
-                    has_nonzero ? first_nonzero : 0u,
-                    has_nonzero ? first_value : 0u,
-                    zero_warning_id);
-            if (has_nonzero && trace_upload) {
-                size_t dump_offset = first_nonzero;
-                size_t dump_available = required_bytes - first_nonzero;
-                if (dump_available > 64u) {
-                    dump_available = 64u;
-                }
-                mglDumpBytesToStderr("texSubImage.source.firstNonZero", resolved_src + dump_offset, dump_available, dump_offset);
-            }
-        }
-    }
-
-    if (mglTraceEnvFlagEnabled("MGL_TRACE_UPLOAD_BYTES") && s_dumped_upload_source == 0 && resolved_src && resolved_unpack_buf) {
-        size_t row_bytes = src_pitch > 0 ? src_pitch : (size_t)(width * pixel_size);
-        size_t level_image_bytes = row_bytes * (size_t)MAX(height, 1);
-        size_t dump_len = level_image_bytes;
-        if (dump_len > 256u) {
-            dump_len = 256u;
-        }
-
-        fprintf(stderr,
-                "MGL DUMP texSubImage.src.begin tex=%u face=%u level=%d target=0x%x fmt=0x%x type=0x%x "
-                "dims=%dx%dx%d off=(%d,%d,%d) pixelSize=%zu srcPitch=%zu dumpLen=%zu ptr=%p\n",
-                tex->name,
-                face,
-                level,
-                tex->target,
-                format,
-                type,
-                width,
-                height,
-                depth,
-                xoffset,
-                yoffset,
-                zoffset,
-                pixel_size,
-                src_pitch,
-                dump_len,
-                resolved_src);
-
-        mglDumpBytesToStderr("texSubImage.src", resolved_src, dump_len, 0u);
-        fprintf(stderr, "MGL DUMP texSubImage.src.end tex=%u\n", tex->name);
-        s_dumped_upload_source = 1;
+        if (trace_upload) resolved_src_hash = mglHashBytesSampled(resolved_src, required_bytes);
     }
 
     void *texture_data;
@@ -3797,7 +3692,6 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
     }
 
     size_t upload_dst_offset = 0u;
-    size_t upload_dst_span = 0u;
     const uint8_t *upload_dst = (const uint8_t *)texture_data;
     size_t dst_pitch = lvl->pitch;
     size_t dst_image_pitch = dst_pitch * (size_t)MAX(lvl->height, 1);
@@ -3810,141 +3704,26 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
                                                      (size_t)height,
                                                      (size_t)depth,
                                                      &upload_dst_offset,
-                                                     &upload_dst_span);
+                                                     NULL);
     if (upload_rect_valid) {
         upload_dst = (const uint8_t *)texture_data + upload_dst_offset;
     }
 
-    uint64_t dst_hash = upload_rect_valid
-        ? mglHashTextureRect(upload_dst,
-                             dst_pitch,
-                             dst_image_pitch,
-                             compact_upload_row_bytes,
-                             (size_t)MAX(height, 1),
-                             (size_t)MAX(depth, 1))
-        : mglHashBytesSampled(texture_data, compact_upload_bytes);
-    bool upload_rect_zero = upload_rect_valid
-        ? mglTextureRectLooksAllZero(upload_dst,
-                                     dst_pitch,
-                                     dst_image_pitch,
-                                     compact_upload_row_bytes,
-                                     (size_t)MAX(height, 1),
-                                     (size_t)MAX(depth, 1))
-        : mglLooksAllZeroSampled((const uint8_t *)texture_data, compact_upload_bytes);
-    /*
-     * Tiny transparent updates are normal for atlases and mip tails. Keep the
-     * zero-upload probe for large CPU uploads where an all-zero rectangle would
-     * indicate a real unpack/source lifetime problem.
-     */
-    bool suspicious_zero_cpu_upload =
-        !resolved_unpack_buf &&
-        upload_rect_zero &&
-        (trace_upload || compact_upload_bytes >= (256u * 1024u));
-    if (suspicious_zero_cpu_upload) {
-        static uint64_t s_cpu_zero_upload_warning_count = 0u;
-        uint64_t zero_warning_id = ++s_cpu_zero_upload_warning_count;
-        if (trace_upload || zero_warning_id <= 32u || (zero_warning_id % 512u) == 0u) {
-            fprintf(stderr,
-                    "MGL WARNING: texSubImage CPU upload produced all-zero uploaded rect tex=%u label=\"%s\" face=%u level=%d required=%zu src=%p dst=%p rectOffset=%zu rectSpan=%zu warn=%" PRIu64 "\n",
-                    tex->name,
-                    tex->debug_label[0] != '\0' ? tex->debug_label : "(none)",
-                    face,
-                    level,
-                    compact_upload_bytes,
-                    resolved_src,
-                    upload_dst,
-                    upload_dst_offset,
-                    upload_dst_span,
-                    zero_warning_id);
+    uint64_t dst_hash = 0;
+    if (diagnostics && upload_rect_valid)
+        dst_hash = mglHashTextureRect(upload_dst, dst_pitch, dst_image_pitch,
+            compact_upload_row_bytes, (size_t)height, (size_t)depth);
 
-            mglDumpTexSubImageZeroCpuResourceTag(ctx,
-                                                 tex,
-                                                 lvl,
-                                                 face,
-                                                 level,
-                                                 xoffset,
-                                                 yoffset,
-                                                 zoffset,
-                                                 width,
-                                                 height,
-                                                 depth,
-                                                 format,
-                                                 type,
-                                                 pixels_raw,
-                                                 resolved_src,
-                                                 resolved_unpack_buf,
-                                                 required_bytes,
-                                                 compact_upload_bytes,
-                                                 src_pitch,
-                                                 compact_upload_row_bytes,
-                                                 pixel_size,
-                                                 zero_warning_id);
-
-            if (trace_upload || zero_warning_id <= 8u) {
-                mglDumpNativeBacktraceToStderr("texSubImage.zeroCPU", 32u);
-            }
-
-            /*
-             * At this point unpackTexture has already consumed the CPU pointer
-             * row-by-row without faulting.  Dump only three small windows from
-             * source and destination so the next log can prove whether the
-             * incoming CPU image is really zero or our unpack path zeroed it.
-             */
-            size_t dst_total = upload_rect_valid ? upload_dst_span : lvl->data_size;
-            size_t dump_dst_pitch = lvl->pitch;
-            if (dst_total == 0u) {
-                dst_total = compact_upload_bytes;
-            }
-            if (dump_dst_pitch == 0u) {
-                dump_dst_pitch = compact_upload_row_bytes;
-            }
-            mglDumpTextureUploadSamples(tex,
-                                        face,
-                                        level,
-                                        (const uint8_t *)resolved_src,
-                                        required_bytes,
-                                        src_pitch,
-                                        upload_rect_valid ? upload_dst : (const uint8_t *)texture_data,
-                                        dst_total,
-                                        dump_dst_pitch,
-                                        pixel_size,
-                                        width,
-                                        height,
-                                        depth);
-        }
-    }
-
-    if (mglTraceEnvFlagEnabled("MGL_TRACE_UPLOAD_BYTES") && s_dumped_upload_source == 0) {
-        size_t dump_len = compact_upload_bytes;
-        if (dump_len > 256u) {
-            dump_len = 256u;
-        }
-
-        fprintf(stderr,
-                "MGL DUMP texSubImage.dst.begin tex=%u face=%u level=%d target=0x%x fmt=0x%x type=0x%x "
-                "dims=%dx%dx%d off=(%d,%d,%d) pixelSize=%zu srcPitch=%zu dumpLen=%zu src=%p dst=%p srcClass=%s\n",
-                tex->name,
-                face,
-                level,
-                tex->target,
-                format,
-                type,
-                width,
-                height,
-                depth,
-                xoffset,
-                yoffset,
-                zoffset,
-                pixel_size,
-                src_pitch,
-                dump_len,
-                resolved_src,
-                texture_data,
-                resolved_unpack_buf ? "PBO" : "CPU");
-
-        mglDumpBytesToStderr("texSubImage.dst", (const uint8_t *)texture_data, dump_len, 0u);
-        fprintf(stderr, "MGL DUMP texSubImage.dst.end tex=%u\n", tex->name);
-        s_dumped_upload_source = 1;
+    // Never probe a client pointer. Only the PBO range and the converted
+    // destination row have independently checked bounds.
+    if (upload_rect_valid && mglTraceEnvFlagEnabled("MGL_TRACE_UPLOAD_BYTES") &&
+        !__atomic_exchange_n(&s_dumped_upload_source, 1, __ATOMIC_RELAXED)) {
+        fprintf(stderr, "MGL DUMP texSubImage tex=%u face=%u level=%d dims=%dx%dx%d source=%s\n",
+                tex->name, face, level, width, height, depth, resolved_unpack_buf ? "PBO" : "CPU");
+        if (resolved_unpack_buf)
+            mglDumpBytesToStderr("texSubImage.src", resolved_src, MIN(required_bytes, 256u), 0);
+        mglDumpBytesToStderr("texSubImage.dst", upload_dst,
+                             MIN(compact_upload_row_bytes, 256u), upload_dst_offset);
     }
 
     if (trace_upload) {
@@ -4230,8 +4009,6 @@ bool texSubImage2D(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint
 void mglTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels)
 {
     static uint64_t s_tex_sub_image2d_calls = 0u;
-    uint64_t call_id = ++s_tex_sub_image2d_calls;
-    double start_ms = mglTextureNowMs();
     Texture *tex;
     GLuint face;
     bool updated_ok;
@@ -4242,6 +4019,9 @@ void mglTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset,
                        (unpack_name != 0u ||
                         (width >= 512 && height >= 512)));
 
+    bool diagnostics = MGL_VERBOSE_TEXTURE_UPLOAD_LOGS || mglTraceLogIsEnabled();
+    uint64_t call_id = diagnostics ? __atomic_add_fetch(&s_tex_sub_image2d_calls, 1, __ATOMIC_RELAXED) : 0;
+    double start_ms = diagnostics ? mglTextureNowMs() : 0;
     if (trace_call) {
         fprintf(stderr,
                 "MGL TRACE mglTexSubImage2D.entry call=%" PRIu64 " target=0x%x level=%d off=(%d,%d) size=%dx%d format=0x%x type=0x%x "
@@ -4286,14 +4066,14 @@ void mglTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset,
             ERROR_RETURN(GL_INVALID_ENUM);
     }
 
-    {
+    if (diagnostics) {
         GLuint active_unit = STATE(active_texture);
         GLuint tex_index = textureIndexFromTarget(ctx, target);
         Texture *bound_tex = NULL;
         if (tex_index < _MAX_TEXTURE_TYPES) {
             bound_tex = STATE(texture_units[active_unit].textures[tex_index]);
         }
-        if (mglTraceLogIsEnabled() && bound_tex) {
+        if (bound_tex) {
             trace_call = true;
         }
 
@@ -4323,7 +4103,7 @@ void mglTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset,
     
     updated_ok = texSubImage2D(ctx, tex, face, level, xoffset, yoffset, width, height, format, type, pixels);
 
-    if (trace_call || !updated_ok) {
+    if (trace_call) {
         fprintf(stderr,
                 "MGL TRACE mglTexSubImage2D.exit call=%" PRIu64 " tex=%u face=%u level=%d ok=%d elapsed=%.3fms\n",
                 call_id,
