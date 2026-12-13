@@ -43,7 +43,7 @@
     id<MTLLibrary> library = nil;
     id<MTLFunction> function = nil;
     if (source) {
-        library = [self compileShader:source];
+        library = [self compileShader:source stage:_FRAGMENT_SHADER];
         if (library) {
             NSString *entryName = [NSString stringWithUTF8String:stage->entry_point];
             function = [self newFunctionFromLibrary:library entryName:entryName

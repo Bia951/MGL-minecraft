@@ -167,7 +167,7 @@ void mglEnableIndirectCommandBuffersForPipeline(MTLRenderPipelineDescriptor *pip
 - (id<MTLTexture>)createMTLTextureFromGLTexture:(Texture *)tex;
 - (id<MTLTexture>)createFallbackMTLTexture:(Texture *)tex;
 - (id<MTLSamplerState>)createMTLSamplerForTexParam:(TextureParameter *)tex_param target:(GLuint)target;
-- (id<MTLLibrary>)compileShader:(const char *)str;
+- (id<MTLLibrary>)compileShader:(const char *)source stage:(int)stage;
 - (id<MTLFunction>)newFunctionFromLibrary:(id<MTLLibrary>)library
                                 entryName:(NSString *)entryName
                                    source:(const char *)source

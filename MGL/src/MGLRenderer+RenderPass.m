@@ -1159,18 +1159,8 @@ static void mglCleanupProgramResolveScope(MGLProgramResolveScopeGuard *guard)
                         fclose(dfp);
                     }
                 }
-                library = [self compileShader: compileMSL];
+                library = [self compileShader:compileMSL stage:i];
                 if (!library) {
-                    const char *stageName = "shader";
-                    switch (i) {
-                        case _VERTEX_SHADER: stageName = "vertex"; break;
-                        case _TESS_CONTROL_SHADER: stageName = "tess-control"; break;
-                        case _TESS_EVALUATION_SHADER: stageName = "tess-evaluation"; break;
-                        case _GEOMETRY_SHADER: stageName = "geometry"; break;
-                        case _FRAGMENT_SHADER: stageName = "fragment"; break;
-                        case _COMPUTE_SHADER: stageName = "compute"; break;
-                    }
-                    NSLog(@"MGL ERROR: Failed to compile %s shader, skipping render", stageName);
                     ptr->spirv[i].mtl_library = NULL;
                     ptr->spirv[i].mtl_function = NULL;
                     return false;  // Signal shader compilation failure

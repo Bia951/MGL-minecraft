@@ -7027,28 +7027,17 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     return mglCompileMSL(_device, _mtl4Compiler, source, options, label, error);
 }
 
-- (id<MTLLibrary>) compileShader: (const char *) str
+- (id<MTLLibrary>)compileShader:(const char *)source stage:(int)stage
 {
-    id<MTLLibrary> library;
-    __autoreleasing NSError *error = nil;
-    BOOL sourceHasUnsupportedGeometryEmission =
-        str && (strstr(str, "EmitVertex") || strstr(str, "EndPrimitive"));
-
-    library = [self newMetalLibraryWithSource:[NSString stringWithUTF8String: str]
-                                      options:nil
-                                        label:@"MGL program shader"
-                                        error:&error];
-    if(!library) {
-        if (sourceHasUnsupportedGeometryEmission) {
-            NSLog(@"MGL WARNING: Skipped unsupported geometry-shader MSL compile: %@",
-                  error.localizedDescription ?: error);
-            return nil;
-        }
-        NSLog(@"MGL ERROR: Failed to compile shader: %@ ", [error localizedDescription] );
-        // Return nil instead of asserting - caller must handle this gracefully
-        return nil;
+    NSError *error = nil;
+    id<MTLLibrary> library = [self newMetalLibraryWithSource:[NSString stringWithUTF8String:source]
+                                                    options:nil
+                                                      label:@"MGL program shader"
+                                                      error:&error];
+    if (!library) {
+        NSLog(@"MGL ERROR: Failed to compile %s shader: %@", mglShaderStageName(stage),
+              error.localizedDescription ?: error);
     }
-
     return library;
 }
 
