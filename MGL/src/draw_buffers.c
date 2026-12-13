@@ -1456,26 +1456,22 @@ static void mglDrawDispatch(GLMContext ctx, const MGLDrawCommand *cmd)
         return;
     }
 
-    /* S14: deferred path — record command for batch replay */
-    if (ctx->draw_defer_enabled) {
+    if (mglTraceLogIsEnabled()) {
         mglTraceLogExternal("DRAW_DISPATCH_FRONTEND type=%u mode=0x%x first=%d count=%d "
-                            "inst=%d bv=%d bi=%u program=%u defer=1",
+                            "inst=%d bv=%d bi=%u program=%u defer=%d",
                             (unsigned)cmd->type, (unsigned)cmd->mode, (int)cmd->first,
                             (int)cmd->count, (int)cmd->instanceCount, (int)cmd->baseVertex,
                             (unsigned)cmd->baseInstance,
-                            (unsigned)mglTraceDrawProgram(ctx));
+                            (unsigned)mglTraceDrawProgram(ctx), ctx->draw_defer_enabled ? 1 : 0);
+    }
+
+    /* S14: deferred path — record command for batch replay */
+    if (ctx->draw_defer_enabled) {
         mglRecordDrawCommand(ctx, cmd);
         return;
     }
 
     /* S15: immediate path — dispatch to Metal bridge */
-    mglTraceLogExternal("DRAW_DISPATCH_FRONTEND type=%u mode=0x%x first=%d count=%d "
-                        "inst=%d bv=%d bi=%u program=%u defer=0",
-                        (unsigned)cmd->type, (unsigned)cmd->mode, (int)cmd->first,
-                        (int)cmd->count, (int)cmd->instanceCount, (int)cmd->baseVertex,
-                        (unsigned)cmd->baseInstance,
-                        (unsigned)mglTraceDrawProgram(ctx));
-
     switch (cmd->type) {
         case MGL_CMD_DRAW_ARRAYS:
             ctx->mtl_funcs.mtlDrawArrays(ctx, cmd->mode, cmd->first, cmd->count);
