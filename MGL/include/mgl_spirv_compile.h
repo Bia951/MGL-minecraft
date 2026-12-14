@@ -121,7 +121,6 @@ GLboolean mglFindMSLIdentifierBefore(const char *start,
                                      const char *pos,
                                      char *out,
                                      size_t out_size);
-size_t count_substr(const char *str, const char *needle);
 int mglMSLDoubleReplacementLength(const char *token);
 const char *mglFindMSLEntryParameterOpen(const char *msl);
 const char *mglFindMSLEntryParameterClose(const char *msl);
@@ -140,9 +139,6 @@ void mglEnsurePatchId3Param(char **msl_ptr);
 void mglFixMSLTessCullDistanceOutputs(char **msl_ptr);
 void mglFixMSLTesAsComputeKernel(Program *program, char **msl_ptr);
 void mglInjectMSLAtomicCounterArguments(Program *program, int stage, char **msl_ptr);
-void mglFixMSLPlainStructPointerArrayAccess(Program *program,
-                                            int stage,
-                                            char **msl);
 void mglLowerMSLDoubleTypesToFloat(char **pstr);
 GLboolean mglBuildMSLResourceNameVariant(const char *name,
                                          unsigned variant,

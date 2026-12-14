@@ -236,6 +236,30 @@ static void checkInjectedParams(void)
     free(p);
 }
 
+static void checkStructArrayAccess(void)
+{
+    Program *p = calloc(1, sizeof(*p));
+    assert(p);
+    MSLPatchContext ctx = {p, _VERTEX_SHADER};
+    SpirvUBOMember member = {0};
+    char name[160];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    SpirvResource res = {.name = name, .gl_array_size = 66, .ubo_members = &member};
+    p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT] =
+        (SpirvResourceList){.list = &res, .count = 1};
+    char *source, *expected;
+    const char *pattern = "void f(){ constant S* %s[] = {}; %s[65]%sx; prefix%s[0].x; obj.%s[1].x; "
+                          "%s[66].x; /* %s[0].x */ } void g(){ %s[0].x; }";
+    assert(asprintf(&source, pattern, name, name, ".", name, name, name, name, name) > 0);
+    assert(asprintf(&expected, pattern, name, name, "->", name, name, name, name, name) > 0);
+    assert(mglPatchFixPlainStructPointerArray(&ctx, &source));
+    assert(!strcmp(source, expected));
+    free(source);
+    free(expected);
+    free(p);
+}
+
 static void checkReflection(GLMContext ctx)
 {
     GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER);
@@ -341,6 +365,7 @@ int main(void)
         checkBindings(ctx);
         checkBlockBindings();
         checkInjectedParams();
+        checkStructArrayAccess();
         checkReflection(ctx);
         checkStrideRepair(ctx);
         assert(glGetError() == GL_NO_ERROR);

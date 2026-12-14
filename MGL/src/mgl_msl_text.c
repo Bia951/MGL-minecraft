@@ -16,6 +16,7 @@
 
 #include "mgl_spirv_compile.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,15 +222,92 @@ GLboolean mglInsertStringAt(char **pstr, const char *position, const char *inser
     return GL_TRUE;
 }
 
-size_t count_substr(const char *str, const char *needle)
+// Only a generated pointer declaration (*name[]) needs this Metal workaround.
+// A packed uniform or a field with the same spelling still uses ordinary dots.
+static GLboolean patchStructArray(char **msl, const SpirvResource *resource)
 {
-    if (!str || !needle || !*needle) return 0;
-    size_t count = 0, length = strlen(needle);
-    while ((str = strstr(str, needle)) != NULL) {
-        count++;
-        str += length;
+    const char *src = *msl;
+    size_t size = strlen(src), length = strlen(resource->name);
+    const char *end = src + size, *p = src, *copy = src;
+    char *out = NULL, *dst = NULL;
+    unsigned depth = 0, declarationDepth = UINT_MAX;
+    char previous = 0;
+    while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
+        if (*p == '"') {
+            ++p;
+            while (p < end && *p != '"') {
+                if (*p == '\\' && p + 1 < end) ++p;
+                ++p;
+            }
+            if (p < end) ++p;
+            previous = 0;
+            continue;
+        }
+        if (!mglMSLIdentifierChar(*p)) {
+            if (*p == '{') ++depth;
+            if (*p == '}' && depth) {
+                if (depth == declarationDepth) declarationDepth = UINT_MAX;
+                --depth;
+            }
+            if (p[0] == '-' && p[1] == '>') {
+                previous = '.';
+                p += 2;
+            } else {
+                previous = *p++;
+            }
+            continue;
+        }
+        const char *word = p++;
+        while (mglMSLIdentifierChar(*p)) ++p;
+        size_t n = (size_t)(p - word);
+        char before = previous;
+        previous = 0;
+        if (n != length || memcmp(word, resource->name, n) || *p != '[') continue;
+        if (before == '*' && p[1] == ']') declarationDepth = depth;
+        if (declarationDepth == UINT_MAX || before == '.' || !isdigit((unsigned char)p[1])) continue;
+
+        // Only rewrite literal indices within the reflected array extent.
+        char *tail;
+        unsigned long index = strtoul(p + 1, &tail, 10);
+        if (index >= (unsigned long)resource->gl_array_size) continue;
+        if (*tail == 'u' || *tail == 'U') tail++;
+        if (tail[0] != ']' || tail[1] != '.') continue;
+
+        if (!out) {
+            // Every non-overlapping "a[0]." adds one byte at most.
+            if (size > SIZE_MAX - size / 5 - 1) return GL_FALSE;
+            dst = out = malloc(size + size / 5 + 1);
+            if (!out) return GL_FALSE;
+        }
+        size_t bytes = (size_t)(tail + 1 - copy);
+        memcpy(dst, copy, bytes);
+        dst += bytes;
+        *dst++ = '-';
+        *dst++ = '>';
+        copy = p = tail + 2;
+        previous = '.';
     }
-    return count;
+    if (out) {
+        strcpy(dst, copy);
+        free(*msl);
+        *msl = out;
+    }
+    return GL_TRUE;
+}
+
+GLboolean mglPatchFixPlainStructPointerArray(MSLPatchContext *ctx, char **msl)
+{
+    if (!ctx || !ctx->program || ctx->stage < 0 || ctx->stage >= _MAX_SHADER_TYPES ||
+        !msl || !*msl) return GL_FALSE;
+    const SpirvResourceList *resources =
+        &ctx->program->spirv_resources_list[ctx->stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
+    for (GLuint i = 0; resources->list && i < resources->count; i++) {
+        const SpirvResource *res = &resources->list[i];
+        if (!res->name || !*res->name || !res->ubo_members || res->gl_array_size <= 1) continue;
+        if (!strstr(*msl, "[]")) break;
+        if (!patchStructArray(msl, res)) return GL_FALSE;
+    }
+    return GL_TRUE;
 }
 
 GLboolean mglPatchFixSamplerShadowing(MSLPatchContext *ctx, char **msl)

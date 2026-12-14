@@ -2442,53 +2442,6 @@ void mglInjectMSLAtomicCounterArguments(Program *program, int stage, char **msl_
     replace_all_substr(msl_ptr, "(thread atomic_uint*)&", "(device atomic_uint*)&");
 }
 
-void mglFixMSLPlainStructPointerArrayAccess(Program *program,
-                                                   int stage,
-                                                   char **msl)
-{
-    if (!program || stage < 0 || stage >= _MAX_SHADER_TYPES || !msl || !*msl) {
-        return;
-    }
-
-    SpirvResourceList *resources =
-        &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
-    size_t fix_count = 0;
-    for (GLuint i = 0; resources->list && i < resources->count; i++) {
-        SpirvResource *res = &resources->list[i];
-        if (!res->name || !res->ubo_members || res->gl_array_size <= 1) {
-            continue;
-        }
-
-        char pointer_array_decl[128];
-        snprintf(pointer_array_decl, sizeof(pointer_array_decl), "* %s[]", res->name);
-        if (!strstr(*msl, pointer_array_decl)) {
-            snprintf(pointer_array_decl, sizeof(pointer_array_decl), "*%s[]", res->name);
-            if (!strstr(*msl, pointer_array_decl)) {
-                continue;
-            }
-        }
-
-        for (GLint elem = 0; elem < res->gl_array_size && elem < 64; elem++) {
-            char from[64];
-            char to[64];
-            snprintf(from, sizeof(from), "%s[%d].", res->name, elem);
-            snprintf(to, sizeof(to), "%s[%d]->", res->name, elem);
-            size_t hits = count_substr(*msl, from);
-            if (hits > 0) {
-                replace_all_substr(msl, from, to);
-                fix_count += hits;
-            }
-        }
-    }
-
-    if (fix_count > 0) {
-        fprintf(stderr,
-                "MGL MSL PLAIN STRUCT PTR ARRAY FIX: program=%u stage=%d hits=%zu\n",
-                program->name,
-                stage,
-                fix_count);
-    }
-}
 int mglMSLDoubleReplacementLength(const char *token)
 {
     if (!token) {
@@ -3439,12 +3392,6 @@ GLboolean mglPatchFragCoordOriginFix(MSLPatchContext *ctx, char **msl_ptr)
 {
     if (ctx->stage == _FRAGMENT_SHADER)
         ctx->program->usesFragCoordParams = applyMSLFragCoordOriginFix(ctx->stage, msl_ptr);
-    return GL_TRUE;
-}
-
-GLboolean mglPatchFixPlainStructPointerArray(MSLPatchContext *ctx, char **msl_ptr)
-{
-    mglFixMSLPlainStructPointerArrayAccess(ctx->program, ctx->stage, msl_ptr);
     return GL_TRUE;
 }
 
