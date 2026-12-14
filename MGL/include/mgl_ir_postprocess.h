@@ -29,7 +29,7 @@
  *                                     Forces legacy string-level fallback for
  *                                     binding conflicts.
  *   MGL_ASSERT_NO_MSL_BINDING_REWRITE=1
- *                                     fail loudly if applyMSLResourceBindings
+ *                                     fail loudly if mglPatchApplyResourceBindings
  *                                     still needs string-level replacement
  *                                     after IR pre-mapping.
  *
@@ -89,7 +89,7 @@ GLboolean mglHasCullDistanceOutput(const Program *program);
  *
  * This is the single source of truth used by BOTH the IR pre-mapping path
  * (before spvc_compiler_compile) and the MSL string fallback
- * (applyMSLResourceBindings, after compile).  Keeping one predicate prevents
+ * (mglPatchApplyResourceBindings, after compile).  Keeping one predicate prevents
  * the two paths from drifting.
  *
  * Path detection:
@@ -111,7 +111,7 @@ GLboolean mglRunIRPostprocessPipeline(GLMContext ctx, Program *pptr, int stage,
                                        spvc_compiler compiler);
 
 /* Returns GL_TRUE if the MGL_ASSERT_NO_MSL_BINDING_REWRITE gate is active.
- * Used by applyMSLResourceBindings to fail loudly when string-level
+ * Used by mglPatchApplyResourceBindings to fail loudly when string-level
  * [[buffer(N)]] replacement is still required after IR pre-mapping. */
 GLboolean mglAssertNoMSLBindingRewriteEnabled(void);
 

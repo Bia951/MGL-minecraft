@@ -10,7 +10,7 @@
  * sizing).  A low vertex-stage slot is also reserved for fixed-function point
  * size emulation.  GL user buffer bindings (UBO/SSBO/atomic-counter) MUST NOT
  * land in the reserved range — `mglBufferSlotIsReservedForStage` is the
- * conflict-detection gate used by `applyMSLResourceBindings`.
+ * conflict-detection gate used by `mglPatchApplyResourceBindings`.
  *
  * IMPORTANT — cross-stage slot reuse:
  * Several slots are reused across disjoint pipeline stages (e.g. slot 28 is
@@ -24,7 +24,7 @@
  *      documented low slot if the feature must not collide with vertex attrs.
  *   2. Add an entry here with a doc comment + reuse notes.
  *   3. Update `mglBufferSlotIsReservedForStage` if the slot is stage-specific.
- *   4. Add a conflict check in `applyMSLResourceBindings` if user buffers could
+ *   4. Add a conflict check in `mglPatchApplyResourceBindings` if user buffers could
  *      collide.
  */
 
@@ -133,7 +133,7 @@ GLboolean mglBufferSlotIsReserved(GLuint slot);
  * tessellation (TCS and/or TES shader attached).  Slots 26-30 are reserved
  * by the TCS/TES compute dispatch path (TessFactor=26, PatchOutput=27,
  * PatchInfo=28, IndirectParams=29, TESGlIn=30).  Call this from
- * `applyMSLResourceBindings` when `pptr` has TCS/TES stages attached to
+ * `mglPatchApplyResourceBindings` when `pptr` has TCS/TES stages attached to
  * detect UBO/SSBO bindings that would silently collide with tessellation
  * reserved buffers. */
 GLboolean mglBufferSlotIsReservedForTessellation(GLuint slot);

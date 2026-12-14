@@ -27,6 +27,7 @@
  */
 
 #import "mgl_msl_compat.h"
+#include "mgl_spirv_compile.h"
 #import "mgl_sampler_compat.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -482,28 +483,6 @@ MGLTextureDataKind mglExpectedTextureDataKindFromMSL(const char *msl, GLuint bin
 
 /* === MSL named-argument lookup === */
 
-bool mglMSLArgumentIdentifierChar(char c)
-{
-    return c == '_' ||
-           (c >= '0' && c <= '9') ||
-           (c >= 'A' && c <= 'Z') ||
-           (c >= 'a' && c <= 'z');
-}
-
-static uint8_t mglMSLArgumentCacheKind(const char *attributeKind)
-{
-    if (strcmp(attributeKind, "buffer") == 0) {
-        return 1u;
-    }
-    if (strcmp(attributeKind, "texture") == 0) {
-        return 2u;
-    }
-    if (strcmp(attributeKind, "sampler") == 0) {
-        return 3u;
-    }
-    return 0u;
-}
-
 static bool mglMSLArgumentCacheLookup(Program *program,
                                       int stage,
                                       const char *name,
@@ -552,79 +531,19 @@ static void mglMSLArgumentCacheStore(Program *program,
         (uint8_t)((index + 1u) % MGL_MSL_NAMED_ARGUMENT_CACHE_CAPACITY);
 }
 
-bool mglStageMSLHasNamedArgument(Program *program,
-                                 int stage,
-                                 const char *name,
-                                 const char *attributeKind,
-                                 GLuint metalBinding)
+// A missing stage cannot prove a named resource stale. Binding-only queries
+// pass NULL and need positive evidence of an occupied slot.
+static bool hasArgument(Program *program, int stage, const char *name,
+                        MGLMSLBindingKind kind, GLuint slot)
 {
-    if (!program || !name || !attributeKind || stage < 0 || stage >= _MAX_SHADER_TYPES) {
-        return true;
-    }
-
-    uint8_t cacheKind = mglMSLArgumentCacheKind(attributeKind);
-    bool cachedResult = false;
-    if (mglMSLArgumentCacheLookup(program,
-                                  stage,
-                                  name,
-                                  cacheKind,
-                                  metalBinding,
-                                  &cachedResult)) {
-        return cachedResult;
-    }
-
+    if (!program || stage < 0 || stage >= _MAX_SHADER_TYPES) return name != NULL;
     const char *msl = program->spirv[stage].msl_str;
-    if (!msl || !*msl) {
-        return true;
-    }
-
-    char attribute[32];
-    snprintf(attribute, sizeof(attribute), "[[%s(%u)]]", attributeKind, (unsigned)metalBinding);
-
-    const char *cursor = msl;
-    size_t nameLen = strlen(name);
-    if (nameLen == 0) {
-        return true;
-    }
-
-    bool result = false;
-    while ((cursor = strstr(cursor, name)) != NULL) {
-        char before = (cursor == msl) ? '\0' : cursor[-1];
-        char after = cursor[nameLen];
-        if (mglMSLArgumentIdentifierChar(before) ||
-            mglMSLArgumentIdentifierChar(after)) {
-            cursor += nameLen;
-            continue;
-        }
-
-        const char *lineStart = cursor;
-        while (lineStart > msl && lineStart[-1] != '\n' && lineStart[-1] != '\r') {
-            lineStart--;
-        }
-
-        const char *lineEnd = cursor;
-        while (*lineEnd && *lineEnd != '\n' && *lineEnd != '\r') {
-            lineEnd++;
-        }
-
-        size_t lineLen = (size_t)(lineEnd - lineStart);
-        if (lineLen > 2048u) {
-            lineLen = 2048u;
-        }
-
-        char line[2049];
-        memcpy(line, lineStart, lineLen);
-        line[lineLen] = '\0';
-
-        if (strstr(line, attribute)) {
-            result = true;
-            break;
-        }
-
-        cursor += nameLen;
-    }
-
-    mglMSLArgumentCacheStore(program, stage, name, cacheKind, metalBinding, result);
+    if (!msl || !*msl) return name != NULL;
+    uint8_t key = (uint8_t)kind + 1; // zero marks an empty cache entry
+    bool result;
+    if (mglMSLArgumentCacheLookup(program, stage, name, key, slot, &result)) return result;
+    result = mglMSLHasBinding(msl, kind, slot, name);
+    mglMSLArgumentCacheStore(program, stage, name, key, slot, result);
     return result;
 }
 
@@ -633,7 +552,7 @@ bool mglStageMSLHasNamedBufferArgument(Program *program,
                                        const char *name,
                                        GLuint metalBinding)
 {
-    return mglStageMSLHasNamedArgument(program, stage, name, "buffer", metalBinding);
+    return !name || !*name || hasArgument(program, stage, name, MGL_MSL_BINDING_BUFFER, metalBinding);
 }
 
 bool mglStageMSLHasNamedTextureArgument(Program *program,
@@ -641,7 +560,7 @@ bool mglStageMSLHasNamedTextureArgument(Program *program,
                                         const char *name,
                                         GLuint metalBinding)
 {
-    return mglStageMSLHasNamedArgument(program, stage, name, "texture", metalBinding);
+    return !name || !*name || hasArgument(program, stage, name, MGL_MSL_BINDING_TEXTURE, metalBinding);
 }
 
 bool mglStageMSLHasNamedSamplerArgument(Program *program,
@@ -649,39 +568,7 @@ bool mglStageMSLHasNamedSamplerArgument(Program *program,
                                         const char *name,
                                         GLuint metalBinding)
 {
-    return mglStageMSLHasNamedArgument(program, stage, name, "sampler", metalBinding);
-}
-
-bool mglStageMSLHasArgumentAtBinding(Program *program,
-                                     int stage,
-                                     const char *attributeKind,
-                                     GLuint metalBinding)
-{
-    if (!program || !attributeKind || stage < 0 || stage >= _MAX_SHADER_TYPES) {
-        return false;
-    }
-
-    uint8_t cacheKind = mglMSLArgumentCacheKind(attributeKind);
-    bool cachedResult = false;
-    if (mglMSLArgumentCacheLookup(program,
-                                  stage,
-                                  NULL,
-                                  cacheKind,
-                                  metalBinding,
-                                  &cachedResult)) {
-        return cachedResult;
-    }
-
-    const char *msl = program->spirv[stage].msl_str;
-    if (!msl || !*msl) {
-        return false;
-    }
-
-    char attribute[32];
-    snprintf(attribute, sizeof(attribute), "[[%s(%u)]]", attributeKind, (unsigned)metalBinding);
-    bool result = strstr(msl, attribute) != NULL;
-    mglMSLArgumentCacheStore(program, stage, NULL, cacheKind, metalBinding, result);
-    return result;
+    return !name || !*name || hasArgument(program, stage, name, MGL_MSL_BINDING_SAMPLER, metalBinding);
 }
 
 /* === Private link-time binding plan === */
@@ -767,7 +654,19 @@ bool mglShouldSkipStageBufferResource(Program *program,
         return false;
     }
 
-    if (mglStageMSLHasArgumentAtBinding(program, stage, "buffer", resource->binding)) {
+    // SPIRV-Cross expands an array of struct pointers to name_0, name_1, ...
+    // Reflection keeps the base name. Check its first slot without caching a
+    // temporary name pointer in the program.
+    if (resource->gl_array_size > 1 && resource->ubo_members) {
+        char *first = NULL;
+        if (asprintf(&first, "%s_0", resource->name) < 0) return false;
+        bool present = mglMSLHasBinding(program->spirv[stage].msl_str, MGL_MSL_BINDING_BUFFER,
+                                        resource->binding, first);
+        free(first);
+        if (present) return false;
+    }
+
+    if (hasArgument(program, stage, NULL, MGL_MSL_BINDING_BUFFER, resource->binding)) {
         static uint64_t s_staleBufferResourceSkipLogs = 0;
         uint64_t hit = ++s_staleBufferResourceSkipLogs;
         if (kMGLMSLDiagnosticLogs &&

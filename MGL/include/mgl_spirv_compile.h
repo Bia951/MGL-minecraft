@@ -54,20 +54,6 @@ typedef enum MGLMSLBindingKind {
     MGL_MSL_BINDING_SAMPLER
 } MGLMSLBindingKind;
 
-typedef struct MGLMSLBindingEntry {
-    MGLMSLBindingKind kind;
-    GLuint index;
-    const char *segment;
-    size_t segment_len;
-} MGLMSLBindingEntry;
-
-#define MGL_MSL_BINDING_MAP_MAX 512u
-
-typedef struct MGLMSLBindingMap {
-    MGLMSLBindingEntry entries[MGL_MSL_BINDING_MAP_MAX];
-    size_t count;
-} MGLMSLBindingMap;
-
 typedef struct MGLMSLStructLayout {
     char name[128];
     size_t size;
@@ -86,29 +72,7 @@ GLuint mglProgramAttachedShaderCount(Program *program, GLuint stage);
 
 /* ---- Group B.1: MSL Binding Map Helpers ---- */
 
-GLboolean mglSegmentContainsIdentifier(const char *segment,
-                                       size_t segment_len,
-                                       const char *name);
-const char *mglPreviousMSLArgumentBoundary(const char *msl, const char *attribute);
-const char *mglNextMSLArgumentBoundary(const char *attribute);
-GLboolean mglParseMSLBindingAttribute(const char *attribute,
-                                      const char *prefix,
-                                      GLuint *index_out);
-void mglMSLBindingMapAdd(MGLMSLBindingMap *map,
-                         MGLMSLBindingKind kind,
-                         GLuint index,
-                         const char *segment_start,
-                         const char *segment_end);
-void mglBuildMSLBindingMap(const char *msl, MGLMSLBindingMap *map);
-GLboolean mglFindMSLResourceIndexInMap(const MGLMSLBindingMap *map,
-                                       MGLMSLBindingKind kind,
-                                       const char *name,
-                                       GLuint *index_out);
-GLint mglFindMSLResourceArraySizeInMap(const MGLMSLBindingMap *map,
-                                       MGLMSLBindingKind kind,
-                                       const char *name);
-GLboolean mglMSLBufferSlotConflicts(Program *pptr, int stage, GLuint slot);
-void applyMSLResourceBindings(Program *pptr, int stage, char **msl_ptr);
+bool mglMSLHasBinding(const char *msl, MGLMSLBindingKind kind, GLuint slot, const char *name);
 
 /* ---- Group B.2: MSL String Manipulation Utilities ---- */
 
@@ -122,7 +86,6 @@ GLboolean mglFindMSLIdentifierBefore(const char *start,
                                      char *out,
                                      size_t out_size);
 int mglMSLDoubleReplacementLength(const char *token);
-const char *mglFindMSLEntryParameterOpen(const char *msl);
 const char *mglFindMSLEntryParameterClose(const char *msl);
 
 /* ---- Group B.3: MSL Fix/Patch Functions ---- */

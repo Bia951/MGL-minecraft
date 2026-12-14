@@ -102,18 +102,7 @@ MGLTextureDataKind mglExpectedTextureDataKindFromMSL(const char *msl, GLuint bin
 
 /* === MSL named-argument lookup === */
 
-bool mglMSLArgumentIdentifierChar(char c);
-
-/* Returns true if the MSL source for `program`'s `stage` declares a
- * parameter named `name` with the attribute [[attributeKind(metalBinding)]].
- * Returns true (vacuously) if the MSL source is missing — callers treat
- * missing MSL as "do not skip". */
-bool mglStageMSLHasNamedArgument(Program *program,
-                                 int stage,
-                                 const char *name,
-                                 const char *attributeKind,
-                                 GLuint metalBinding);
-
+/* Missing stage source is insufficient evidence to skip a named resource. */
 bool mglStageMSLHasNamedBufferArgument(Program *program,
                                        int stage,
                                        const char *name,
@@ -128,13 +117,6 @@ bool mglStageMSLHasNamedSamplerArgument(Program *program,
                                         int stage,
                                         const char *name,
                                         GLuint metalBinding);
-
-/* Returns true if the MSL source for `program`'s `stage` declares any
- * parameter with the attribute [[attributeKind(metalBinding)]]. */
-bool mglStageMSLHasArgumentAtBinding(Program *program,
-                                     int stage,
-                                     const char *attributeKind,
-                                     GLuint metalBinding);
 
 /* === Stale resource skip gating === */
 

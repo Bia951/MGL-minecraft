@@ -214,6 +214,38 @@ static void checkBlockBindings(void)
     assert(!strcmp(small, "buffer Bare { int x; };"));
 }
 
+static void checkMSLBindings(void)
+{
+    Program *p = calloc(1, sizeof(*p));
+    assert(p);
+    MSLPatchContext ctx = {p, _VERTEX_SHADER};
+    SpirvResource buffers[] = {{.name = "first"}, {.name = "Scene"}};
+    SpirvResource tex = {.name = "layers"};
+    p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_UNIFORM_BUFFER] =
+        (SpirvResourceList){2, buffers};
+    p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE] =
+        (SpirvResourceList){1, &tex};
+    char *msl = NULL;
+    int len = asprintf(&msl,
+        "// kernel void fake(constant int& first [[buffer(6)]])\n"
+        "vertex V main0(constant int& first [[buffer(0)]], %2100s"
+        "constant Scene& scene [[buffer(15)]],\n"
+        "array<texture2d<uint, access::read>, 4> layers [[texture(7)]], "
+        "constant float& actual [[buffer(1), raster_order_group(0)]]) { return {}; }", "");
+    assert(len > 2048);
+    assert(mglPatchApplyResourceBindings(&ctx, &msl));
+    assert(buffers[0].binding == 0 && buffers[1].binding == 2);
+    assert(strstr(msl, "Scene& scene [[buffer(2)]]"));
+    assert(tex.binding == 7 && tex.gl_array_size == 4);
+    p->spirv[_VERTEX_SHADER].msl_str = msl;
+    assert(mglStageMSLHasNamedBufferArgument(p, _VERTEX_SHADER, "Scene", 2));
+    assert(!mglStageMSLHasNamedBufferArgument(p, _VERTEX_SHADER, "first", 2));
+    assert(!mglStageMSLHasNamedBufferArgument(p, _VERTEX_SHADER, "first", 6));
+    assert(mglStageMSLHasNamedTextureArgument(p, _VERTEX_SHADER, "layers", 7));
+    free(msl);
+    free(p);
+}
+
 static void checkInjectedParams(void)
 {
     Program *p = calloc(1, sizeof(*p));
@@ -376,6 +408,7 @@ int main(void)
         MGLsetCurrentContext(ctx);
         checkBindings(ctx);
         checkBlockBindings();
+        checkMSLBindings();
         checkInjectedParams();
         checkStructArrayAccess();
         checkReflection(ctx);

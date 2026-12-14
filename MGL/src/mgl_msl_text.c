@@ -28,34 +28,6 @@ static bool mglMSLIdentifierChar(char c)
            (c >= 'A' && c <= 'Z') ||
            (c >= 'a' && c <= 'z');
 }
-GLboolean mglSegmentContainsIdentifier(const char *segment,
-                                       size_t segment_len,
-                                       const char *name)
-{
-    if (!segment || !name) {
-        return GL_FALSE;
-    }
-
-    size_t name_len = strlen(name);
-    if (name_len == 0 || name_len > segment_len) {
-        return GL_FALSE;
-    }
-
-    const char *end = segment + segment_len;
-    for (const char *cursor = segment; cursor <= end - name_len; cursor++) {
-        if (memcmp(cursor, name, name_len) != 0) {
-            continue;
-        }
-
-        char before = (cursor == segment) ? '\0' : cursor[-1];
-        char after = (cursor + name_len == end) ? '\0' : cursor[name_len];
-        if (!mglMSLIdentifierChar(before) && !mglMSLIdentifierChar(after)) {
-            return GL_TRUE;
-        }
-    }
-
-    return GL_FALSE;
-}
 
 GLboolean mglFindMSLIdentifierBefore(const char *start,
                                      const char *pos,
