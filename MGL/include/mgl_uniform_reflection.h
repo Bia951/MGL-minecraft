@@ -34,6 +34,7 @@ extern "C" {
 
 #define MGL_ACTIVE_MAX_PATHS   512
 #define MGL_ACTIVE_MAX_DEPTH   32
+#define MGL_ACTIVE_ANY_INDEX   UINT32_MAX
 
 /* ---- Types moved from program.c ---- */
 
@@ -192,8 +193,6 @@ void mglCollectActivePaths(const unsigned int *spirv, size_t word_count,
                            MGLActivePathSet *out);
 GLboolean mglActivePathHasPrefix(const MGLActivePathSet *set,
                                  const GLuint *prefix, GLuint prefix_len);
-GLboolean mglActivePathExactMatch(const MGLActivePathSet *set,
-                                  const GLuint *path, GLuint path_len);
 GLboolean mglByteOffsetIsActive(GLuint offset,
                                 GLint array_stride,
                                 GLint array_size,

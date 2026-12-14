@@ -1284,8 +1284,8 @@ GLboolean mglAppendReflectedUBOMember(SpirvResource *ubo,
  */
 
 /* Resolve an OpAccessChain result back to its root variable ID, collecting
- * the full constant index path.  Returns the root variable ID, or 0 if the
- * chain could not be fully resolved (e.g. non-constant index). */
+ * index path. A dynamic array index activates the same member of every
+ * possible element, without making unrelated fields active. */
 GLuint mglSpvResolveAccessChainRoot(GLuint result_id,
                                            GLuint bound,
                                            const GLuint *const_values,
@@ -1308,13 +1308,11 @@ GLuint mglSpvResolveAccessChainRoot(GLuint result_id,
         /* prepend indices in reverse */
         for (GLint i = (GLint)num - 1; i >= 0 && path_len < MGL_ACTIVE_MAX_DEPTH; i--) {
             GLuint idx_id = ids[i];
-            if (idx_id > 0 && idx_id < bound && is_const[idx_id]) {
-                path[path_len++] = const_values[idx_id];
-            } else {
-                /* non-constant index — can't resolve, give up */
+            if (!idx_id || idx_id >= bound) {
                 *path_len_out = 0;
                 return 0;
             }
+            path[path_len++] = is_const[idx_id] ? const_values[idx_id] : MGL_ACTIVE_ANY_INDEX;
         }
         current = chain_base[current];
     }
@@ -1332,8 +1330,9 @@ void mglCollectActivePaths(const unsigned int *spirv, size_t word_count,
                                   GLuint var_id,
                                   MGLActivePathSet *out)
 {
+    if (!out) return;
     out->count = 0;
-    if (!spirv || word_count < 5 || !out) return;
+    if (!spirv || word_count < 5) return;
 
     GLuint bound = spirv[3];
     if (bound == 0 || bound > 0x00FFFFFFu) return; /* sanity */
@@ -1428,25 +1427,7 @@ GLboolean mglActivePathHasPrefix(const MGLActivePathSet *set,
         if (p->len < prefix_len) continue;
         GLboolean match = GL_TRUE;
         for (GLuint j = 0; j < prefix_len; j++) {
-            if (p->indices[j] != prefix[j]) { match = GL_FALSE; break; }
-        }
-        if (match) return GL_TRUE;
-    }
-    return GL_FALSE;
-}
-
-/* Check if any active path exactly matches the given path.
- * Used to decide whether to emit a leaf member. */
-GLboolean mglActivePathExactMatch(const MGLActivePathSet *set,
-                                         const GLuint *path, GLuint path_len)
-{
-    if (!set || set->count == 0 || path_len == 0) return GL_FALSE;
-    for (GLuint i = 0; i < set->count; i++) {
-        const MGLActivePath *p = &set->paths[i];
-        if (p->len != path_len) continue;
-        GLboolean match = GL_TRUE;
-        for (GLuint j = 0; j < path_len; j++) {
-            if (p->indices[j] != path[j]) { match = GL_FALSE; break; }
+            if (p->indices[j] != MGL_ACTIVE_ANY_INDEX && p->indices[j] != prefix[j]) { match = GL_FALSE; break; }
         }
         if (match) return GL_TRUE;
     }

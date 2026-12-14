@@ -228,8 +228,9 @@ static GLboolean patchStructArray(char **msl, const SpirvResource *resource)
 {
     const char *src = *msl;
     size_t size = strlen(src), length = strlen(resource->name);
-    const char *end = src + size, *p = src, *copy = src;
-    char *out = NULL, *dst = NULL;
+    const char *end = src + size, *p = src;
+    char *out = NULL;
+    size_t count = 0;
     unsigned depth = 0, declarationDepth = UINT_MAX;
     char previous = 0;
     while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
@@ -264,31 +265,49 @@ static GLboolean patchStructArray(char **msl, const SpirvResource *resource)
         previous = 0;
         if (n != length || memcmp(word, resource->name, n) || *p != '[') continue;
         if (before == '*' && p[1] == ']') declarationDepth = depth;
-        if (declarationDepth == UINT_MAX || before == '.' || !isdigit((unsigned char)p[1])) continue;
+        if (declarationDepth == UINT_MAX || before == '.' || p[1] == ']') continue;
 
-        // Only rewrite literal indices within the reflected array extent.
-        char *tail;
-        unsigned long index = strtoul(p + 1, &tail, 10);
-        if (index >= (unsigned long)resource->gl_array_size) continue;
-        if (*tail == 'u' || *tail == 'U') tail++;
-        if (tail[0] != ']' || tail[1] != '.') continue;
+        const char *indexStart = mglSkipGLSLSpaceAndComments(p + 1, end);
+        if (isdigit((unsigned char)*indexStart)) {
+            char *literalEnd;
+            unsigned long index = strtoul(indexStart, &literalEnd, 10);
+            if (*literalEnd == 'u' || *literalEnd == 'U') ++literalEnd;
+            if (*mglSkipGLSLSpaceAndComments(literalEnd, end) == ']' &&
+                index >= (unsigned long)resource->gl_array_size) continue;
+        }
+
+        size_t brackets = 1;
+        const char *tail = indexStart;
+        while ((tail = mglSkipGLSLSpaceAndComments(tail, end)) < end) {
+            if (*tail == '[') ++brackets;
+            if (*tail == ']' && --brackets == 0) break;
+            ++tail;
+        }
+        if (tail == end || tail[1] != '.') continue;
 
         if (!out) {
-            // Every non-overlapping "a[0]." adds one byte at most.
-            if (size > SIZE_MAX - size / 5 - 1) return GL_FALSE;
-            dst = out = malloc(size + size / 5 + 1);
+            // Each access consumes its own name, two brackets, and dot.
+            if (size > SIZE_MAX - size / 4 - 1) return GL_FALSE;
+            out = calloc(size + size / 4 + 1, 1);
             if (!out) return GL_FALSE;
         }
-        size_t bytes = (size_t)(tail + 1 - copy);
-        memcpy(dst, copy, bytes);
-        dst += bytes;
-        *dst++ = '-';
-        *dst++ = '>';
-        copy = p = tail + 2;
-        previous = '.';
+        // Record the dot without consuming the index, which can itself access
+        // this array. Each marked dot is associated with one opening bracket.
+        out[tail + 1 - src] = 1;
+        ++count;
     }
     if (out) {
-        strcpy(dst, copy);
+        // Copy backward so expanded text only overwrites marks already read.
+        char *dst = out + size + count;
+        *dst = '\0';
+        for (size_t i = size; i-- > 0;) {
+            if (out[i]) {
+                *--dst = '>';
+                *--dst = '-';
+            } else {
+                *--dst = src[i];
+            }
+        }
         free(*msl);
         *msl = out;
     }

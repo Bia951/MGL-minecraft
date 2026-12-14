@@ -285,7 +285,7 @@ static void checkReflection(GLMContext ctx)
         "#version 450 core\n// gl_VertexID gl_PrimitiveID\nlayout(location=1) in vec4 p;"
         "layout(location=6) uniform mat4 m[2]; layout(location=8) uniform vec4 d;"
         "struct S {mat2 rot; vec2 offset;}; layout(location=10) uniform S data[2];"
-        "void main(){gl_Position=m[0]*m[1]*p+d+vec4(data[1].rot*p.xy, data[0].offset);}"
+        "void main(){gl_Position=m[0]*m[1]*p+d+vec4(data[1].rot*p.xy, data[int(p.x) & 1].offset);}"
     };
     for (unsigned i = 0; i < 2; ++i) {
         glShaderSource(fs, 1, &frag[i], NULL);
@@ -298,6 +298,7 @@ static void checkReflection(GLMContext ctx)
         assert(ok);
         Program *p = searchHashTable(&STATE(program_table), program);
         assert(p && p->uses_vertex_id == (i == 0) && !p->uses_primitive_id);
+        if (i) assert(strstr(p->spirv[_VERTEX_SHADER].msl_str, "]->offset"));
         assert(p->vertexAttribUsageMask == (i ? 2u : 8u));
         assert(p->usesFragCoordParams == (i == 0));
         assert(p->pointSizeStageUsageMask == (1u << _VERTEX_SHADER));
@@ -313,6 +314,7 @@ static void checkReflection(GLMContext ctx)
     assert(glGetUniformLocation(program, "d") == 8);
     assert(glGetUniformLocation(program, "data[0].offset") == 11);
     assert(glGetUniformLocation(program, "data[1].rot") == 12);
+    assert(glGetUniformLocation(program, "data[1].offset") == 13);
     glDeleteProgram(program);
     glDeleteShader(vs);
     glDeleteShader(fs);
