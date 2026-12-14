@@ -233,6 +233,16 @@ static void checkInjectedParams(void)
     assert(mglPatchFragCoordOriginFix(&patch, &fs));
     assert(p->usesFragCoordParams && strstr(fs, "gl_FragCoord.y = _mglFragCoordParams.x"));
     free(fs);
+
+    patch.stage = _COMPUTE_SHADER;
+    SpirvResource counters[] = {{.name = "total"}, {.name = "counts", .gl_array_size = 3}};
+    p->spirv_resources_list[_COMPUTE_SHADER][SPVC_RESOURCE_TYPE_ATOMIC_COUNTER] =
+        (SpirvResourceList){2, counters};
+    p->spirv[_COMPUTE_SHADER].argument_buffer_set_mask = 1u << 1;
+    char *cs = strdup("kernel void f(constant int& x [[buffer(0)]]) {}");
+    assert(mglPatchInjectAtomicCounterArgs(&patch, &cs));
+    assert(strstr(cs, "device atomic_uint& total [[buffer(2)]], device atomic_uint* counts [[buffer(3)]]"));
+    free(cs);
     free(p);
 }
 

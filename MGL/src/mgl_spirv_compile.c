@@ -2357,89 +2357,64 @@ const char *mglFindMSLEntryParameterClose(const char *msl)
     }
     return NULL;
 }
-void mglInjectMSLAtomicCounterArguments(Program *program, int stage, char **msl_ptr)
+GLboolean mglPatchInjectAtomicCounterArgs(MSLPatchContext *ctx, char **msl)
 {
-    if (!program || !msl_ptr || !*msl_ptr ||
-        stage < 0 || stage >= _MAX_SHADER_TYPES) {
-        return;
+    if (!ctx || !ctx->program || !msl || !*msl ||
+        ctx->stage < 0 || ctx->stage >= _MAX_SHADER_TYPES) return GL_FALSE;
+    const SpirvResourceList *atomics =
+        &ctx->program->spirv_resources_list[ctx->stage][SPVC_RESOURCE_TYPE_ATOMIC_COUNTER];
+    if (!atomics->count) return GL_TRUE;
+
+    const char *open = mglFindMSLEntryParameterOpen(*msl);
+    const char *close = mglFindMSLEntryParameterClose(*msl);
+    if (!open || !close || !atomics->list) return GL_FALSE;
+    bool comma = mglSkipGLSLSpaceAndComments(open + 1, close) != close;
+    MGLMSLBindingMap map;
+    mglBuildMSLBindingMap(*msl, &map);
+    bool used[kMGLMaxMetalVertexBufferCount] = {0};
+    for (size_t i = 0; i < map.count; ++i) {
+        const MGLMSLBindingEntry *entry = &map.entries[i];
+        if (entry->kind == MGL_MSL_BINDING_BUFFER && entry->index < kMGLMaxMetalVertexBufferCount)
+            used[entry->index] = true;
     }
 
-    SpirvResourceList *atomics =
-        &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_ATOMIC_COUNTER];
-    if (!atomics->count) {
-        return;
-    }
-
-    MGLMSLBindingMap binding_map;
-    mglBuildMSLBindingMap(*msl_ptr, &binding_map);
-
-    GLboolean used_slots[MAX_BINDABLE_BUFFERS] = {0};
-    for (size_t i = 0; i < binding_map.count; i++) {
-        if (binding_map.entries[i].kind == MGL_MSL_BINDING_BUFFER &&
-            binding_map.entries[i].index < MAX_BINDABLE_BUFFERS) {
-            used_slots[binding_map.entries[i].index] = GL_TRUE;
-        }
-    }
-
-    GLuint next_slot = 0u;
-    for (GLuint i = 0; i < atomics->count; i++) {
-        SpirvResource *res = &atomics->list[i];
-        if (!res->name || res->name[0] == '\0') {
+    // The map borrows spans of *msl. Finish every lookup before replacing it.
+    char *args = NULL;
+    size_t size = 0;
+    FILE *stream = open_memstream(&args, &size);
+    if (!stream) return GL_FALSE;
+    GLuint slot = 0;
+    bool ok = true;
+    for (GLuint i = 0; i < atomics->count; ++i) {
+        const SpirvResource *res = &atomics->list[i];
+        GLuint existing;
+        if (!res->name || !*res->name ||
+            mglFindMSLResourceIndexInMap(&map, MGL_MSL_BINDING_BUFFER, res->name, &existing))
             continue;
-        }
 
-        GLuint existing_slot = 0u;
-        if (mglFindMSLResourceIndexInMap(&binding_map,
-                                         MGL_MSL_BINDING_BUFFER,
-                                         res->name,
-                                         &existing_slot)) {
-            continue;
-        }
-
-        while (next_slot < MAX_BINDABLE_BUFFERS && used_slots[next_slot]) {
-            next_slot++;
-        }
-        if (next_slot >= MAX_BINDABLE_BUFFERS) {
-            fprintf(stderr,
-                    "MGL WARNING: no Metal buffer slot available for atomic counter %s\n",
-                    res->name);
+        while (slot < kMGLMaxMetalVertexBufferCount &&
+               (used[slot] || mglBufferSlotConflictsForProgram(ctx->program, ctx->stage, slot)))
+            ++slot;
+        if (slot == kMGLMaxMetalVertexBufferCount) {
+            fprintf(stderr, "MGL: no Metal buffer slot for atomic counter %s\n", res->name);
+            ok = false;
             break;
         }
-
-        char injected_parameter[256];
-        /* If the entry function's parameter list is empty (the '(' is
-         * immediately followed by ')'), inject the first argument without a
-         * leading comma to avoid `func(, device ...)` syntax errors. */
-        const char *close = mglFindMSLEntryParameterClose(*msl_ptr);
-        GLboolean empty_param_list = (close && close > *msl_ptr && close[-1] == '(');
-        /* Use pointer (*) for array atomic counters so SPIRV-Cross's
-         * generated `&counters[index]` subscript compiles.  Single
-         * (non-array) counters use a reference (&) so `&counters` yields
-         * `device atomic_uint*` as SPIRV-Cross expects. */
-        GLboolean is_array = (res->gl_array_size > 1);
-        int written = snprintf(injected_parameter,
-                               sizeof(injected_parameter),
-                               "%sdevice atomic_uint%s %s [[buffer(%u)]]",
-                               empty_param_list ? "" : ", ",
-                               is_array ? "*" : "&",
-                               res->name,
-                               (unsigned)next_slot);
-        if (written <= 0 || (size_t)written >= sizeof(injected_parameter)) {
-            continue;
+        // Indexed counters require pointers. Scalars are passed by reference.
+        if (fprintf(stream, "%sdevice atomic_uint%c %s [[buffer(%u)]]",
+                    comma ? ", " : "", res->gl_array_size > 1 ? '*' : '&', res->name, slot) < 0) {
+            ok = false;
+            break;
         }
-
-        if (!close || !mglInsertStringAt(msl_ptr, close, injected_parameter)) {
-            fprintf(stderr,
-                    "MGL WARNING: failed to inject Metal atomic counter argument %s\n",
-                    res->name);
-            continue;
-        }
-
-        used_slots[next_slot] = GL_TRUE;
-        next_slot++;
+        ++slot;
+        comma = true;
     }
-
-    replace_all_substr(msl_ptr, "(thread atomic_uint*)&", "(device atomic_uint*)&");
+    if (fclose(stream) != 0) ok = false;
+    if (ok && size) ok = mglInsertStringAt(msl, close, args);
+    free(args);
+    if (!ok) return GL_FALSE;
+    replace_all_substr(msl, "(thread atomic_uint*)&", "(device atomic_uint*)&");
+    return GL_TRUE;
 }
 
 int mglMSLDoubleReplacementLength(const char *token)
@@ -3392,12 +3367,6 @@ GLboolean mglPatchFragCoordOriginFix(MSLPatchContext *ctx, char **msl_ptr)
 {
     if (ctx->stage == _FRAGMENT_SHADER)
         ctx->program->usesFragCoordParams = applyMSLFragCoordOriginFix(ctx->stage, msl_ptr);
-    return GL_TRUE;
-}
-
-GLboolean mglPatchInjectAtomicCounterArgs(MSLPatchContext *ctx, char **msl_ptr)
-{
-    mglInjectMSLAtomicCounterArguments(ctx->program, ctx->stage, msl_ptr);
     return GL_TRUE;
 }
 

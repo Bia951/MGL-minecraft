@@ -138,7 +138,6 @@ void mglFixMSLTcsStageIn(char **msl_ptr);
 void mglEnsurePatchId3Param(char **msl_ptr);
 void mglFixMSLTessCullDistanceOutputs(char **msl_ptr);
 void mglFixMSLTesAsComputeKernel(Program *program, char **msl_ptr);
-void mglInjectMSLAtomicCounterArguments(Program *program, int stage, char **msl_ptr);
 void mglLowerMSLDoubleTypesToFloat(char **pstr);
 GLboolean mglBuildMSLResourceNameVariant(const char *name,
                                          unsigned variant,
