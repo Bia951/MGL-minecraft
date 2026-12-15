@@ -222,6 +222,7 @@ GLenum mglProgramActiveAttribType(const SpirvResource *res);
 /* ---- Group A.6: Sampler Uniform Location Unification ---- */
 
 GLint mglSyntheticSamplerUniformLocation(int stage, int res_type, GLuint index);
+bool mglUniformHasExplicitBinding(const char *src, const char *name);
 GLint mglFindExplicitUniformLocation(const char *glsl_src, const char *resource_name);
 GLint mglSamplerUniformLocationFromReflection(GLuint reflected_location,
                                               int stage,

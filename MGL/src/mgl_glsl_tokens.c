@@ -1,5 +1,7 @@
 #include "mgl_spirv_compile.h"
 #include <ctype.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 const char *mglSkipGLSLSpaceAndComments(const char *p, const char *end)
@@ -51,6 +53,69 @@ GLboolean mglShaderSourceHasToken(const char *start, const char *end, const char
 bool mglHasGLSLIdentifier(const char *src, const char *name)
 {
     return src && mglShaderSourceHasToken(src, src + strlen(src), name);
+}
+
+// glslang can synthesize location and binding decorations. In particular,
+// an unqualified array and layout(binding=0) both reflect binding zero.
+static GLint uniformQualifier(const char *src, const char *name, const char *key)
+{
+    if (!src || !name || !strstr(src, key)) return -1;
+    size_t nameLen = strcspn(name, "["), keyLen = strlen(key);
+    const char *end = src + strlen(src), *p = src;
+    GLint value = -1;
+    bool uniform = false;
+    unsigned layoutDepth = 0;
+    while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
+        if (*p == '#') {
+            while (p < end && (*p != '\n' || p[-1] == '\\')) ++p;
+            continue;
+        }
+        const char *word;
+        size_t n;
+        if (!mglReadGLSLIdentifier(&p, end, &word, &n)) {
+            if (*p == ';' || *p == '{' || *p == '}') {
+                uniform = false;
+                layoutDepth = 0;
+                value = -1;
+            } else if (layoutDepth && *p == '(') ++layoutDepth;
+            else if (layoutDepth && *p == ')') --layoutDepth;
+            ++p;
+            continue;
+        }
+        if (layoutDepth) {
+            if (layoutDepth != 1 || n != keyLen || memcmp(word, key, n)) continue;
+            p = mglSkipGLSLSpaceAndComments(p, end);
+            if (p == end || *p != '=') continue;
+            p = mglSkipGLSLSpaceAndComments(p + 1, end);
+            // Only presence matters for binding. SPIR-V supplies its value.
+            if (!strcmp(key, "binding")) value = 0;
+            else if (p < end && isdigit((unsigned char)*p)) {
+                unsigned long loc = strtoul(p, NULL, 0);
+                if (loc <= INT_MAX) value = (GLint)loc;
+            }
+        } else if (n == 6 && !memcmp(word, "layout", 6)) {
+            p = mglSkipGLSLSpaceAndComments(p, end);
+            if (p < end && *p == '(') {
+                layoutDepth = 1;
+                ++p;
+            }
+        } else if (n == 7 && !memcmp(word, "uniform", 7)) {
+            uniform = true;
+        } else if (uniform && n == nameLen && !memcmp(word, name, n)) {
+            return value;
+        }
+    }
+    return -1;
+}
+
+GLint mglFindExplicitUniformLocation(const char *src, const char *name)
+{
+    return uniformQualifier(src, name, "location");
+}
+
+bool mglUniformHasExplicitBinding(const char *src, const char *name)
+{
+    return uniformQualifier(src, name, "binding") >= 0;
 }
 
 /* Reflection supplies the patch size and primitive. Only accelerate complete
