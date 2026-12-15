@@ -6394,7 +6394,10 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
         return NULL;
     }
 
-    GLuint textureUnit = [self textureUnitForSampledResource:sampledResource
+    // Array elements share the declared GL target, but each has its own unit.
+    SpirvResource *unitResource = sampledResource && sampledResource->binding == metalBinding
+        ? sampledResource : NULL;
+    GLuint textureUnit = [self textureUnitForSampledResource:unitResource
                                                 metalBinding:metalBinding
                                                        stage:stage];
     if (textureUnit >= TEXTURE_UNITS) {
@@ -6405,6 +6408,10 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     // Both sampler2D and sampler2DRect lower to Metal texture2d.
     if (sampledResource && sampledResource->has_image_type && sampledResource->image_dim == SpvDimRect)
         return mglTextureIfSamplingComplete(STATE(texture_units[textureUnit].textures[_TEXTURE_RECTANGLE]), sampler);
+    if (sampledResource && sampledResource->has_image_type && sampledResource->image_dim == SpvDim1D) {
+        int target = sampledResource->image_arrayed ? _TEXTURE_1D_ARRAY : _TEXTURE_1D;
+        return mglTextureIfSamplingComplete(STATE(texture_units[textureUnit].textures[target]), sampler);
+    }
     if (expectedType == 0) {
         return mglTextureIfSamplingComplete(STATE(active_textures[textureUnit]), sampler);
     }
@@ -6728,178 +6735,34 @@ static Texture *mglTextureIfSamplingComplete(Texture *tex, const Sampler *sample
     return -1;
 }
 
+static const SpirvResource *textureResource(GLMContext context, int stage, int type, int index)
+{
+    if (stage < 0 || stage >= _MAX_SHADER_TYPES || type < 0 || type >= _MAX_SPIRV_RES || index < 0)
+        return NULL;
+    Program *program = mglResolveProgramForStageFromState(context, stage);
+    if (!program) return NULL;
+    const SpirvResourceList *list = &program->spirv_resources_list[stage][type];
+    return list->list && (GLuint)index < list->count ? &list->list[index] : NULL;
+}
+
 - (MTLTextureType)getProgramDeclaredTextureType:(int)stage type:(int)type index:(int)index
 {
-    Program *ptr;
-
-    if (stage < 0 || stage >= _MAX_SHADER_TYPES) {
-        return 0;
-    }
-    if (type < 0 || type >= _MAX_SPIRV_RES) {
-        return 0;
-    }
-
-    ptr = mglResolveProgramForStageFromState(ctx, stage);
-    if (!ptr) {
-        return 0;
-    }
-    if (index < 0 || index >= (int)ptr->spirv_resources_list[stage][type].count) {
-        return 0;
-    }
-
-    SpirvResource *res = &ptr->spirv_resources_list[stage][type].list[index];
-    switch ((SpvDim)res->image_dim) {
-        case SpvDim1D:
-            return res->image_arrayed ? MTLTextureType1DArray : MTLTextureType1D;
-        case SpvDim2D:
-            if (res->image_multisampled) {
-                return res->image_arrayed ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
-            }
-            return res->image_arrayed ? MTLTextureType2DArray : MTLTextureType2D;
-        case SpvDim3D:
-            return MTLTextureType3D;
-        case SpvDimCube:
-            return res->image_arrayed ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
-        case SpvDimBuffer:
-            return MTLTextureTypeTextureBuffer;
-        default:
-            return 0;
-    }
+    return mglDeclaredTextureType(textureResource(ctx, stage, type, index));
 }
 
 - (MTLTextureType)getProgramExpectedTextureType:(int)stage type:(int)type index:(int)index
 {
-    Program *ptr;
-
-    if (stage < 0 || stage >= _MAX_SHADER_TYPES) {
-        return 0;
-    }
-    if (type < 0 || type >= _MAX_SPIRV_RES) {
-        return 0;
-    }
-
-    ptr = mglResolveProgramForStageFromState(ctx, stage);
-    if (!ptr) {
-        return 0;
-    }
-    if (index < 0 || index >= (int)ptr->spirv_resources_list[stage][type].count) {
-        return 0;
-    }
-
-    SpirvResource *res = &ptr->spirv_resources_list[stage][type].list[index];
-    if (res->msl_texture_expectation_cache_instance_id != ptr->msl_texture_cache_instance_id ||
-        res->msl_texture_expectation_cache_generation != ptr->msl_texture_cache_generation) {
-        res->msl_texture_expectation_cache_instance_id = ptr->msl_texture_cache_instance_id;
-        res->msl_texture_expectation_cache_generation = ptr->msl_texture_cache_generation;
-        res->msl_expected_texture_type_valid = 0;
-        res->msl_expected_texture_data_kind_valid = 0;
-    }
-
-    MTLTextureType spirvType = 0;
-    switch ((SpvDim)res->image_dim) {
-        case SpvDim1D:
-            spirvType = res->image_arrayed ? MTLTextureType1DArray : MTLTextureType1D;
-            break;
-        case SpvDim2D:
-            if (res->image_multisampled) {
-                spirvType = res->image_arrayed ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
-            } else {
-                spirvType = res->image_arrayed ? MTLTextureType2DArray : MTLTextureType2D;
-            }
-            break;
-        case SpvDim3D:
-            spirvType = MTLTextureType3D;
-            break;
-        case SpvDimCube:
-            spirvType = res->image_arrayed ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
-            break;
-        case SpvDimBuffer:
-            spirvType = MTLTextureTypeTextureBuffer;
-            break;
-        default:
-            spirvType = 0;
-            break;
-    }
-
-    MTLTextureType mslType;
-    if (mglResourceBindingPlanEnabled() && res->binding_plan_valid) {
-        mslType = (MTLTextureType)res->binding_plan_texture_type;
-    } else if (res->msl_expected_texture_type_valid) {
-        mslType = (MTLTextureType)res->msl_expected_texture_type;
-    } else {
-        mslType = mglExpectedTextureTypeFromMSL(ptr->spirv[stage].msl_str, res->binding);
-        res->msl_expected_texture_type = (uint32_t)mslType;
-        res->msl_expected_texture_type_valid = 1;
-
-        /* The override diagnostic describes the cached MSL expectation. Emit
-         * it only when that expectation is first computed for this generation. */
-        if (mslType != 0 && mslType != spirvType) {
-            static uint64_t s_mslTextureTypeOverrideCount = 0;
-            uint64_t hit = ++s_mslTextureTypeOverrideCount;
-            if (hit <= 32ull || (hit % 512ull) == 0ull) {
-                NSLog(@"MGL TEX EXPECT override from MSL stage=%d type=%d index=%d binding=%u name=%s spirvType=%lu mslType=%lu imageDim=%u hit=%llu",
-                      stage,
-                      type,
-                      index,
-                      (unsigned)res->binding,
-                      res->name ? res->name : "(null)",
-                      (unsigned long)spirvType,
-                      (unsigned long)mslType,
-                      (unsigned)res->image_dim,
-                      (unsigned long long)hit);
-            }
-        }
-    }
-
-    if (mslType != 0 && mslType != spirvType) {
-        return mslType;
-    }
-
-    return mslType ? mslType : spirvType;
+    const SpirvResource *res = textureResource(ctx, stage, type, index);
+    return res && res->binding_plan_valid ? (MTLTextureType)res->binding_plan_texture_type
+                                          : mglDeclaredTextureType(res);
 }
 
 - (MGLTextureDataKind)getProgramExpectedTextureDataKind:(int)stage type:(int)type index:(int)index
 {
-    if (stage < 0 || stage >= _MAX_SHADER_TYPES) {
-        return MGLTextureDataKindUnknown;
-    }
-    if (type < 0 || type >= _MAX_SPIRV_RES) {
-        return MGLTextureDataKindUnknown;
-    }
-
-    Program *ptr = mglResolveProgramForStageFromState(ctx, stage);
-    if (!ptr) {
-        return MGLTextureDataKindUnknown;
-    }
-    if (index < 0 || index >= (int)ptr->spirv_resources_list[stage][type].count) {
-        return MGLTextureDataKindUnknown;
-    }
-
-    SpirvResource *res = &ptr->spirv_resources_list[stage][type].list[index];
-    if (mglResourceBindingPlanEnabled() && res->binding_plan_valid) {
-        MGLTextureDataKind kind = (MGLTextureDataKind)res->binding_plan_texture_kind;
-        return kind != MGLTextureDataKindUnknown ? kind : MGLTextureDataKindFloat;
-    }
-
-    if (res->msl_texture_expectation_cache_instance_id != ptr->msl_texture_cache_instance_id ||
-        res->msl_texture_expectation_cache_generation != ptr->msl_texture_cache_generation) {
-        res->msl_texture_expectation_cache_instance_id = ptr->msl_texture_cache_instance_id;
-        res->msl_texture_expectation_cache_generation = ptr->msl_texture_cache_generation;
-        res->msl_expected_texture_type_valid = 0;
-        res->msl_expected_texture_data_kind_valid = 0;
-    }
-
-    if (res->msl_expected_texture_data_kind_valid) {
-        return (MGLTextureDataKind)res->msl_expected_texture_data_kind;
-    }
-
-    MGLTextureDataKind mslKind =
-        mglExpectedTextureDataKindFromMSL(ptr->spirv[stage].msl_str, res->binding);
-    MGLTextureDataKind resolvedKind =
-        mslKind != MGLTextureDataKindUnknown ? mslKind : MGLTextureDataKindFloat;
-    res->msl_expected_texture_data_kind = (uint32_t)resolvedKind;
-    res->msl_expected_texture_data_kind_valid = 1;
-    return resolvedKind;
+    const SpirvResource *res = textureResource(ctx, stage, type, index);
+    if (!res) return MGLTextureDataKindUnknown;
+    return res->binding_plan_valid ? (MGLTextureDataKind)res->binding_plan_texture_kind
+                                   : MGLTextureDataKindFloat;
 }
 
 - (NSUInteger)getProgramBindingRequiredSizeForStage:(int)stage clientBinding:(GLuint)clientBinding

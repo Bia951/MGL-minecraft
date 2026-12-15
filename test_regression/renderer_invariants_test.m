@@ -220,11 +220,14 @@ static void checkMSLBindings(void)
     assert(p);
     MSLPatchContext ctx = {p, _VERTEX_SHADER};
     SpirvResource buffers[] = {{.name = "first"}, {.name = "Scene"}};
-    SpirvResource tex = {.name = "layers"};
+    SpirvResource tex[] = {
+        {.name = "layers", .has_image_type = GL_TRUE, .image_dim = SpvDimBuffer},
+        {.name = "depthcubeLabel"}, {.name = "shadow"},
+    };
     p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_UNIFORM_BUFFER] =
         (SpirvResourceList){2, buffers};
     p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE] =
-        (SpirvResourceList){1, &tex};
+        (SpirvResourceList){3, tex};
     char *msl = NULL;
     int len = asprintf(&msl,
         "// kernel void fake(constant int& first [[buffer(6)]])\n"
@@ -234,17 +237,30 @@ static void checkMSLBindings(void)
         "vertex V main0(constant int& first [[buffer(0)]], %2100s"
         "constant Scene& scene [[buffer(15)]],\n"
         "array<texture2d<uint, access::read>, 4> layers [[texture(7)]], "
+        "texture3d< /* uint */ int, access::read> depthcubeLabel [[texture(11)]], "
+        "depth2d_ms_array<float> shadow [[texture(12)]], "
         "constant float& actual [[buffer(1), raster_order_group(0)]]) { return {}; }", "");
     assert(len > 2048);
     assert(mglPatchApplyResourceBindings(&ctx, &msl));
     assert(buffers[0].binding == 0 && buffers[1].binding == 2);
     assert(strstr(msl, "Scene& scene [[buffer(2)]]"));
-    assert(tex.binding == 7 && tex.gl_array_size == 4);
+    assert(tex[0].binding == 7 && tex[0].gl_array_size == 4);
     p->spirv[_VERTEX_SHADER].msl_str = msl;
     assert(mglStageMSLHasNamedBufferArgument(p, _VERTEX_SHADER, "Scene", 2));
     assert(!mglStageMSLHasNamedBufferArgument(p, _VERTEX_SHADER, "first", 2));
     assert(!mglStageMSLHasNamedBufferArgument(p, _VERTEX_SHADER, "first", 6));
     assert(mglStageMSLHasNamedTextureArgument(p, _VERTEX_SHADER, "layers", 7));
+    mglBuildResourceBindingPlan(p);
+    assert(mglDeclaredTextureType(&tex[0]) == MTLTextureTypeTextureBuffer);
+    assert(tex[0].binding_plan_texture_type == MTLTextureType2D);
+    assert(tex[0].binding_plan_texture_kind == MGLTextureDataKindUint);
+    assert(tex[1].binding_plan_texture_type == MTLTextureType3D);
+    assert(tex[1].binding_plan_texture_kind == MGLTextureDataKindSint);
+    assert(tex[2].binding_plan_texture_type == MTLTextureType2DMultisampleArray);
+    assert(tex[2].binding_plan_texture_kind == MGLTextureDataKindDepth);
+    p->spirv[_VERTEX_SHADER].msl_str = "vertex V main0(texture2d<float> layers [[texture(7)]]) {}";
+    mglBuildResourceBindingPlan(p);
+    assert(tex[0].binding_plan_texture_kind == MGLTextureDataKindFloat);
     free(msl);
     free(p);
 }

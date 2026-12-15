@@ -205,6 +205,22 @@ bool mglMSLHasBinding(const char *msl, MGLMSLBindingKind kind, GLuint slot, cons
     return false;
 }
 
+void mglMSLTextureTypeSpans(const char *msl, MGLMSLTypeSpan slots[TEXTURE_UNITS])
+{
+    memset(slots, 0, TEXTURE_UNITS * sizeof(*slots));
+    if (!msl) return;
+    const char *end = msl + strlen(msl);
+    const char *open = entryOpen(msl, end);
+    const char *close = parameterClose(open, end);
+    if (!close) return;
+    const char *cursor = open + 1;
+    Binding entry;
+    while (nextBinding(&cursor, close, &entry)) {
+        if (entry.kind == MGL_MSL_BINDING_TEXTURE && entry.type)
+            slots[entry.index] = (MGLMSLTypeSpan){entry.type, entry.name};
+    }
+}
+
 static bool buildMap(const char *msl, BindingMap *map)
 {
     map->count = 0;

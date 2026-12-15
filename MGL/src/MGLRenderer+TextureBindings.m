@@ -1498,6 +1498,7 @@ static void mglTraceSamplerResolution(const char *stage, GLuint program, GLuint 
             MTLTextureType expectedType = [self getProgramExpectedTextureType:arrayStage
                                                                          type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
                                                                         index:(int)resourceIndex];
+            MTLTextureType lookupType = mglDeclaredTextureType(resource);
             MGLTextureDataKind expectedKind = [self getProgramExpectedTextureDataKind:arrayStage
                                                                               type:SPVC_RESOURCE_TYPE_SAMPLED_IMAGE
                                                                              index:(int)resourceIndex];
@@ -1510,10 +1511,10 @@ static void mglTraceSamplerResolution(const char *stage, GLuint program, GLuint 
                 GLuint textureUnit = [self textureUnitForSampledResource:NULL
                                                              metalBinding:metalSlot
                                                                     stage:arrayStage];
-                Texture *arrayTexture = [self textureForSampledResource:NULL
+                Texture *arrayTexture = [self textureForSampledResource:resource
                                                             metalBinding:metalSlot
                                                                     stage:arrayStage
-                                                             expectedType:expectedType];
+                                                             expectedType:lookupType ?: expectedType];
                 id<MTLTexture> metalTexture = nil;
                 id<MTLSamplerState> metalSampler = defaultSampler;
                 if (arrayTexture && [self bindMTLTexture:arrayTexture]) {

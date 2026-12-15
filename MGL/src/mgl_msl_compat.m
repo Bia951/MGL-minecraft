@@ -372,113 +372,79 @@ NSUInteger mglComputeMSLOutputStructSize(const char *msl)
 
 /* === MSL texture type / data-kind inference === */
 
-MTLTextureType mglExpectedTextureTypeFromMSL(const char *msl, GLuint binding)
+MTLTextureType mglDeclaredTextureType(const SpirvResource *res)
 {
-    if (!msl) {
-        return 0;
-    }
-
-    char needle[32];
-    snprintf(needle, sizeof(needle), "[[texture(%u)]]", (unsigned)binding);
-
-    const char *cursor = msl;
-    while ((cursor = strstr(cursor, needle)) != NULL) {
-        const char *lineStart = cursor;
-        while (lineStart > msl && lineStart[-1] != '\n' && lineStart[-1] != '\r' && lineStart[-1] != ',') {
-            lineStart--;
-        }
-
-        size_t lineLen = (size_t)(cursor - lineStart);
-        if (lineLen > 1024u) {
-            lineLen = 1024u;
-        }
-
-        char line[1025];
-        memcpy(line, lineStart, lineLen);
-        line[lineLen] = '\0';
-
-        if (strstr(line, "texture_buffer")) {
-            return MTLTextureTypeTextureBuffer;
-        }
-        if (strstr(line, "texturecube_array") || strstr(line, "depthcube_array")) {
-            return MTLTextureTypeCubeArray;
-        }
-        if (strstr(line, "texturecube") || strstr(line, "depthcube")) {
-            return MTLTextureTypeCube;
-        }
-        if (strstr(line, "texture3d")) {
+    if (!res) return 0;
+    switch ((SpvDim)res->image_dim) {
+        case SpvDim1D:
+            return res->image_arrayed ? MTLTextureType1DArray : MTLTextureType1D;
+        case SpvDim2D:
+            if (res->image_multisampled) {
+                return res->image_arrayed ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+            }
+            return res->image_arrayed ? MTLTextureType2DArray : MTLTextureType2D;
+        case SpvDim3D:
             return MTLTextureType3D;
-        }
-        if (strstr(line, "texture2d_ms_array")) {
-            return MTLTextureType2DMultisampleArray;
-        }
-        if (strstr(line, "texture2d_ms")) {
-            return MTLTextureType2DMultisample;
-        }
-        if (strstr(line, "texture2d_array") || strstr(line, "depth2d_array")) {
-            return MTLTextureType2DArray;
-        }
-        if (strstr(line, "texture2d") || strstr(line, "depth2d")) {
-            return MTLTextureType2D;
-        }
-        if (strstr(line, "texture1d_array")) {
-            return MTLTextureType1DArray;
-        }
-        if (strstr(line, "texture1d")) {
-            return MTLTextureType1D;
-        }
-
-        cursor += strlen(needle);
+        case SpvDimCube:
+            return res->image_arrayed ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+        case SpvDimBuffer:
+            return MTLTextureTypeTextureBuffer;
+        default:
+            return 0;
     }
-
-    return 0;
 }
 
-MGLTextureDataKind mglExpectedTextureDataKindFromMSL(const char *msl, GLuint binding)
+// Metal 1D has value zero. Start with reflection and override only when
+// the entry parameter has a recognized image type, including inside array<>.
+static void planTexture(SpirvResource *res, MGLMSLTypeSpan span)
 {
-    if (!msl) {
-        return MGLTextureDataKindUnknown;
+    static const struct { const char *name; MTLTextureType type; } types[] = {
+        {"texture_buffer", MTLTextureTypeTextureBuffer},
+        {"texture1d", MTLTextureType1D}, {"texture1d_array", MTLTextureType1DArray},
+        {"texture2d", MTLTextureType2D}, {"texture2d_array", MTLTextureType2DArray},
+        {"texture2d_ms", MTLTextureType2DMultisample},
+        {"texture2d_ms_array", MTLTextureType2DMultisampleArray},
+        {"texture3d", MTLTextureType3D},
+        {"texturecube", MTLTextureTypeCube}, {"texturecube_array", MTLTextureTypeCubeArray},
+        {"depth2d", MTLTextureType2D}, {"depth2d_array", MTLTextureType2DArray},
+        {"depth2d_ms", MTLTextureType2DMultisample},
+        {"depth2d_ms_array", MTLTextureType2DMultisampleArray},
+        {"depthcube", MTLTextureTypeCube}, {"depthcube_array", MTLTextureTypeCubeArray},
+    };
+    res->binding_plan_texture_type = (GLuint)mglDeclaredTextureType(res);
+    res->binding_plan_texture_kind = MGLTextureDataKindFloat;
+    if (!span.begin) return;
+    const char *p = span.begin, *word;
+    size_t n;
+    while ((p = mglSkipGLSLSpaceAndComments(p, span.end)) < span.end) {
+        if (!mglReadGLSLIdentifier(&p, span.end, &word, &n)) {
+            ++p;
+            continue;
+        }
+        for (size_t i = 0; i < sizeof(types) / sizeof(*types); ++i) {
+            if (strlen(types[i].name) != n || memcmp(word, types[i].name, n)) continue;
+            res->binding_plan_texture_type = (GLuint)types[i].type;
+            if (!memcmp(word, "depth", 5)) {
+                res->binding_plan_texture_kind = MGLTextureDataKindDepth;
+                return;
+            }
+            p = mglSkipGLSLSpaceAndComments(p, span.end);
+            if (p == span.end || *p++ != '<' ||
+                !mglReadGLSLIdentifier(&p, span.end, &word, &n)) return;
+            if ((n == 3 && !memcmp(word, "int", 3)) || (n == 5 && !memcmp(word, "short", 5)) ||
+                (n == 4 && !memcmp(word, "char", 4)))
+                res->binding_plan_texture_kind = MGLTextureDataKindSint;
+            else if ((n == 4 && !memcmp(word, "uint", 4)) || (n == 6 && !memcmp(word, "ushort", 6)) ||
+                     (n == 5 && !memcmp(word, "uchar", 5)))
+                res->binding_plan_texture_kind = MGLTextureDataKindUint;
+            return;
+        }
+        if (n == sizeof("unknown_depth_texture_type") - 1 &&
+            !memcmp(word, "unknown_depth_texture_type", n)) {
+            res->binding_plan_texture_kind = MGLTextureDataKindDepth;
+            return;
+        }
     }
-
-    char needle[32];
-    snprintf(needle, sizeof(needle), "[[texture(%u)]]", (unsigned)binding);
-
-    const char *cursor = msl;
-    while ((cursor = strstr(cursor, needle)) != NULL) {
-        const char *lineStart = cursor;
-        while (lineStart > msl && lineStart[-1] != '\n' && lineStart[-1] != '\r' && lineStart[-1] != ',') {
-            lineStart--;
-        }
-
-        size_t lineLen = (size_t)(cursor - lineStart);
-        if (lineLen > 1024u) {
-            lineLen = 1024u;
-        }
-
-        char line[1025];
-        memcpy(line, lineStart, lineLen);
-        line[lineLen] = '\0';
-
-        if (strstr(line, "depth1d") ||
-            strstr(line, "depth2d") ||
-            strstr(line, "depthcube") ||
-            strstr(line, "unknown_depth_texture_type")) {
-            return MGLTextureDataKindDepth;
-        }
-        if (strstr(line, "<int") || strstr(line, "<short") || strstr(line, "<char")) {
-            return MGLTextureDataKindSint;
-        }
-        if (strstr(line, "<uint") || strstr(line, "<ushort") || strstr(line, "<uchar")) {
-            return MGLTextureDataKindUint;
-        }
-        if (strstr(line, "<float") || strstr(line, "<half")) {
-            return MGLTextureDataKindFloat;
-        }
-
-        cursor += strlen(needle);
-    }
-
-    return MGLTextureDataKindUnknown;
 }
 
 /* === MSL named-argument lookup === */
@@ -598,6 +564,8 @@ void mglBuildResourceBindingPlan(Program *program)
     if (!program) return;
     const bool extendedPlan = mglResourceBindingPlanEnabled();
     for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++) {
+        MGLMSLTypeSpan textures[TEXTURE_UNITS];
+        mglMSLTextureTypeSpans(program->spirv[stage].msl_str, textures);
         for (int type = 0; type < _MAX_SPIRV_RES; type++) {
             SpirvResourceList *list = &program->spirv_resources_list[stage][type];
             for (GLuint i = 0; list->list && i < list->count; i++) {
@@ -606,10 +574,18 @@ void mglBuildResourceBindingPlan(Program *program)
                 // The buffer check only depends on linked MSL and reflection.
                 // A draw can revisit more resources than the name cache holds.
                 res->binding_plan_skip_buffer = mglShouldSkipStageBufferResource(program, stage, type, res);
-                if (extendedPlan) {
+                if (extendedPlan)
                     res->binding_plan_skip_sampler = mglShouldSkipStageSamplerResource(program, stage, type, res);
-                    res->binding_plan_texture_type = (GLuint)mglExpectedTextureTypeFromMSL(program->spirv[stage].msl_str, res->binding);
-                    res->binding_plan_texture_kind = (GLuint)mglExpectedTextureDataKindFromMSL(program->spirv[stage].msl_str, res->binding);
+                if (res->has_image_type || type == SPVC_RESOURCE_TYPE_SAMPLED_IMAGE ||
+                    type == SPVC_RESOURCE_TYPE_STORAGE_IMAGE || type == SPVC_RESOURCE_TYPE_SEPARATE_IMAGE ||
+                    type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT) {
+                    planTexture(res, res->binding < TEXTURE_UNITS ? textures[res->binding] : (MGLMSLTypeSpan){0});
+                    if (res->has_image_type && res->binding_plan_texture_type != mglDeclaredTextureType(res) &&
+                        mglEnvFlagEnabled("MGL_DEBUG_RESOURCE_ABI")) {
+                        NSLog(@"MGL TEX EXPECT override from MSL stage=%d type=%d index=%u binding=%u name=%s spirvType=%lu mslType=%u",
+                              stage, type, i, res->binding, res->name ?: "(null)",
+                              (unsigned long)mglDeclaredTextureType(res), res->binding_plan_texture_type);
+                    }
                 }
                 res->binding_plan_valid = GL_TRUE;
             }

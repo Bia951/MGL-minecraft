@@ -91,14 +91,7 @@ NSUInteger mglComputeMSLOutputStructSize(const char *msl);
 
 /* === MSL texture type / data-kind inference === */
 
-/* Infer the Metal texture type (MTLTextureType2D/3D/Cube/...) declared at
- * the given [[texture(N)]] binding in the MSL source.  Returns 0 if not
- * found. */
-MTLTextureType mglExpectedTextureTypeFromMSL(const char *msl, GLuint binding);
-
-/* Infer the Metal texture data kind (float/sint/uint/depth) declared at
- * the given [[texture(N)]] binding in the MSL source. */
-MGLTextureDataKind mglExpectedTextureDataKindFromMSL(const char *msl, GLuint binding);
+MTLTextureType mglDeclaredTextureType(const SpirvResource *resource);
 
 /* === MSL named-argument lookup === */
 

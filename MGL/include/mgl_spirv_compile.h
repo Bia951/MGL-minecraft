@@ -74,6 +74,10 @@ GLuint mglProgramAttachedShaderCount(Program *program, GLuint stage);
 
 bool mglMSLHasBinding(const char *msl, MGLMSLBindingKind kind, GLuint slot, const char *name);
 
+// Borrowed from the final MSL. Each array occupies its base binding.
+typedef struct { const char *begin, *end; } MGLMSLTypeSpan;
+void mglMSLTextureTypeSpans(const char *msl, MGLMSLTypeSpan slots[TEXTURE_UNITS]);
+
 /* ---- Group B.2: MSL String Manipulation Utilities ---- */
 
 void replace_all_substr(char **pstr, const char *from, const char *to);
