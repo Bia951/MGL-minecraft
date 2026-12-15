@@ -3276,9 +3276,13 @@ static void mglVerifySampledCopyIfSelected(id<MTLDevice> device,
         uint64_t captureCall = s_captureDefaultBlit;
         [_currentCommandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status != MTLCommandBufferStatusCompleted) return;
-            NSString *path = [NSString stringWithFormat:@"/tmp/mgl-diagnostics/mgl-blit-source-%llu-%lux%lu.rgba",
-                              (unsigned long long)captureCall,
-                              (unsigned long)captureWidth, (unsigned long)captureHeight];
+            const char *captureDir = mglDiagnostics()->swapCaptureDirectory;
+            NSString *dir = captureDir ? [NSString stringWithUTF8String:captureDir] : nil;
+            if (!dir.length) dir = NSTemporaryDirectory();
+            NSString *path = [dir stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"mgl-blit-source-%llu-%lux%lu.rgba",
+                               (unsigned long long)captureCall,
+                               (unsigned long)captureWidth, (unsigned long)captureHeight]];
             FILE *file = fopen(path.fileSystemRepresentation, "wb");
             if (!file) return;
             const uint8_t *bytes = captureBuffer.contents;

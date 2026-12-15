@@ -8627,9 +8627,13 @@ static const SpirvResource *textureResource(GLMContext context, int stage, int t
             uint64_t capturedCall = swapCall;
             [_currentCommandBuffer addCompletedHandler:^(id<MTLCommandBuffer> commandBuffer) {
                 if (commandBuffer.status != MTLCommandBufferStatusCompleted) return;
-                NSString *path = [NSString stringWithFormat:@"/tmp/mgl-diagnostics/mgl-drawable-%llu-%lux%lu.bgra",
-                                  (unsigned long long)capturedCall,
-                                  (unsigned long)width, (unsigned long)height];
+                const char *captureDir = mglDiagnostics()->swapCaptureDirectory;
+                NSString *dir = captureDir ? [NSString stringWithUTF8String:captureDir] : nil;
+                if (!dir.length) dir = NSTemporaryDirectory();
+                NSString *path = [dir stringByAppendingPathComponent:
+                                  [NSString stringWithFormat:@"mgl-drawable-%llu-%lux%lu.bgra",
+                                   (unsigned long long)capturedCall,
+                                   (unsigned long)width, (unsigned long)height]];
                 FILE *file = fopen(path.fileSystemRepresentation, "wb");
                 if (!file) return;
                 const uint8_t *bytes = captureBuffer.contents;

@@ -37,6 +37,7 @@ const MGLDrawOptions *mglDrawOptions(void);
 typedef struct {
     BOOL captureFrames;
     uint64_t captureFrame;
+    const char *swapCaptureDirectory;
     const char *attachmentDirectory;
     BOOL traceEncoderFailure;
     BOOL debugStructPack;
