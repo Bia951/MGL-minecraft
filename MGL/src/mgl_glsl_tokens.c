@@ -55,6 +55,72 @@ bool mglHasGLSLIdentifier(const char *src, const char *name)
     return src && mglShaderSourceHasToken(src, src + strlen(src), name);
 }
 
+// The fallback only sees source declarations. SPIR-V decorations take
+// precedence for matrix order, but don't encode the block's packing name.
+static bool blockQualifier(const char *src, const char *block, const char *member)
+{
+    if (!src || !block || !*block || (member && !*member)) return false;
+    const char *end = src + strlen(src), *p = src;
+    size_t blockLength = strlen(block), memberLength = member ? strlen(member) : 0;
+    unsigned depth = 0;
+    bool storage = false, inside = false, value = false, inherited = false;
+    while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
+        if (*p == '#') {
+            while (p < end && (*p != '\n' || p[-1] == '\\')) ++p;
+            continue;
+        }
+        const char *word;
+        size_t n;
+        if (!mglReadGLSLIdentifier(&p, end, &word, &n)) {
+            if (*p == '}' && inside) return inherited;
+            if (*p == ';' || *p == '{' || *p == '}') {
+                storage = false;
+                value = inherited;
+                depth = 0;
+            } else if (depth && *p == '(') ++depth;
+            else if (depth && *p == ')') --depth;
+            ++p;
+            continue;
+        }
+        if (depth) {
+            if (depth != 1) continue;
+            if (member) {
+                if (n == 9 && !memcmp(word, "row_major", 9)) value = true;
+                if (n == 12 && !memcmp(word, "column_major", 12)) value = false;
+            } else {
+                if (n == 6 && !memcmp(word, "std140", 6)) value = true;
+                if (n == 6 && !memcmp(word, "std430", 6)) value = false;
+            }
+        } else if (n == 6 && !memcmp(word, "layout", 6)) {
+            p = mglSkipGLSLSpaceAndComments(p, end);
+            if (p < end && *p == '(') { ++p; depth = 1; }
+        } else if (inside) {
+            if (n == memberLength && !memcmp(word, member, n)) return value;
+        } else if ((n == 7 && !memcmp(word, "uniform", 7)) ||
+                   (n == 6 && !memcmp(word, "buffer", 6))) {
+            storage = true;
+        } else if (storage && n == blockLength && !memcmp(word, block, n)) {
+            p = mglSkipGLSLSpaceAndComments(p, end);
+            if (p == end || *p != '{') continue;
+            if (!member) return value;
+            inside = true;
+            inherited = value;
+            ++p;
+        }
+    }
+    return false;
+}
+
+GLboolean mglGLSLDeclaresRowMajorUBOMember(const char *src, const char *block, const char *member)
+{
+    return member && blockQualifier(src, block, member);
+}
+
+bool mglGLSLBlockUsesStd140(const char *src, const char *block)
+{
+    return blockQualifier(src, block, NULL);
+}
+
 // glslang can synthesize location and binding decorations. In particular,
 // an unqualified array and layout(binding=0) both reflect binding zero.
 static GLint uniformQualifier(const char *src, const char *name, const char *key)

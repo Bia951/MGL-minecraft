@@ -139,9 +139,6 @@ GLboolean mglMSLUniformTypeLayout(const char *trimmed,
                                   size_t *actual_align_out);
 GLboolean mglMSLNameInList(char names[][128], unsigned count, const char *name);
 GLboolean mglMSLAddName(char names[][128], unsigned *count, unsigned capacity, const char *name);
-GLboolean mglGLSLBlockDeclContainsToken(const char *glsl_src,
-                                        const char *block_name,
-                                        const char *token);
 GLboolean mglMSLTokenLooksStructLike(const char *token);
 MGLMSLStructDeps *mglMSLFindStructDeps(MGLMSLStructDeps *deps,
                                        unsigned count,

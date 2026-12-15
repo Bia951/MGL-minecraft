@@ -182,6 +182,16 @@ static void checkBindings(GLMContext ctx)
 
 static void checkBlockBindings(void)
 {
+    const char *layout =
+        "// layout(std140) buffer B { int ignored; };\n"
+        "layout(std430 /* std140 */) buffer B { int std140Value; };"
+        "layout(std140) layout(binding=1) readonly buffer C /* gap */ { int c; };"
+        "layout(row_major) uniform U { /* column_major */ mat4 a;"
+        "layout(column_major) mat4 b; mat4 c; };";
+    assert(!mglGLSLBlockUsesStd140(layout, "B") && mglGLSLBlockUsesStd140(layout, "C"));
+    assert(mglGLSLDeclaresRowMajorUBOMember(layout, "U", "a"));
+    assert(!mglGLSLDeclaresRowMajorUBOMember(layout, "U", "b"));
+    assert(mglGLSLDeclaresRowMajorUBOMember(layout, "U", "c"));
     char source[1024] =
         "// buffer Ignored { int x; };\n"
         "/* layout(std140) uniform Ignored { int y; }; */\n"

@@ -58,7 +58,7 @@ static inline size_t mglRoundUpSize(size_t value, size_t alignment)
 /* ---- Group A.1: String/GLSL Parsing Helpers ---- */
 
 const char *mglMemStr(const char *haystack, size_t haystack_len, const char *needle);
-GLboolean mglRangeContainsToken(const char *begin, const char *end, const char *token);
+bool mglGLSLBlockUsesStd140(const char *src, const char *block);
 GLboolean mglGLSLDeclaresRowMajorUBOMember(const char *glsl_src,
                                            const char *block_name,
                                            const char *member_name);

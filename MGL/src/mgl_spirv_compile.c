@@ -2083,46 +2083,6 @@ GLboolean mglMSLAddName(char names[][128], unsigned *count, unsigned capacity, c
     return GL_TRUE;
 }
 
-GLboolean mglGLSLBlockDeclContainsToken(const char *glsl_src,
-                                               const char *block_name,
-                                               const char *token)
-{
-    if (!glsl_src || !block_name || !*block_name || !token || !*token) {
-        return GL_FALSE;
-    }
-
-    size_t block_len = strlen(block_name);
-    const char *pos = glsl_src;
-    while ((pos = strstr(pos, block_name)) != NULL) {
-        const char *after_name = pos + block_len;
-        if ((pos > glsl_src && (isalnum((unsigned char)pos[-1]) || pos[-1] == '_')) ||
-            (isalnum((unsigned char)*after_name) || *after_name == '_')) {
-            pos = after_name;
-            continue;
-        }
-
-        const char *brace = after_name;
-        while (*brace && isspace((unsigned char)*brace)) {
-            brace++;
-        }
-        if (*brace != '{') {
-            pos = after_name;
-            continue;
-        }
-
-        const char *decl_begin = pos;
-        while (decl_begin > glsl_src && decl_begin[-1] != ';' && decl_begin[-1] != '}') {
-            decl_begin--;
-        }
-        if (mglRangeContainsToken(decl_begin, brace, token)) {
-            return GL_TRUE;
-        }
-        pos = after_name;
-    }
-
-    return GL_FALSE;
-}
-
 GLboolean mglMSLTokenLooksStructLike(const char *token)
 {
     if (!token || !*token ||
@@ -2342,7 +2302,7 @@ void applyMSLUniformBufferPacking(Program *pptr, int stage)
         &pptr->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_BUFFER];
     for (GLuint i = 0; i < ssbo_resources->count; i++) {
         const char *name = ssbo_resources->list[i].name;
-        if (mglGLSLBlockDeclContainsToken(glsl_src, name, "std140")) {
+        if (mglGLSLBlockUsesStd140(glsl_src, name)) {
             mglMSLAddName(patch_struct_names,
                           &patch_struct_count,
                           (unsigned)(sizeof(patch_struct_names) / sizeof(patch_struct_names[0])),
