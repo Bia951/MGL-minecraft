@@ -33,6 +33,7 @@
 #include "mgl_safety.h"
 #include "draw_command.h"
 #include "mgl_uniform_reflection.h"
+#include "mgl_sampler_compat.h"
 
 #pragma mark uniforms
 
@@ -997,7 +998,8 @@ static GLboolean mglMetalSamplerSlotSharedAcrossResources(Program *program, GLui
 
             for (GLuint i = 0; i < resources->count; i++) {
                 SpirvResource *res = &resources->list[i];
-                if (res->binding != metal_binding ||
+                GLuint count = res->gl_array_size > 1 ? (GLuint)res->gl_array_size : 1;
+                if (metal_binding < res->binding || metal_binding - res->binding >= count ||
                     !mglUniformResourceLooksSamplerLike(res, res_type)) {
                     continue;
                 }
@@ -1089,7 +1091,8 @@ static MGLSamplerUniformCacheEntry *mglSamplerUniformMatches(Program *program,
     return entry;
 }
 
-static GLboolean mglSetSamplerUniformUnit(GLMContext ctx, GLint location, GLint unit)
+static GLboolean mglSetSamplerUniformUnits(GLMContext ctx, GLint location, GLsizei count,
+                                            const GLint *units)
 {
     ctx = mglUniformResolveContext(ctx, __FUNCTION__);
     if (!ctx || location < 0) return GL_FALSE;
@@ -1098,36 +1101,47 @@ static GLboolean mglSetSamplerUniformUnit(GLMContext ctx, GLint location, GLint 
     MGLSamplerUniformCacheEntry *entry = mglSamplerUniformMatches(program, location);
     if (!entry) { ERROR_RETURN_VALUE(GL_OUT_OF_MEMORY, GL_TRUE); }
     if (!entry->match_count) return GL_FALSE;
-    if (unit < 0 || unit >= TEXTURE_UNITS) { ERROR_RETURN_VALUE(GL_INVALID_VALUE, GL_TRUE); }
-
-    GLboolean needsUpdate = GL_FALSE;
-    for (GLuint i = 0; i < entry->match_count; i++) {
-        MGLSamplerUniformMatch *match = &entry->matches[i];
-        SpirvResource *res = match->resource;
-        GLuint slot = res->binding + (GLuint)match->array_element;
-        if (match->array_element == 0 &&
-            (res->sampler_unit != unit || !res->sampler_unit_explicit)) needsUpdate = GL_TRUE;
-        if (slot < TEXTURE_UNITS) {
-            GLboolean shared = mglMetalSamplerSlotSharedAcrossResources(program, slot);
-            if (program->sampler_units_by_stage[match->stage][slot] != unit ||
-                !program->sampler_units_explicit_by_stage[match->stage][slot] ||
-                (!shared && (program->sampler_units[slot] != unit ||
-                             !program->sampler_units_explicit[slot]))) needsUpdate = GL_TRUE;
-        }
+    // Validate the complete write before flushing or changing any element.
+    GLsizei available = 0;
+    bool array = false;
+    for (GLuint i = 0; i < entry->match_count; ++i) {
+        const MGLSamplerUniformMatch *match = &entry->matches[i];
+        const SpirvResource *res = match->resource;
+        array |= res->is_array || res->gl_array_size > 1;
+        GLint remaining = (res->gl_array_size > 0 ? res->gl_array_size : 1) - match->array_element;
+        if (remaining > available) available = remaining;
     }
-    if (!needsUpdate) return GL_TRUE;
-    mglFlushPendingDraws(ctx);
+    if (count > 1 && !array) { ERROR_RETURN_VALUE(GL_INVALID_OPERATION, GL_TRUE); }
+    if (count > available) count = available;
+    for (GLsizei j = 0; j < count; ++j) {
+        if ((GLuint)units[j] >= TEXTURE_UNITS) { ERROR_RETURN_VALUE(GL_INVALID_VALUE, GL_TRUE); }
+    }
 
-    for (GLuint i = 0; i < entry->match_count; i++) {
-        MGLSamplerUniformMatch *match = &entry->matches[i];
+    bool changed = false;
+    for (GLuint i = 0; i < entry->match_count; ++i) {
+        const MGLSamplerUniformMatch *match = &entry->matches[i];
         SpirvResource *res = match->resource;
-        GLuint slot = res->binding + (GLuint)match->array_element;
-        if (match->array_element == 0) {
-            res->sampler_unit = unit;
-            res->sampler_unit_explicit = GL_TRUE;
-        }
-        if (slot < TEXTURE_UNITS) {
-            if (!mglMetalSamplerSlotSharedAcrossResources(program, slot)) {
+        GLint size = res->gl_array_size > 0 ? res->gl_array_size : 1;
+        for (GLsizei j = 0; j < count && j < size - match->array_element; ++j) {
+            GLuint element = (GLuint)(match->array_element + j);
+            GLuint slot = res->binding + element;
+            GLint unit = units[j];
+            bool valid = slot < TEXTURE_UNITS && slot >= res->binding;
+            bool shared = valid && mglMetalSamplerSlotSharedAcrossResources(program, slot);
+            bool changeBase = !element && (!res->sampler_unit_explicit || res->sampler_unit != unit);
+            bool changeStage = valid && (!program->sampler_units_explicit_by_stage[match->stage][slot] ||
+                                         program->sampler_units_by_stage[match->stage][slot] != unit);
+            bool changeGlobal = valid && !shared && (!program->sampler_units_explicit[slot] ||
+                                                     program->sampler_units[slot] != unit);
+            if (!changeBase && !changeStage && !changeGlobal) continue;
+            if (!changed) mglFlushPendingDraws(ctx);
+            changed = true;
+            if (!element) {
+                res->sampler_unit = unit;
+                res->sampler_unit_explicit = GL_TRUE;
+            }
+            if (!valid) continue;
+            if (!shared) {
                 program->sampler_units[slot] = unit;
                 program->sampler_units_explicit[slot] = GL_TRUE;
             }
@@ -1135,12 +1149,13 @@ static GLboolean mglSetSamplerUniformUnit(GLMContext ctx, GLint location, GLint 
             program->sampler_units_explicit_by_stage[match->stage][slot] = GL_TRUE;
         }
     }
+    if (!changed) return GL_TRUE;
     memset(program->sampler_texture_target_masks_valid, 0,
            sizeof(program->sampler_texture_target_masks_valid));
     if (mglTraceLogIsEnabled()) {
         MGLSamplerUniformMatch *first = &entry->matches[0];
         mglTraceLogExternal("SAMPLER_UNIFORM_SET program=%u location=%d unit=%d firstStage=%d firstBinding=%u firstName=%s resources=%u",
-            program->name, location, unit, first->stage, first->resource->binding,
+            program->name, location, units[0], first->stage, first->resource->binding,
             mglSafeCStringForLog(first->resource->name), entry->match_count);
     }
     ctx->state.dirty_bits |= DIRTY_TEX_BINDING | DIRTY_SAMPLER;
@@ -1492,19 +1507,8 @@ void mglGetUniformiv(GLMContext ctx, GLuint program, GLint location, GLint *para
         int stage = -1;
         SpirvResource *res =
             ptr ? mglFindSamplerUniformResource(ptr, location, &stage, &metal_binding) : NULL;
-        if (res && res->sampler_unit >= 0 && res->sampler_unit < TEXTURE_UNITS) {
-            GLint array_element = location - res->uniform_location;
-            *params = res->sampler_unit + (array_element > 0 ? array_element : 0);
-        } else if (ptr && metal_binding < TEXTURE_UNITS &&
-                   stage >= 0 && stage < _MAX_SHADER_TYPES &&
-                   ptr->sampler_units_by_stage[stage][metal_binding] >= 0) {
-            *params = ptr->sampler_units_by_stage[stage][metal_binding];
-        } else if (ptr && metal_binding < TEXTURE_UNITS &&
-                   ptr->sampler_units[metal_binding] >= 0) {
-            *params = ptr->sampler_units[metal_binding];
-        } else {
-            *params = 0;
-        }
+        *params = res ? mglResolveSamplerTextureUnit(ptr,
+            metal_binding == res->binding ? res : NULL, metal_binding, stage) : 0;
     }
 }
 
@@ -2276,7 +2280,7 @@ void mglUniform1fv(GLMContext ctx, GLint location, GLsizei count, const GLfloat 
 
 void mglUniform1i(GLMContext ctx, GLint location, GLint v0)
 {
-    if (mglSetSamplerUniformUnit(ctx, location, v0)) {
+    if (mglSetSamplerUniformUnits(ctx, location, 1, &v0)) {
         return;
     }
 
@@ -2285,8 +2289,10 @@ void mglUniform1i(GLMContext ctx, GLint location, GLint v0)
 
 void mglUniform1iv(GLMContext ctx, GLint location, GLsizei count, const GLint *value)
 {
-    if (count > 0 && value && mglPointerRangeIsReadable(value, sizeof(*value)) &&
-        mglSetSamplerUniformUnit(ctx, location, value[0])) {
+    ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
+    if (!count || location == -1) return;
+    if (value && mglPointerRangeIsReadable(value, (size_t)count * sizeof(*value)) &&
+        mglSetSamplerUniformUnits(ctx, location, count, value)) {
         return;
     }
 
@@ -2295,7 +2301,7 @@ void mglUniform1iv(GLMContext ctx, GLint location, GLsizei count, const GLint *v
 
 void mglUniform1ui(GLMContext ctx, GLint location, GLuint v0)
 {
-    if (v0 <= (GLuint)INT_MAX && mglSetSamplerUniformUnit(ctx, location, (GLint)v0)) {
+    if (v0 <= (GLuint)INT_MAX && mglSetSamplerUniformUnits(ctx, location, 1, (const GLint *)&v0)) {
         return;
     }
 
@@ -2304,9 +2310,10 @@ void mglUniform1ui(GLMContext ctx, GLint location, GLuint v0)
 
 void mglUniform1uiv(GLMContext ctx, GLint location, GLsizei count, const GLuint *value)
 {
-    if (count > 0 && value && mglPointerRangeIsReadable(value, sizeof(*value)) &&
-        value[0] <= (GLuint)INT_MAX &&
-        mglSetSamplerUniformUnit(ctx, location, (GLint)value[0])) {
+    ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
+    if (!count || location == -1) return;
+    if (value && mglPointerRangeIsReadable(value, (size_t)count * sizeof(*value)) &&
+        mglSetSamplerUniformUnits(ctx, location, count, (const GLint *)value)) {
         return;
     }
 

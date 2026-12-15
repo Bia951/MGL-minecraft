@@ -214,6 +214,65 @@ static int check_render_target_sampling(GLuint destinationFramebuffer, GLuint ve
     return failed;
 }
 
+static int check_sampler_array(GLuint vs)
+{
+    const GLuint fs = compile(GL_FRAGMENT_SHADER,
+        "#version 450 core\nlayout(binding=0) uniform sampler1DArray t[2];"
+        "uniform sampler1DArray extra;"
+        "layout(location=0) out vec4 colour;"
+        "void main(){vec2 uv=vec2(0.5,0); colour=vec4(textureLod(t[0],uv,0).r,"
+        "textureLod(t[1],uv,0).r,textureLod(extra,uv,0).r,1);}");
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) return 1;
+    glUseProgram(program);
+    GLint units[] = {3, 5};
+    GLint base = glGetUniformLocation(program, "t[0]");
+    GLint second = glGetUniformLocation(program, "t[1]");
+    GLint extra = glGetUniformLocation(program, "extra");
+    int failed = base < 0 || second != base + 1 || extra < 0 || extra == base || extra == second;
+    glUniform1iv(base, 2, units);
+    glUniform1i(extra, units[0]);
+    GLint value = -1;
+    glGetUniformiv(program, second, &value);
+    failed |= value != units[1];
+
+    // Leave a different 2D array active on each unit. Both GL targets
+    // lower to texture2d_array in Metal.
+    GLuint textures[4];
+    glGenTextures(4, textures);
+    for (int i = 0; i < 2; i++) {
+        glActiveTexture(GL_TEXTURE0 + units[i]);
+        GLubyte pixel[] = { (GLubyte)(41 + 11 * i), 0, 0, 255 };
+        glBindTexture(GL_TEXTURE_1D_ARRAY, textures[2*i]);
+        glTexParameteri(GL_TEXTURE_1D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_1D_ARRAY, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        pixel[0] = 180;
+        glBindTexture(GL_TEXTURE_2D_ARRAY, textures[2*i+1]);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    }
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    GLubyte result[4] = {0};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, result);
+    fprintf(stderr, "sampler array actual=%u,%u,%u expected=41,52,41\n", result[0], result[1], result[2]);
+    failed |= result[0] != 41 || result[1] != 52 || result[2] != 41;
+    glUseProgram(0);
+    glLinkProgram(program);
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    glGetUniformiv(program, glGetUniformLocation(program, "t[1]"), &value);
+    failed |= !linked || value != 1 || glGetError() != GL_NO_ERROR;
+    glActiveTexture(GL_TEXTURE0);
+    glDeleteTextures(4, textures);
+    glDeleteProgram(program);
+    glDeleteShader(fs);
+    return failed;
+}
+
 int main(void)
 {
     GLMContext ctx = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
@@ -265,6 +324,7 @@ int main(void)
     failed |= check_incomplete_sampling();
     failed |= check_rectangle_sampling(vs);
     failed |= check_render_target_sampling(fbo, vs);
+    failed |= check_sampler_array(vs);
     failed |= check_sparse_mip_framebuffer();
     glDeleteShader(vs);
     glUseProgram(0);

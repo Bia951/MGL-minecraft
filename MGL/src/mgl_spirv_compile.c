@@ -3330,6 +3330,8 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             ERROR_RETURN_VALUE(GL_OUT_OF_MEMORY, NULL);
         }
 
+        // Reserve consecutive synthetic uniform locations for all elements.
+        GLuint samplerLocationOffset = 0;
         for (i = 0; i < count; i++)
         {
             DEBUG_PRINT("res_type: %s ID: %u, BaseTypeID: %u, TypeID: %u, Name: %s ", res_name[res_type], list[i].id, list[i].base_type_id, list[i].type_id,
@@ -3468,10 +3470,13 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
                     ? mglSamplerUniformLocationFromReflection(ptr->spirv_resources_list[stage][res_type].list[i].location,
                                                               stage,
                                                               res_type,
-                                                              (GLuint)i,
+                                                              (GLuint)i + samplerLocationOffset,
                                                               ptr->shader_slots[stage] ? ptr->shader_slots[stage]->src : NULL,
                                                               list[i].name)
                     : -1;
+            const SpirvResource *reflected = &ptr->spirv_resources_list[stage][res_type].list[i];
+            if (reflected->uniform_location >= 0 && reflected->gl_array_size > 1)
+                samplerLocationOffset += (GLuint)reflected->gl_array_size - 1;
             ptr->spirv_resources_list[stage][res_type].list[i].sampler_unit = -1;
             ptr->spirv_resources_list[stage][res_type].list[i].sampler_unit_explicit = GL_FALSE;
             ptr->spirv_resources_list[stage][res_type].list[i].required_size = 0;

@@ -587,6 +587,16 @@ void mglBuildResourceBindingPlan(Program *program)
                               (unsigned long)mglDeclaredTextureType(res), res->binding_plan_texture_type);
                     }
                 }
+                // A layout binding initializes consecutive units. Without it
+                // all elements default to zero, regardless of the Metal slot.
+                if (type == SPVC_RESOURCE_TYPE_SAMPLED_IMAGE && res->gl_array_size > 1 &&
+                    res->binding < TEXTURE_UNITS && (GLuint)res->sampler_unit < TEXTURE_UNITS) {
+                    Shader *shader = program->shader_slots[stage];
+                    if (res->sampler_unit || (shader && mglUniformHasExplicitBinding(shader->src, res->name))) {
+                        for (GLuint j = 1; j < (GLuint)res->gl_array_size && j < TEXTURE_UNITS - res->binding; ++j)
+                            program->sampler_units_by_stage[stage][res->binding + j] = res->sampler_unit + (GLint)j;
+                    }
+                }
                 res->binding_plan_valid = GL_TRUE;
             }
         }

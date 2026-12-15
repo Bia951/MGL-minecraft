@@ -214,6 +214,14 @@ TransformFeedback *getTransformFeedback(GLMContext ctx, GLuint name)
     return ptr;
 }
 
+static void resetSamplerUnits(Program *program)
+{
+    memset(program->sampler_units, -1, sizeof(program->sampler_units));
+    memset(program->sampler_units_by_stage, -1, sizeof(program->sampler_units_by_stage));
+    memset(program->sampler_units_explicit, 0, sizeof(program->sampler_units_explicit));
+    memset(program->sampler_units_explicit_by_stage, 0, sizeof(program->sampler_units_explicit_by_stage));
+}
+
 Program *newProgram(GLMContext ctx, GLuint program)
 {
     Program *ptr;
@@ -233,15 +241,7 @@ Program *newProgram(GLMContext ctx, GLuint program)
         atomic_fetch_add_explicit(&mglNextMSLTextureCacheInstanceID,
                                   1u,
                                   memory_order_relaxed);
-    for (GLuint i = 0; i < TEXTURE_UNITS; i++) {
-        ptr->sampler_units[i] = -1;
-    }
-    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++) {
-        for (GLuint i = 0; i < TEXTURE_UNITS; i++) {
-            ptr->sampler_units_by_stage[stage][i] = -1;
-        }
-    }
-
+    resetSamplerUnits(ptr);
     return ptr;
 }
 
@@ -1162,6 +1162,7 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     pptr->dirty_bits |= DIRTY_PROGRAM;
 
     pptr->mslCacheValid = GL_TRUE;
+    resetSamplerUnits(pptr);
     mglBuildResourceBindingPlan(pptr);
 
     /* Only call mtlBindProgram if Metal functions are initialized */
