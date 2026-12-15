@@ -49,24 +49,33 @@ static const char *skipLiteral(const char *p, const char *end)
     return p < end ? p + 1 : end;
 }
 
-// SPIRV-Cross emits a single entry function per stage. Ignore keywords in
-// comments, strings and longer identifiers, including helper function names.
+// SPIRV-Cross emits a single top-level entry function per stage. A field,
+// helper parameter or macro body can also contain a stage keyword.
 static const char *entryOpen(const char *msl, const char *end)
 {
     const char *p = msl;
+    unsigned depth = 0;
     while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
+        if (*p == '#') {
+            while (p < end && (*p != '\n' || p[-1] == '\\')) ++p;
+            continue;
+        }
         if (*p == '"' || *p == '\'') {
             p = skipLiteral(p, end);
             continue;
         }
+        if (*p == '{' || *p == '(') ++depth;
+        if ((*p == '}' || *p == ')') && depth) --depth;
         const char *word;
         size_t n;
         if (!mglReadGLSLIdentifier(&p, end, &word, &n)) {
             ++p;
             continue;
         }
+        if (depth) continue;
         if ((n == 6 && (!memcmp(word, "kernel", 6) || !memcmp(word, "vertex", 6))) ||
             (n == 8 && !memcmp(word, "fragment", 8))) {
+            if (!mglReadGLSLIdentifier(&p, end, &word, &n)) continue;
             while ((p = mglSkipGLSLSpaceAndComments(p, end)) < end) {
                 if (*p == '(') return p;
                 if (*p == ';' || *p == '{') break;

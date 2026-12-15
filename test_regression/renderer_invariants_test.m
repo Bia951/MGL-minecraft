@@ -228,6 +228,9 @@ static void checkMSLBindings(void)
     char *msl = NULL;
     int len = asprintf(&msl,
         "// kernel void fake(constant int& first [[buffer(6)]])\n"
+        "#define STAGE kernel void fake2(int a)\n"
+        "struct Input { float3 vertex [[attribute(0)]]; };\n"
+        "float helper(float fragment) { return clamp(fragment, 0.0, 1.0); }\n"
         "vertex V main0(constant int& first [[buffer(0)]], %2100s"
         "constant Scene& scene [[buffer(15)]],\n"
         "array<texture2d<uint, access::read>, 4> layers [[texture(7)]], "
