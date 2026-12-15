@@ -36,7 +36,7 @@ static GLuint point_program(int writesSize)
     snprintf(source+used, sizeof(source)-used, "; }");
     GLuint vs = compile(GL_VERTEX_SHADER, source);
     GLuint fs = compile(GL_FRAGMENT_SHADER, "#version 450 core\n"
-        "layout(location=0) out vec4 color; void main() { color=vec4(1,0,0,1); }");
+        "layout(location=0) out vec4 color; void main() { color=vec4(1,gl_FragCoord.y/16.0,0,1); }");
     if (!vs || !fs) return 0;
     GLuint program = glCreateProgram();
     glAttachShader(program, vs);

@@ -96,6 +96,7 @@ char *mglNativeDepthMSL(GLMContext ctx, Program *program, uint64_t depth_mask, u
     const char *msl = NULL;
     CHECK(spvc_compiler_compile(compiler, &msl));
     if (!msl) goto done;
+    mglFinalizeBlockBindings(copy, stage, compiler);
     MSLPatchPipeline pipeline;
     char *owned = strdup(msl);
     if (!owned) goto done;
@@ -123,7 +124,9 @@ char *mglNativeDepthMSL(GLMContext ctx, Program *program, uint64_t depth_mask, u
     for (int type = 0; type < _MAX_SPIRV_RES; type++) {
         SpirvResourceList *list = &copy->spirv_resources_list[stage][type];
         for (GLuint i = 0; i < list->count; i++) {
-            if (list->list[i].binding != program->spirv_resources_list[stage][type].list[i].binding) goto done;
+            const SpirvResource *base = &program->spirv_resources_list[stage][type].list[i];
+            if (list->list[i].binding != base->binding ||
+                list->list[i].buffer_size_index != base->buffer_size_index) goto done;
         }
     }
     result = copy->spirv[stage].msl_str;

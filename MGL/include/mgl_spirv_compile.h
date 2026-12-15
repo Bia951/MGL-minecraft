@@ -194,6 +194,7 @@ bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_progra
 
 void error_callback(void *userdata, const char *error);
 void addShadersToProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_program);
+void mglFinalizeBlockBindings(Program *program, int stage, spvc_compiler compiler);
 char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage);
 /* Private fragment sampler variant; no GL reflection mutation. Caller frees. */
 char *mglNativeDepthMSL(GLMContext ctx, Program *program, uint64_t depth_mask, uint64_t flip_mask);

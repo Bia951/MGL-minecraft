@@ -8,6 +8,7 @@
 
 #import "mgl_spirv_resource.h"
 #include "mgl_msl_compat.h"
+#include "mgl_buffer_slots.h"
 #include "mgl_sampler_compat.h"
 
 #import <Foundation/Foundation.h>
@@ -89,6 +90,24 @@ GLuint mglClientBufferBindingForResourceElement(int resourceType,
 GLuint mglMetalResourceSlotForElement(const SpirvResource *res, GLuint element)
 {
     return mglMetalResourceSlot(res) + element;
+}
+
+void mglFillBufferSizes(const Program *program, int stage, const BufferMapList *map,
+                        uint32_t *sizes)
+{
+    const SpirvResourceList *blocks = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_BUFFER];
+    for (GLuint i = 0; i < map->count; ++i) {
+        const BufferMap *entry = &map->buffers[i];
+        if (!entry->buf || !entry->has_metal_binding ||
+            entry->resource_type != SPVC_RESOURCE_TYPE_STORAGE_BUFFER ||
+            entry->resource_index >= blocks->count) continue;
+        const SpirvResource *block = &blocks->list[entry->resource_index];
+        GLuint element = entry->metal_binding_index - block->binding;
+        if (block->buffer_size_index >= kMGLMaxMetalVertexBufferCount ||
+            element >= kMGLMaxMetalVertexBufferCount - block->buffer_size_index) continue;
+        GLsizeiptr size = entry->size > 0 ? entry->size : entry->buf->size - entry->offset;
+        sizes[block->buffer_size_index + element] = size > 0 ? (uint32_t)size : 0;
+    }
 }
 
 bool mglPlainUniformAllowsGlobalFallback(const SpirvResource *res)

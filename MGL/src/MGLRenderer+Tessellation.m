@@ -153,23 +153,8 @@ bool mglResolvePassthroughPatchModeForContext(GLMContext drawCtx,
     if (stageProgram && stageProgram->spirv[stage].needs_buffer_size_buffer &&
         !stageProgram->spirv[stage].uses_argument_buffers)
     {
-        uint32_t sizeConstants[31];
-        memset(sizeConstants, 0, sizeof(sizeConstants));
-
-        for (GLuint i = 0; i < stageBufferMap.count; i++)
-        {
-            BufferMap *map = &stageBufferMap.buffers[i];
-            if (!map->buf)
-                continue;
-            NSUInteger metalSlot = map->has_metal_binding
-                ? (NSUInteger)map->metal_binding_index
-                : (NSUInteger)map->buffer_base_index;
-            if (metalSlot >= 31 || metalSlot == MGL_BUFFER_SIZE_BUFFER_INDEX)
-                continue;
-            GLsizeiptr visibleSize = map->size > 0 ? map->size : (map->buf->size - map->offset);
-            if (visibleSize < 0) visibleSize = 0;
-            sizeConstants[metalSlot] = (uint32_t)visibleSize;
-        }
+        uint32_t sizeConstants[kMGLMaxMetalVertexBufferCount] = {0};
+        mglFillBufferSizes(stageProgram, stage, &stageBufferMap, sizeConstants);
 
         id<MTLBuffer> sizeBuffer = [_device newBufferWithBytes:sizeConstants
                                                         length:sizeof(sizeConstants)

@@ -636,7 +636,8 @@ bool mglShouldSkipStageBufferResource(Program *program,
         return false;
     }
 
-    if (mglStageMSLHasNamedBufferArgument(program, stage, resource->name, resource->binding)) {
+    if (resource->has_direct_block_slot ||
+        mglStageMSLHasNamedBufferArgument(program, stage, resource->name, resource->binding)) {
         return false;
     }
 

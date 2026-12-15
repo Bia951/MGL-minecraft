@@ -156,6 +156,10 @@ typedef struct SpirvResource_t {
     GLuint  gl_binding;
     /* True only when SPIR-V forbids writes to the storage block. */
     GLboolean storage_read_only;
+    GLboolean has_direct_block_slot; /* Resolved by SPIR-V variable ID. */
+    /* Direct SSBO .length() indexes the original SPIRV-Cross slot even
+     * when the final Metal buffer argument has been relocated. */
+    GLuint buffer_size_index;
     GLuint  ubo_array_size;
     GLboolean ubo_is_array;
     GLuint  ubo_array_element;

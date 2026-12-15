@@ -7471,24 +7471,8 @@ static const SpirvResource *textureResource(GLMContext context, int stage, int t
         if (computeProgram && computeProgram->spirv[_COMPUTE_SHADER].needs_buffer_size_buffer &&
             !computeProgram->spirv[_COMPUTE_SHADER].uses_argument_buffers)
         {
-            uint32_t sizeConstants[31];
-            memset(sizeConstants, 0, sizeof(sizeConstants));
-
-            for (int i = 0; i < ctx->state.compute_buffer_map_list.count; i++)
-            {
-                BufferMap *map = &ctx->state.compute_buffer_map_list.buffers[i];
-                if (!map->buf)
-                    continue;
-                NSUInteger metalSlot = map->has_metal_binding
-                    ? (NSUInteger)map->metal_binding_index
-                    : (NSUInteger)map->buffer_base_index;
-                if (metalSlot >= 31 || metalSlot == MGL_BUFFER_SIZE_BUFFER_INDEX)
-                    continue;
-                GLsizeiptr visibleSize = map->size > 0 ? map->size : (map->buf->size - map->offset);
-                if (visibleSize < 0) visibleSize = 0;
-                sizeConstants[metalSlot] = (uint32_t)visibleSize;
-            }
-
+            uint32_t sizeConstants[kMGLMaxMetalVertexBufferCount] = {0};
+            mglFillBufferSizes(computeProgram, _COMPUTE_SHADER, &ctx->state.compute_buffer_map_list, sizeConstants);
             id<MTLBuffer> sizeBuffer = [_device newBufferWithBytes:sizeConstants
                                                                  length:sizeof(sizeConstants)
                                                                 options:MTLResourceStorageModeShared];

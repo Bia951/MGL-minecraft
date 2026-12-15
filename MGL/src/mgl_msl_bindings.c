@@ -17,6 +17,7 @@
 #include "mgl_spirv_compile.h"
 #include "mgl_buffer_slots.h"
 #include "mgl_ir_postprocess.h"
+#include "mgl_spirv_resource.h"
 #include "mgl_trace_log.h"
 #include <ctype.h>
 #include <limits.h>
@@ -255,44 +256,103 @@ static const Binding *findBinding(const BindingMap *map, MGLMSLBindingKind kind,
     return block;
 }
 
-static GLuint remapBuffer(MSLPatchContext *ctx, char **msl, BindingMap *map,
-                          const Binding *entry, const char *name)
+// The emitted block type can be renamed by either compiler. Use SPIRV-Cross's
+// per-variable index, excluding internal arguments that can share it before repair.
+static const Binding *directBlock(const BindingMap *map, GLuint slot)
 {
-    const GLuint slot = entry->index;
-    if (!mglBufferSlotConflictsForProgram(ctx->program, ctx->stage, slot)) return slot;
-    if (mglAssertNoMSLBindingRewriteEnabled())
-        fprintf(stderr, "MGL ASSERT: string-level buffer binding rewrite required after IR pre-map: "
-                "program=%u stage=%d buffer '%s' at slot %u\n", ctx->program->name, ctx->stage, name, slot);
-
-    const GLuint limit = ctx->stage == _VERTEX_SHADER ? kMGLPointSizeBufferIndex : MGL_BUFFER_SIZE_BUFFER_INDEX;
-    GLuint next = 0;
-    while (next < limit && (map->used[next] ||
-           mglBufferSlotConflictsForProgram(ctx->program, ctx->stage, next))) ++next;
-    if (next == limit) {
-        fprintf(stderr, "MGL RESOURCE CONFLICT: program=%u stage=%d buffer '%s' at reserved slot %u "
-                "-- no free slot below %u\n", ctx->program->name, ctx->stage, name, slot, limit);
-        return slot;
+    for (size_t i = 0; i < map->count; ++i) {
+        const Binding *b = &map->entries[i];
+        if (b->kind != MGL_MSL_BINDING_BUFFER || b->index != slot) continue;
+        if (matches(b->name, b->nameLength, "spvBufferSizeConstants") ||
+            matches(b->name, b->nameLength, MGL_FRAG_COORD_PARAMS_MSL_NAME)) continue;
+        return b;
     }
+    return NULL;
+}
 
-    // Replace only the digits of this parameter's attribute. The new index
-    // may have a different width; refresh all borrowed spans before returning.
-    size_t prefix = (size_t)(entry->digits - *msl);
-    const char *suffix = entry->digits + strspn(entry->digits, "0123456789");
+// SPIRV-Cross expands a block array into adjacent parameters named
+// instance_0 ... instance_N. Validate the complete group before editing it.
+static bool blockArray(const BindingMap *map, const Binding *first, GLuint count)
+{
+    if (count == 1) return true;
+    if (count > kMGLMaxMetalVertexBufferCount || count > (size_t)(map->entries + map->count - first) ||
+        first->nameLength < 3 || !first->type) return false;
+    size_t prefix = first->nameLength - 2;
+    for (GLuint i = 0; i < count; ++i) {
+        const Binding *item = first + i;
+        char suffix[16];
+        int n = snprintf(suffix, sizeof(suffix), "_%u", i);
+        if (item->kind != MGL_MSL_BINDING_BUFFER || item->index != first->index + i ||
+            item->typeLength != first->typeLength || memcmp(item->type, first->type, first->typeLength) ||
+            item->nameLength != prefix + n || memcmp(item->name, first->name, prefix) ||
+            memcmp(item->name + prefix, suffix, n)) return false;
+    }
+    return true;
+}
+
+static bool rewriteRange(char **msl, BindingMap *map, const Binding *first, GLuint count, GLuint next)
+{
+    // Index widths may change. Build one replacement and refresh all spans.
     char *updated = NULL;
-    if (prefix > INT_MAX || asprintf(&updated, "%.*s%u%s", (int)prefix, *msl, next, suffix) < 0) {
-        fprintf(stderr, "MGL: failed to remap buffer '%s' at slot %u\n", name, slot);
-        return slot;
+    size_t size = 0;
+    FILE *out = open_memstream(&updated, &size);
+    if (!out) return false;
+    const char *cursor = *msl;
+    bool ok = true;
+    for (GLuint i = 0; ok && i < count; ++i) {
+        const char *digits = first[i].digits;
+        size_t len = (size_t)(digits - cursor);
+        ok = fwrite(cursor, 1, len, out) == len && fprintf(out, "%u", next + i) > 0;
+        cursor = digits + strspn(digits, "0123456789");
     }
-    if (!buildMap(updated, map)) {
+    if (ok) ok = fputs(cursor, out) >= 0;
+    if (fclose(out) != 0 || !ok || !buildMap(updated, map)) {
         free(updated);
-        buildMap(*msl, map);
-        return slot;
+        return false;
     }
     free(*msl);
     *msl = updated;
-    fprintf(stderr, "MGL RESOURCE CONFLICT RESOLVED: program=%u stage=%d buffer '%s' "
-            "remapped from reserved slot %u to slot %u\n", ctx->program->name, ctx->stage, name, slot, next);
-    return next;
+    return true;
+}
+
+static bool remapBuffer(MSLPatchContext *ctx, char **msl, BindingMap *map, const Binding *entry,
+                        const SpirvResource *res, int type, GLuint *slot)
+{
+    GLuint count = mglStageBufferResourceElementCount(type, res);
+    if (!blockArray(map, entry, count)) return false;
+    bool sizes = ctx->program->spirv[ctx->stage].needs_buffer_size_buffer &&
+                 !ctx->program->spirv[ctx->stage].uses_argument_buffers;
+    bool conflict = false, pointOnly = true;
+    for (GLuint i = 0; i < count; ++i) {
+        GLuint s = *slot + i;
+        if ((sizes && s == MGL_BUFFER_SIZE_BUFFER_INDEX) ||
+            mglBufferSlotConflictsForProgram(ctx->program, ctx->stage, s)) {
+            conflict = true;
+            if (ctx->stage != _VERTEX_SHADER || s != kMGLPointSizeBufferIndex) pointOnly = false;
+        }
+    }
+    if (!conflict) return true;
+
+    GLuint used = 0;
+    for (GLuint s = 0; s < kMGLMaxMetalVertexBufferCount; ++s)
+        if (mglBufferSlotConflictsForProgram(ctx->program, ctx->stage, s)) used |= 1u << s;
+    for (const Binding *b = map->entries; b < map->entries + map->count; ++b)
+        if ((b < entry || b >= entry + count) && b->kind == MGL_MSL_BINDING_BUFFER &&
+            b->index < kMGLMaxMetalVertexBufferCount) used |= 1u << b->index;
+    GLuint next = mglFindBufferRange(ctx->stage, used, count);
+    if (next == kMGLMaxMetalVertexBufferCount) {
+        // Point-size injection can choose a different slot or a function constant.
+        if (pointOnly) return true;
+        fprintf(stderr, "MGL RESOURCE CONFLICT: program=%u stage=%d no range for '%s' slot=%u count=%u\n",
+                ctx->program->name, ctx->stage, res->name, *slot, count);
+        return false;
+    }
+    if (mglAssertNoMSLBindingRewriteEnabled())
+        fprintf(stderr, "MGL ASSERT: string-level buffer binding rewrite required after IR pre-map: "
+                "program=%u stage=%d buffer '%s' at slot %u\n", ctx->program->name, ctx->stage, res->name, *slot);
+    if (!rewriteRange(msl, map, entry, count, next)) return false;
+    *slot = next;
+    return true;
 }
 
 GLboolean mglPatchApplyResourceBindings(MSLPatchContext *ctx, char **msl)
@@ -322,12 +382,14 @@ GLboolean mglPatchApplyResourceBindings(MSLPatchContext *ctx, char **msl)
         for (GLuint i = 0; i < list->count; ++i) {
             SpirvResource *res = &list->list[i];
             if (kind == MGL_MSL_BINDING_BUFFER && res->uses_argument_buffer) continue;
-            const Binding *entry = findBinding(&map, kind, res->name);
+            const Binding *entry = res->has_direct_block_slot
+                ? directBlock(&map, res->binding) : findBinding(&map, kind, res->name);
             if (!entry) continue;
             if (kind == MGL_MSL_BINDING_TEXTURE && entry->count > res->gl_array_size)
                 res->gl_array_size = entry->count;
-            GLuint slot = kind == MGL_MSL_BINDING_BUFFER
-                ? remapBuffer(ctx, msl, &map, entry, res->name) : entry->index;
+            GLuint slot = entry->index;
+            if (kind == MGL_MSL_BINDING_BUFFER &&
+                !remapBuffer(ctx, msl, &map, entry, res, type, &slot)) return GL_FALSE;
             if (res->binding != slot && mglTraceEnvFlagEnabled("MGL_DEBUG_RESOURCE_ABI"))
                 fprintf(stderr, "MGL RESOURCE FIX: program=%u stage=%d type=%d %s binding %u -> %u (gl=%u)\n",
                         program->name, stage, type, res->name, res->binding, slot, res->gl_binding);

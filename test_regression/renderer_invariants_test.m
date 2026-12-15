@@ -51,8 +51,10 @@ static void checkReservedSlots(void)
         assert(!mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, slot));
     vs.src = "/* gl_PerVertex */ out float gl_CullDistance[2];";
     fs.src = "void main(){ vec4 p = gl_FragCoord; }";
-    for (GLuint slot = 28; slot <= 31; ++slot)
-        assert(mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, slot));
+    for (GLuint slot = 28; slot <= 31; ++slot) {
+        assert(mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, slot) == (slot != 30));
+        assert(mglBufferSlotConflictsForProgram(p, _FRAGMENT_SHADER, slot) == (slot >= 30));
+    }
     vs.src = "out gl_PerVertex { float gl_CullDistance[2]; };";
     assert(!mglBufferSlotConflictsForProgram(p, _VERTEX_SHADER, 28));
     output.name = "mgl_CullDistance";
@@ -265,6 +267,35 @@ static void checkMSLBindings(void)
     free(p);
 }
 
+static void checkBlockArraySlots(void)
+{
+    Program *p = calloc(1, sizeof(*p));
+    assert(p);
+    MSLPatchContext ctx = {p, _VERTEX_SHADER};
+    GLuint bindings[] = {8, 3};
+    SpirvResource pair = {.name = "Pair", .gl_binding = 8, .ubo_array_size = 2,
+                          .ubo_array_bindings = bindings};
+    p->spirv_resources_list[ctx.stage][SPVC_RESOURCE_TYPE_UNIFORM_BUFFER] =
+        (SpirvResourceList){1, &pair};
+    // The first free slot is isolated. A two-element block needs slots 3 and 4.
+    for (unsigned base = 14; base <= 15; ++base) {
+        char *msl = NULL;
+        assert(asprintf(&msl, "vertex V main0(constant int& x [[buffer(0)]], "
+            "constant int& y [[buffer(2)]], constant Pair* values_0 [[buffer(%u)]], "
+            "constant Pair* values_1 [[buffer(%u), raster_order_group(0)]]) {}",
+            base, base + 1) > 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            assert(mglPatchApplyResourceBindings(&ctx, &msl));
+            assert(pair.binding == 3 && pair.gl_binding == 8);
+            assert(bindings[0] == 8 && bindings[1] == 3);
+            assert(strstr(msl, "values_0 [[buffer(3)]]"));
+            assert(strstr(msl, "values_1 [[buffer(4), raster_order_group(0)]]"));
+        }
+        free(msl);
+    }
+    free(p);
+}
+
 static void checkInjectedParams(void)
 {
     Program *p = calloc(1, sizeof(*p));
@@ -371,6 +402,69 @@ static void checkReflection(GLMContext ctx)
     glDeleteShader(fs);
 }
 
+static void checkComputeBlockSlots(void)
+{
+    // Force discrete bindings. The size table for result.length() lives at
+    // slot 25. Depending on access order, pairData[1] or Output occupies it
+    // too. The length_squared block type is renamed by an earlier MSL pass.
+    const char *sources[] = {
+        "#version 450 core\nlayout(local_size_x=1) in;"
+        "layout(std430,binding=0) buffer Output { uint result[]; };"
+        "layout(std140,binding=0) uniform Pad { uvec4 a; } pad[23];"
+        "layout(std140,binding=23) uniform length_squared { uvec4 b; } pairData[2];"
+        "void main(){result[0]=result.length()+pad[22].a.x+pairData[0].b.x*10u+pairData[1].b.x;}",
+        "#version 450 core\nlayout(local_size_x=1) in;"
+        "layout(std430,binding=0) buffer Output { uint result[]; };"
+        "layout(std140,binding=0) uniform Pad { uvec4 a; } pad[25];"
+        "void main(){uint v=pad[24].a.x; result[0]=v+result.length();}"
+    };
+    setenv("MGL_ARGUMENT_BUFFERS", "0", 1);
+    GLuint buffers[4];
+    glGenBuffers(4, buffers);
+    for (GLuint i = 0; i < 3; ++i) {
+        GLuint data[4] = {i + 1};
+        glBindBuffer(GL_UNIFORM_BUFFER, buffers[i]);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof(data), data, GL_STATIC_DRAW);
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[3]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4 * sizeof(GLuint), NULL, GL_DYNAMIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[3]);
+    for (int i = 0; i < 2; ++i) {
+        GLuint program = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &sources[i]);
+        GLint linked = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        assert(linked);
+        glUseProgram(program);
+        for (GLuint j = 0; j < 25; ++j) glBindBufferBase(GL_UNIFORM_BUFFER, j, buffers[0]);
+        if (!i) {
+            glBindBufferBase(GL_UNIFORM_BUFFER, 23, buffers[1]);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 29, buffers[2]);
+            GLuint index = glGetUniformBlockIndex(program, "length_squared[1]");
+            assert(index != GL_INVALID_INDEX);
+            glUniformBlockBinding(program, index, 29);
+        }
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        GLuint result = 0;
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(result), &result);
+        assert(glGetError() == GL_NO_ERROR && result == (i ? 5 : 28));
+        glUseProgram(0);
+        glDeleteProgram(program);
+    }
+    glDeleteBuffers(4, buffers);
+
+    // No free range can fit beyond the 31 direct Metal slots.
+    const char *full = "#version 450 core\nlayout(local_size_x=1) in;"
+        "layout(std430,binding=0) buffer Output { uint result[]; };"
+        "layout(std140,binding=0) uniform Pad { uvec4 a; } pad[30];"
+        "void main(){result[0]=result.length()+pad[29].a.x;}";
+    GLuint program = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &full);
+    GLint linked = GL_TRUE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    assert(program && !linked);
+    glDeleteProgram(program);
+}
+
 static void checkStrideRepair(GLMContext ctx)
 {
     const char *src = "#version 450 core\nlayout(local_size_x=1) in;"
@@ -410,6 +504,20 @@ static void checkStrideRepair(GLMContext ctx)
         assert((buffer.binding == 0) == disabled);
         assert(spvc_compiler_get_decoration(compiler, values, SpvDecorationArrayStride) == 16);
     }
+    // A reserved tail must move the entire range past another array.
+    GLuint clients[] = {6, 9};
+    SpirvResource blocks[] = {
+        {._id = ssbo->id, .name = "pair", .binding = 6, .gl_binding = 6,
+         .ubo_array_size = 2, .ubo_array_bindings = clients},
+        {._id = ssbo->base_type_id, .name = "occupied", .ubo_array_size = 3}
+    };
+    probe->spirv[_VERTEX_SHADER].argument_buffer_set_mask = 1u << 7;
+    probe->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_UNIFORM_BUFFER] =
+        (SpirvResourceList){2, blocks};
+    spvc_compiler_set_decoration(compiler, ssbo->id, SpvDecorationBinding, 6);
+    assert(mglRunIRPostprocessPipeline(ctx, probe, _VERTEX_SHADER, compiler));
+    assert(blocks[0].binding == 3 && blocks[0].gl_binding == 6 && clients[1] == 9);
+    assert(spvc_compiler_get_decoration(compiler, ssbo->id, SpvDecorationBinding) == 3);
     free(probe);
     spvc_context_destroy(context);
     glDeleteProgram(program);
@@ -428,10 +536,12 @@ int main(void)
         checkBindings(ctx);
         checkBlockBindings();
         checkMSLBindings();
+        checkBlockArraySlots();
         checkInjectedParams();
         checkStructArrayAccess();
         checkReflection(ctx);
         checkStrideRepair(ctx);
+        checkComputeBlockSlots();
         assert(glGetError() == GL_NO_ERROR);
         destroyGLMContext(ctx);
         puts("renderer invariants: PASS");

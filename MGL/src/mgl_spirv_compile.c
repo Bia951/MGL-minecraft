@@ -2892,18 +2892,22 @@ static GLboolean mglConfigureArgumentBuffers(Program *program,
     return GL_TRUE;
 }
 
-static void mglFinalizeArgumentBufferBindings(Program *program,
-                                              int stage,
-                                              spvc_compiler compiler)
+void mglFinalizeBlockBindings(Program *program, int stage, spvc_compiler compiler)
 {
-    if (!program->spirv[stage].uses_argument_buffers) return;
+    program->spirv[stage].needs_buffer_size_buffer = spvc_compiler_msl_needs_buffer_size_buffer(compiler);
     const int types[] = { SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, SPVC_RESOURCE_TYPE_STORAGE_BUFFER };
     for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
         SpirvResourceList *resources = &program->spirv_resources_list[stage][types[ti]];
         for (GLuint i = 0; i < resources->count; i++) {
             SpirvResource *resource = &resources->list[i];
-            if (!resource->uses_argument_buffer) continue;
             unsigned automatic = spvc_compiler_msl_get_automatic_resource_binding(compiler, resource->_id);
+            if (!resource->uses_argument_buffer) {
+                resource->has_direct_block_slot = automatic != UINT32_MAX;
+                if (resource->has_direct_block_slot) resource->binding = automatic;
+                if (types[ti] == SPVC_RESOURCE_TYPE_STORAGE_BUFFER)
+                    resource->buffer_size_index = resource->binding;
+                continue;
+            }
             unsigned secondary = spvc_compiler_msl_get_automatic_resource_binding_secondary(compiler, resource->_id);
             if (automatic != UINT32_MAX) resource->argument_id = automatic;
             resource->argument_secondary_id = secondary;
@@ -2912,7 +2916,7 @@ static void mglFinalizeArgumentBufferBindings(Program *program,
     }
 }
 
-char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
+static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bindingFailure)
 {
     const SpvId *spirv;
     size_t word_count;
@@ -4238,17 +4242,6 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
         }
     }
 
-    /* IR postprocess pipeline (Phase 5B-2).  Runs after all reflection is
-     * complete (spirv_resources_list, builtins) and BEFORE spvc_compiler_compile.
-     * Remaps any user buffer whose GL binding lands on an MGL-reserved Metal
-     * buffer slot to a free slot in [0, 24] via spvc_compiler_set_decoration,
-     * so the compiled MSL already has correct [[buffer(N)]] — no string-level
-     * replacement needed in applyMSLResourceBindings for these cases.
-     *
-     * Gated by env vars:
-     *   MGL_DISABLE_IR_REMAP=1 — bypass, force legacy string-level fallback.
-     *   MGL_DEBUG_IR_REMAP=1    — log every binding decision.
-     * See mgl_ir_postprocess.h for the full pass list and ordering. */
     /* STALE SNAPSHOT NOTE: the `resources` snapshot created above via
      * spvc_compiler_create_shader_resources reflects decorations as they
      * were BEFORE this pipeline ran.  The IR pipeline may mutate
@@ -4284,7 +4277,7 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
                 ptr->vertexAttribUsageMask |= 1u << location;
         }
     }
-    mglFinalizeArgumentBufferBindings(ptr, stage, compiler_msl);
+    mglFinalizeBlockBindings(ptr, stage, compiler_msl);
 
     if (mglTraceEnvFlagEnabled("MGL_DUMP_MSL")) {
         fprintf(stderr, "MGL DBG MSL DUMP (program=%u stage=%d):\n%.8000s\n", ptr->name, stage, result);
@@ -4311,10 +4304,14 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
             mslPipelineAddStep(&pipeline, "fix_image2drect_imagesize", mglPatchFixImage2DRectImageSize);
             mslPipelineAddStep(&pipeline, "tes_as_compute_kernel", mglPatchTesAsComputeKernel);
             mslPipelineAddStep(&pipeline, "tcs_stage_in_fix", mglPatchTcsStageInFix);
-            mslPipelineAddStep(&pipeline, "apply_resource_bindings_final", mglPatchApplyResourceBindings);
 
             mslPipelineRun(&pipeline);
-            str_ret = mslPipelineTakeResult(&pipeline);
+            // Final bindings are required. Rolling back to a signature with
+            // overlapping slots would pass an invalid ABI to Metal.
+            if (mglPatchApplyResourceBindings(&pipeline.ctx, &pipeline.msl))
+                str_ret = mslPipelineTakeResult(&pipeline);
+            else if (bindingFailure)
+                *bindingFailure = true;
             mslPipelineDestroy(&pipeline);
         }
 
@@ -4332,16 +4329,15 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
         }
     }
 
-    /* Check whether SPIRV-Cross emitted spvBufferSizeConstants for
-     * runtime-sized SSBO arrays.  The renderer must bind a buffer of
-     * uint32 byte-sizes at MGL_BUFFER_SIZE_BUFFER_INDEX when true. */
-    ptr->spirv[stage].needs_buffer_size_buffer =
-        spvc_compiler_msl_needs_buffer_size_buffer(compiler_msl) ? GL_TRUE : GL_FALSE;
-
     // Frees all memory we allocated so far.
     spvc_context_destroy(context);
 
     return str_ret;
+}
+
+char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage)
+{
+    return compileStageMSL(ctx, ptr, stage, NULL);
 }
 
 void clearStageCompileState(Program *pptr, int stage)
@@ -5016,7 +5012,9 @@ bool compileStageFromLinkedProgram(GLMContext ctx, Program *pptr, glslang_progra
     if (MGL_VERBOSE_PROGRAM_LOGS) {
         fprintf(stderr, "MGL DEBUG: About to parse SPIRV to Metal\n");
     }
-    pptr->spirv[stage].msl_str = parseSPIRVShaderToMetal(ctx, pptr, stage);
+    bool bindingFailure = false;
+    pptr->spirv[stage].msl_str = compileStageMSL(ctx, pptr, stage, &bindingFailure);
+    if (bindingFailure) return false;
     if (MGL_VERBOSE_PROGRAM_LOGS) {
         fprintf(stderr, "MGL DEBUG: SPIRV parsed to Metal\n");
     }

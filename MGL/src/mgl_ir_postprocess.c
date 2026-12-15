@@ -22,6 +22,7 @@
 #include "mgl_ir_postprocess.h"
 #include "mgl_spirv_compile.h"
 #include "mgl_buffer_slots.h"
+#include "mgl_spirv_resource.h"
 #include "mgl_environment.h"
 
 #include <stdlib.h>
@@ -87,11 +88,12 @@ static GLboolean slotConflicts(Program *program, int stage, GLuint slot,
     if (stage >= 0 && stage < _MAX_SHADER_TYPES &&
         (program->spirv[stage].argument_buffer_set_mask & (1u << slot))) return GL_TRUE;
     return mglBufferSlotIsReserved(slot) || mglBufferSlotIsReservedForStage(slot, stage) ||
-        (mglBufferSlotIsReservedForTessellation(slot) &&
+        ((stage == _TESS_CONTROL_SHADER || stage == _TESS_EVALUATION_SHADER) &&
+         mglBufferSlotIsReservedForTessellation(slot) &&
          (cached ? cached->has_tessellation : mglProgramHasTessellation(program))) ||
-        (mglBufferSlotIsReservedForCullDistance(slot) &&
+        (stage == _VERTEX_SHADER && mglBufferSlotIsReservedForCullDistance(slot) &&
          (cached ? cached->vs_uses_cull_distance : mglVSUsesCullDistance(program))) ||
-        (mglBufferSlotIsReservedForFragCoordFixup(slot) &&
+        (stage == _FRAGMENT_SHADER && mglBufferSlotIsReservedForFragCoordFixup(slot) &&
          (cached ? cached->fs_uses_frag_coord : mglFSUsesFragCoord(program)));
 }
 
@@ -187,230 +189,87 @@ static void ir_reserve_internal_slots(MGLIRPatchContext *ctx)
     }
 }
 
-/* Helper: classify a resource as buffer-backed (eligible for IR remap).
- * Plain UNIFORM_CONSTANT resources are intentionally excluded here.  With
- * MSL argument buffers disabled, SPIRV-Cross emits many non-sampler uniforms
- * as ordinary MSL parameters that do not occupy [[buffer(N)]] slots.  Treating
- * those as buffer-backed makes slot 0 look falsely occupied. */
-static GLboolean irResourceIsBufferBacked(SpirvResource *res, int res_type)
+// Plain uniforms can become ordinary MSL parameters. Only reserve their
+// slots once the generated entry signature is available.
+static const int bufferTypes[] = {
+    SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
+    SPVC_RESOURCE_TYPE_ATOMIC_COUNTER, SPVC_RESOURCE_TYPE_PUSH_CONSTANT
+};
+
+static GLuint slotMask(GLuint base, GLuint count)
 {
-    if (!res) return GL_FALSE;
-    if (res->uses_argument_buffer) return GL_FALSE;
-    switch (res_type) {
-        case SPVC_RESOURCE_TYPE_UNIFORM_BUFFER:
-        case SPVC_RESOURCE_TYPE_STORAGE_BUFFER:
-        case SPVC_RESOURCE_TYPE_ATOMIC_COUNTER:
-        case SPVC_RESOURCE_TYPE_PUSH_CONSTANT:
-            return GL_TRUE;
-        default:
-            return GL_FALSE;
-    }
+    if (base >= kMGLMaxMetalVertexBufferCount || count > kMGLMaxMetalVertexBufferCount - base)
+        return 0;
+    return ((1u << count) - 1u) << base;
 }
 
-/* Pass 3: Pre-map conflicting buffer bindings to free Metal slots.
- * Destructive IR edit — calls spvc_compiler_set_decoration. */
+GLuint mglFindBufferRange(int stage, GLuint used, GLuint count)
+{
+    // Keep vertex attributes and the internal high slots out of the search.
+    // Compute and fragment stages can use free slots above the size table.
+    GLuint limit = stage == _VERTEX_SHADER ? kMGLPointSizeBufferIndex :
+                   (stage == _COMPUTE_SHADER || stage == _FRAGMENT_SHADER) ? kMGLMaxMetalVertexBufferCount :
+                   MGL_BUFFER_SIZE_BUFFER_INDEX;
+    used |= 1u << MGL_BUFFER_SIZE_BUFFER_INDEX;
+    if (count && count <= limit)
+        for (GLuint s = 0; s <= limit - count; ++s)
+            if (!(used & slotMask(s, count))) return s;
+    return kMGLMaxMetalVertexBufferCount;
+}
+
+// A block array expands to consecutive Metal parameters. Keep its GL
+// per-element bindings intact. SPIRV-Cross can still automatically assign
+// different slots, so the MSL pass checks the actual emitted range too.
 static void ir_pre_map_buffer_bindings(MGLIRPatchContext *ctx)
 {
-    Program *pptr = ctx->program;
-    int stage = ctx->stage;
-    spvc_compiler compiler = ctx->compiler;
-
-    const int buffer_resource_types[] = {
-        SPVC_RESOURCE_TYPE_UNIFORM_BUFFER,
-        SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
-        SPVC_RESOURCE_TYPE_ATOMIC_COUNTER,
-        SPVC_RESOURCE_TYPE_PUSH_CONSTANT
-    };
-
-    /* Build used-slot map.  This includes:
-     *   - Slots already occupied by user buffers (their current Metal slot).
-     *   - Slots reserved by MGL (from the reserved_slot_mask).
-     * This prevents the free-slot search from picking a reserved slot or
-     * a slot already taken by another user buffer. */
-    GLboolean used_slots[kMGLMaxMetalVertexBufferCount] = {0};
-
-    /* Mark reserved slots as used so the free-slot search skips them
-     * without needing a separate conflict check on every candidate. */
-    for (GLuint s = 0; s < kMGLMaxMetalVertexBufferCount; s++) {
-        if (ctx->reserved_slot_mask & (1u << s)) {
-            used_slots[s] = GL_TRUE;
-        }
-    }
-
-    /* Mark slots occupied by existing user buffers.  Use res->binding (the
-     * current Metal slot) rather than gl_binding, since a prior pass could
-     * have already moved it.  At entry, res->binding == gl_binding, but
-     * using res->binding is robust against future pass insertion. */
-    for (size_t t = 0; t < sizeof(buffer_resource_types) / sizeof(buffer_resource_types[0]); t++) {
-        int res_type = buffer_resource_types[t];
-        SpirvResourceList *resources = &pptr->spirv_resources_list[stage][res_type];
-        for (GLuint i = 0; i < resources->count; i++) {
-            SpirvResource *res = &resources->list[i];
-            if (!irResourceIsBufferBacked(res, res_type)) {
-                continue;
-            }
-            GLuint current = res->binding;
-            if (current < kMGLMaxMetalVertexBufferCount) {
-                used_slots[current] = GL_TRUE;
-            }
-        }
-    }
-
-    /* Remap pass. */
-    for (size_t t = 0; t < sizeof(buffer_resource_types) / sizeof(buffer_resource_types[0]); t++) {
-        int res_type = buffer_resource_types[t];
-        SpirvResourceList *resources = &pptr->spirv_resources_list[stage][res_type];
-        for (GLuint i = 0; i < resources->count; i++) {
-            SpirvResource *res = &resources->list[i];
-            if (!irResourceIsBufferBacked(res, res_type)) {
-                continue;
-            }
-
-            /* Current Metal slot: read the actual SpvDecorationBinding from
-             * the IR (source of truth for what MSL will emit).  Falls back
-             * to res->binding if the decoration read fails. */
-            GLuint current_slot = res->binding;
-            if (spvc_compiler_has_decoration(compiler, res->_id, SpvDecorationBinding)) {
-                current_slot = spvc_compiler_get_decoration(compiler, res->_id,
-                                                            SpvDecorationBinding);
-            }
-
-            if (current_slot < kMGLMaxMetalVertexBufferCount &&
-                !(ctx->reserved_slot_mask & (1u << current_slot))) {
-                continue; /* no conflict — nothing to do */
-            }
-
-            /* Find a free slot in the low user-buffer range.
-             *
-             * Vertex shaders must stop before kMGLVertexAttribBufferBase (16)
-             * so vertex-stage UBOs are never assigned to vertex attribute
-             * slots 16-24, which Metal uses for stage_in vertex buffer
-             * bindings.  Slot 15 (kMGLPointSizeBufferIndex, point-size
-             * emulation) is still excluded for VS — it is reserved via
-             * mglBufferSlotIsReservedForStage, so used_slots[15] is set by
-             * the reserved_slot_mask and skipped by the search below.
-             * Non-vertex stages can use 0..24; 25 is SPIRV-Cross's
-             * runtime-sized SSBO size buffer. */
-            const GLuint free_limit =
-                (stage == _VERTEX_SHADER) ? (GLuint)kMGLVertexAttribBufferBase
-                                          : (GLuint)MGL_BUFFER_SIZE_BUFFER_INDEX;
-            GLuint free_slot = kMGLMaxMetalVertexBufferCount;
-            for (GLuint s = 0; s < free_limit; s++) {
-                if (!used_slots[s]) {
-                    free_slot = s;
-                    break;
+    GLuint used = ctx->reserved_slot_mask;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t t = 0; t < sizeof(bufferTypes) / sizeof(*bufferTypes); ++t) {
+            int type = bufferTypes[t];
+            SpirvResourceList *list = &ctx->program->spirv_resources_list[ctx->stage][type];
+            for (GLuint i = 0; i < list->count; ++i) {
+                SpirvResource *res = &list->list[i];
+                if (res->uses_argument_buffer) continue;
+                GLuint count = mglStageBufferResourceElementCount(type, res);
+                if (!pass && spvc_compiler_has_decoration(ctx->compiler, res->_id, SpvDecorationBinding))
+                    res->binding = spvc_compiler_get_decoration(ctx->compiler, res->_id, SpvDecorationBinding);
+                GLuint mask = slotMask(res->binding, count);
+                if (mask && !(mask & ctx->reserved_slot_mask)) {
+                    used |= mask;
+                    continue;
                 }
-            }
-
-            if (free_slot >= kMGLMaxMetalVertexBufferCount) {
-                fprintf(stderr,
-                        "MGL IR PRE-REMAP: no free slot for program=%u stage=%d "
-                        "%s buffer '%s' (id=%u) at slot %u "
-                        "(will try string-level fallback)\n",
-                        pptr->name, stage,
-                        res_type == SPVC_RESOURCE_TYPE_UNIFORM_BUFFER ? "UBO" :
-                        res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER ? "SSBO" :
-                        res_type == SPVC_RESOURCE_TYPE_ATOMIC_COUNTER ? "atomic" :
-                        res_type == SPVC_RESOURCE_TYPE_PUSH_CONSTANT ? "push" : "buffer",
-                        res->name ? res->name : "(null)",
-                        (unsigned)res->_id,
-                        (unsigned)current_slot);
-                continue;
-            }
-
-            /* Remap at IR level.  spvc_compiler_compile will emit
-             * [[buffer(free_slot)]] instead of [[buffer(current_slot)]]. */
-            spvc_compiler_set_decoration(compiler, res->_id,
-                                         SpvDecorationBinding, free_slot);
-
-            /* Update reflection: binding (Metal slot) changes to free_slot.
-             * gl_binding (GL client binding point) is PRESERVED so GL-side
-             * buffer binding lookups (glUniformBlockBinding etc.) keep
-             * working.
-             *
-             * Arrayed UBO/SSBO note: ubo_array_bindings[] holds the GL
-             * client bindings for each array element (gl_binding + ai).
-             * These are GL-side and MUST NOT be touched — Metal sees the
-             * whole array as a single [[buffer(free_slot)]].  The runtime
-             * buffer lookup uses gl_binding/ubo_array_bindings to find the
-             * GL buffer, then maps it to the Metal slot via res->binding. */
-            res->binding = free_slot;
-            used_slots[free_slot] = GL_TRUE;
-            /* Note: used_slots[current_slot] is intentionally left set.
-             * current_slot is a reserved MGL slot (outside [0,24] search
-             * range), so leaving it marked prevents no false free-slot hit.
-             * If the free-slot search range is ever extended to include
-             * reserved slots, clear it here: used_slots[current_slot] = GL_FALSE; */
-
-            ctx->remapped_count++;
-
-            if (ctx->debug_remap) {
-                fprintf(stderr,
-                        "MGL IR PRE-REMAP: program=%u stage=%d %s buffer '%s' "
-                        "(id=%u) gl_binding=%u remapped slot %u -> %u\n",
-                        pptr->name, stage,
-                        res_type == SPVC_RESOURCE_TYPE_UNIFORM_BUFFER ? "UBO" :
-                        res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER ? "SSBO" :
-                        res_type == SPVC_RESOURCE_TYPE_ATOMIC_COUNTER ? "atomic" :
-                        res_type == SPVC_RESOURCE_TYPE_PUSH_CONSTANT ? "push" : "buffer",
-                        res->name ? res->name : "(null)",
-                        (unsigned)res->_id,
-                        (unsigned)res->gl_binding,
-                        (unsigned)current_slot,
-                        (unsigned)free_slot);
+                if (!pass) continue;
+                GLuint next = mglFindBufferRange(ctx->stage, used, count);
+                if (next == kMGLMaxMetalVertexBufferCount) continue;
+                if (ctx->debug_remap)
+                    fprintf(stderr, "MGL IR PRE-REMAP: program=%u stage=%d buffer '%s' count=%u slot %u -> %u\n",
+                            ctx->program->name, ctx->stage, res->name ? res->name : "", count, res->binding, next);
+                spvc_compiler_set_decoration(ctx->compiler, res->_id, SpvDecorationBinding, next);
+                res->binding = next;
+                used |= slotMask(next, count);
+                ++ctx->remapped_count;
             }
         }
     }
 }
 
-/* Pass 4: Validate that no two user buffers share a Metal slot after
- * remapping.  Diagnostic only — no IR mutation. */
 static void ir_validate_binding_uniqueness(MGLIRPatchContext *ctx)
 {
-    Program *pptr = ctx->program;
-    int stage = ctx->stage;
-
-    const int buffer_resource_types[] = {
-        SPVC_RESOURCE_TYPE_UNIFORM_BUFFER,
-        SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
-        SPVC_RESOURCE_TYPE_ATOMIC_COUNTER,
-        SPVC_RESOURCE_TYPE_PUSH_CONSTANT
-    };
-
-    /* Track which resource name occupies each slot. */
-    const char *slot_owner[kMGLMaxMetalVertexBufferCount] = {0};
-
-    for (size_t t = 0; t < sizeof(buffer_resource_types) / sizeof(buffer_resource_types[0]); t++) {
-        int res_type = buffer_resource_types[t];
-        SpirvResourceList *resources = &pptr->spirv_resources_list[stage][res_type];
-        for (GLuint i = 0; i < resources->count; i++) {
-            SpirvResource *res = &resources->list[i];
-            if (!irResourceIsBufferBacked(res, res_type)) {
-                continue;
+    const char *owner[kMGLMaxMetalVertexBufferCount] = {0};
+    for (size_t t = 0; t < sizeof(bufferTypes) / sizeof(*bufferTypes); ++t) {
+        int type = bufferTypes[t];
+        SpirvResourceList *list = &ctx->program->spirv_resources_list[ctx->stage][type];
+        for (GLuint i = 0; i < list->count; ++i) {
+            SpirvResource *res = &list->list[i];
+            if (res->uses_argument_buffer) continue;
+            GLuint count = mglStageBufferResourceElementCount(type, res);
+            const char *name = res->name ? res->name : "(null)";
+            for (GLuint s = res->binding; s < kMGLMaxMetalVertexBufferCount && s - res->binding < count; ++s) {
+                if (owner[s] || (ctx->reserved_slot_mask & (1u << s)))
+                    fprintf(stderr, "MGL IR VALIDATE: program=%u stage=%d slot %u shared by '%s' and '%s'\n",
+                            ctx->program->name, ctx->stage, s, owner[s] ? owner[s] : "reserved", name);
+                owner[s] = name;
             }
-            GLuint slot = res->binding;
-            if (slot >= kMGLMaxMetalVertexBufferCount) {
-                continue;
-            }
-            if (slot_owner[slot]) {
-                fprintf(stderr,
-                        "MGL IR VALIDATE: program=%u stage=%d DUPLICATE Metal slot %u "
-                        "shared by '%s' and '%s'\n",
-                        pptr->name, stage, slot,
-                        slot_owner[slot], res->name ? res->name : "(null)");
-            } else {
-                slot_owner[slot] = res->name ? res->name : "(null)";
-            }
-        }
-    }
-
-    /* Also verify no user buffer landed on a reserved slot. */
-    for (GLuint s = 0; s < kMGLMaxMetalVertexBufferCount; s++) {
-        if (slot_owner[s] && (ctx->reserved_slot_mask & (1u << s))) {
-            fprintf(stderr,
-                    "MGL IR VALIDATE: program=%u stage=%d user buffer '%s' "
-                    "still on reserved slot %u after remap\n",
-                    pptr->name, stage, slot_owner[s], s);
         }
     }
 }
@@ -702,7 +561,7 @@ GLboolean mglRunIRPostprocessPipeline(GLMContext ctx, Program *pptr, int stage,
 
     /* Binding conflicts can fall back to MSL rewriting. They must never
      * suppress the independent SSBO layout repair. */
-    ir_validate_binding_uniqueness(&ictx);
+    if (ictx.debug_remap) ir_validate_binding_uniqueness(&ictx);
     ir_fix_std140_array_strides(&ictx);
 
     if (ictx.debug_remap) {

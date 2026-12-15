@@ -52,6 +52,10 @@ GLuint mglClientBufferBindingForResourceElement(int resourceType,
 GLuint mglMetalResourceSlotForElement(const SpirvResource *res,
                                       GLuint element);
 
+/* Populate SPIRV-Cross runtime array lengths from discrete SSBO mappings. */
+void mglFillBufferSizes(const Program *program, int stage, const BufferMapList *map,
+                        uint32_t *sizes);
+
 /* Plain uniform values belong to their linked Program. This policy helper
  * currently forbids context-wide fallback for all plain uniforms. */
 bool mglPlainUniformAllowsGlobalFallback(const SpirvResource *res);

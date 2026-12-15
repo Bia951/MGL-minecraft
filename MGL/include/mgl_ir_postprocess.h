@@ -101,6 +101,10 @@ GLboolean mglHasCullDistanceOutput(const Program *program);
  *     inputs) with GLSL-source fallback. */
 GLboolean mglBufferSlotConflictsForProgram(Program *pptr, int stage, GLuint slot);
 
+/* Find a consecutive range outside the occupied and reserved slot mask.
+ * Returns kMGLMaxMetalVertexBufferCount when no range fits. */
+GLuint mglFindBufferRange(int stage, GLuint used, GLuint count);
+
 /* Run the IR postprocess pipeline.
  *
  * Called from parseSPIRVShaderToMetal after reflection and before
