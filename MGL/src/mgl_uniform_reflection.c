@@ -421,122 +421,6 @@ char *mglDupRange(const char *begin, const char *end)
     return ret;
 }
 
-char *mglGLSLUBOInstanceName(const char *glsl_src, const char *block_name)
-{
-    if (!glsl_src || !block_name || !block_name[0]) {
-        return NULL;
-    }
-
-    size_t block_len = strlen(block_name);
-    const char *pos = glsl_src;
-    while ((pos = strstr(pos, block_name)) != NULL) {
-        const char *after_name = pos + block_len;
-        if ((pos > glsl_src && (isalnum((unsigned char)pos[-1]) || pos[-1] == '_')) ||
-            (isalnum((unsigned char)*after_name) || *after_name == '_')) {
-            pos = after_name;
-            continue;
-        }
-
-        const char *brace = after_name;
-        while (*brace && isspace((unsigned char)*brace)) {
-            brace++;
-        }
-        if (*brace != '{') {
-            pos = after_name;
-            continue;
-        }
-
-        const char *block_end = strchr(brace, '}');
-        if (!block_end) {
-            return NULL;
-        }
-
-        const char *p = block_end + 1;
-        while (*p && isspace((unsigned char)*p)) {
-            p++;
-        }
-        if (!(isalpha((unsigned char)*p) || *p == '_')) {
-            return NULL;
-        }
-        const char *name_begin = p;
-        while (isalnum((unsigned char)*p) || *p == '_') {
-            p++;
-        }
-        return mglDupRange(name_begin, p);
-    }
-
-    return NULL;
-}
-
-/* Detect whether a UBO is declared as an array in the GLSL source and
- * return its array size.  For a declaration like:
- *   layout(binding=N) uniform BlockName { ... } instanceName[3];
- * returns 3.  For:
- *   layout(binding=N) uniform BlockName { ... } instanceName[1];
- * returns 1 (array of size 1, still an array).  Returns 0 if the UBO
- * is NOT declared as an array (no instance name or no [N] suffix). */
-GLuint mglGLSLUBOArraySize(const char *glsl_src, const char *block_name)
-{
-    if (!glsl_src || !block_name || !block_name[0]) {
-        return 0;
-    }
-
-    size_t block_len = strlen(block_name);
-    const char *pos = glsl_src;
-    while ((pos = strstr(pos, block_name)) != NULL) {
-        const char *after_name = pos + block_len;
-        if ((pos > glsl_src && (isalnum((unsigned char)pos[-1]) || pos[-1] == '_')) ||
-            (isalnum((unsigned char)*after_name) || *after_name == '_')) {
-            pos = after_name;
-            continue;
-        }
-
-        const char *brace = after_name;
-        while (*brace && isspace((unsigned char)*brace)) {
-            brace++;
-        }
-        if (*brace != '{') {
-            pos = after_name;
-            continue;
-        }
-
-        const char *block_end = strchr(brace, '}');
-        if (!block_end) {
-            return 0;
-        }
-
-        const char *p = block_end + 1;
-        while (*p && isspace((unsigned char)*p)) {
-            p++;
-        }
-        if (!(isalpha((unsigned char)*p) || *p == '_')) {
-            return 0;
-        }
-        /* Skip instance name */
-        while (isalnum((unsigned char)*p) || *p == '_') {
-            p++;
-        }
-        while (*p && isspace((unsigned char)*p)) {
-            p++;
-        }
-        if (*p != '[') {
-            return 0;
-        }
-        p++;
-        while (*p && isspace((unsigned char)*p)) {
-            p++;
-        }
-        char *end = NULL;
-        unsigned long parsed = strtoul(p, &end, 10);
-        if (!end || p == end) {
-            return 0;
-        }
-        return (GLuint)parsed;
-    }
-
-    return 0;
-}
-
 char *mglBuildUBOMemberQueryName(const SpirvResource *ubo, const SpirvUBOMember *member)
 {
     if (!ubo || !member || !member->name) {
@@ -1809,24 +1693,6 @@ GLboolean mglReflectUBOMemberLeaves(Program *program,
     return GL_TRUE;
 }
 
-GLboolean mglGLSLContainsToken(const char *src, const char *token)
-{
-    if (!src || !token || !token[0]) {
-        return GL_FALSE;
-    }
-
-    size_t token_len = strlen(token);
-    const char *pos = src;
-    while ((pos = strstr(pos, token)) != NULL) {
-        if ((pos == src || !(isalnum((unsigned char)pos[-1]) || pos[-1] == '_')) &&
-            !(isalnum((unsigned char)pos[token_len]) || pos[token_len] == '_')) {
-            return GL_TRUE;
-        }
-        pos += token_len;
-    }
-    return GL_FALSE;
-}
-
 /* ---- Group A.5: Active Uniform/Block/Attrib Query Functions ---- */
 
 GLboolean mglUniformBlockNameSeen(Program *program, int max_stage, GLuint max_index, const char *name, GLuint gl_binding)
@@ -2604,8 +2470,6 @@ void mglFreeSpirvResourceOwnedFields(SpirvResource *res)
     free(res->ubo_array_bindings);
     res->ubo_array_bindings = NULL;
 
-    free(res->ubo_instance_name);
-    res->ubo_instance_name = NULL;
 }
 
 GLint mglPlainUniformResourceLocationForProgram(const SpirvResource *res)

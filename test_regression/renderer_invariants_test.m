@@ -402,6 +402,31 @@ static void checkReflection(GLMContext ctx)
     glDeleteShader(fs);
 }
 
+static void checkReflectedBlocks(GLMContext ctx)
+{
+    const char *src = "#version 450 core\nlayout(local_size_x=1) in;\n"
+        "// uniform Named { float f; } fake[9];\n"
+        "#define ONE (2 - 1)\n"
+        "layout(std140,binding=2) uniform Named /* gap */ { float f; } obj[ONE];"
+        "layout(std140,binding=3) uniform Bare { float g; };"
+        "layout(std430,binding=0) buffer Output { float value; };"
+        "void main(){value=obj[0].f+g;}";
+    GLuint program = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &src);
+    Program *p = searchHashTable(&STATE(program_table), program);
+    assert(p && p->spirv[_COMPUTE_SHADER].msl_str);
+    SpirvResourceList blocks = p->spirv_resources_list[_COMPUTE_SHADER][SPVC_RESOURCE_TYPE_UNIFORM_BUFFER];
+    assert(blocks.count == 2);
+    for (GLuint i = 0; i < blocks.count; ++i) {
+        const SpirvResource *r = &blocks.list[i];
+        bool named = !strcmp(r->name, "Named");
+        assert(r->ubo_array_size == 1 && r->ubo_is_array == named);
+        assert(r->ubo_has_instance_name == named);
+        assert(r->ubo_member_count == 1);
+        assert(!strcmp(r->ubo_members[0].query_name, named ? "Named.f" : "g"));
+    }
+    glDeleteProgram(program);
+}
+
 static void checkComputeBlockSlots(void)
 {
     // Force discrete bindings. The size table for result.length() lives at
@@ -541,6 +566,7 @@ int main(void)
         checkStructArrayAccess();
         checkReflection(ctx);
         checkStrideRepair(ctx);
+        checkReflectedBlocks(ctx);
         checkComputeBlockSlots();
         assert(glGetError() == GL_NO_ERROR);
         destroyGLMContext(ctx);

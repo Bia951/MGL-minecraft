@@ -80,8 +80,6 @@ char *mglGLSLCompositeTypeNameForPath(const char *glsl_src,
                                       const char *block_name,
                                       const char *path);
 char *mglDupRange(const char *begin, const char *end);
-char *mglGLSLUBOInstanceName(const char *glsl_src, const char *block_name);
-GLuint mglGLSLUBOArraySize(const char *glsl_src, const char *block_name);
 char *mglBuildUBOMemberQueryName(const SpirvResource *ubo, const SpirvUBOMember *member);
 char *mglGLSLAccessPathForUBOMember(const char *glsl_src,
                                     const char *block_name,
@@ -89,7 +87,6 @@ char *mglGLSLAccessPathForUBOMember(const char *glsl_src,
                                     const char *member_name);
 GLboolean mglGLSLNameLooksLikeType(const char *name);
 char *mglLeafNameFromPath(const char *path);
-GLboolean mglGLSLContainsToken(const char *src, const char *token);
 
 /* ---- Group A.2: SPIRV-Cross Type/Location/Size Query Helpers ---- */
 

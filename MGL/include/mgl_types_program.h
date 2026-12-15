@@ -165,7 +165,6 @@ typedef struct SpirvResource_t {
     GLuint  ubo_array_element;
     GLuint *ubo_array_bindings;
     GLboolean ubo_has_instance_name;
-    char   *ubo_instance_name;
     /* Metal argument slot parsed from generated MSL after resource repair. */
     GLuint  binding;
     /* Argument-buffer resources use a separate namespace from OpenGL client

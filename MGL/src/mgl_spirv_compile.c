@@ -3427,7 +3427,6 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
             ptr->spirv_resources_list[stage][res_type].list[i].ubo_array_element = 0;
             ptr->spirv_resources_list[stage][res_type].list[i].ubo_array_bindings = NULL;
             ptr->spirv_resources_list[stage][res_type].list[i].ubo_has_instance_name = GL_FALSE;
-            ptr->spirv_resources_list[stage][res_type].list[i].ubo_instance_name = NULL;
             ptr->spirv_resources_list[stage][res_type].list[i].binding = ptr->spirv_resources_list[stage][res_type].list[i].gl_binding;
             ptr->spirv_resources_list[stage][res_type].list[i].location = spvc_compiler_get_decoration(compiler_msl, list[i].id, SpvDecorationLocation);
             /* SpvDecorationIndex holds the dual-source blending index for
@@ -3494,28 +3493,14 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
             if (res_type == SPVC_RESOURCE_TYPE_UNIFORM_BUFFER ||
                 res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER) {
                 SpirvResource *block_res = &ptr->spirv_resources_list[stage][res_type].list[i];
-                spvc_type block_type = reflected_type;
-                if (block_type) {
-                    unsigned array_dims = spvc_type_get_num_array_dimensions(block_type);
-                    if (array_dims > 0) {
-                        GLuint array_size = (GLuint)spvc_type_get_array_dimension(block_type, 0);
-                        block_res->ubo_is_array = GL_TRUE;
-                        block_res->ubo_array_size = array_size > 0 ? array_size : 1;
-                    }
-                }
-                /* SPIRV-Cross's MSL compiler resolves UBO/SSBO type_id to the
-                 * struct type, not the array type, so the array dimension
-                 * check above may return 0 even for block arrays.  Fall back
-                 * to parsing the GLSL source to detect the array size. */
-                if (block_res->ubo_array_size == 1) {
-                    const char *glsl_src = ptr->shader_slots[stage]
-                        ? ptr->shader_slots[stage]->src : NULL;
-                    GLuint glsl_array_size = mglGLSLUBOArraySize(glsl_src, block_res->name);
-                    if (glsl_array_size > 0) {
-                        block_res->ubo_is_array = GL_TRUE;
-                        block_res->ubo_array_size = glsl_array_size > 0 ? glsl_array_size : 1;
-                    }
-                }
+                // type_id preserves the array dimensions, including [1].
+                // The variable's OpName is the instance, while list[i].name
+                // identifies the interface block used in GL member queries.
+                block_res->ubo_is_array = block_res->is_array;
+                block_res->ubo_array_size = block_res->gl_array_size > 0
+                    ? (GLuint)block_res->gl_array_size : 1u;
+                const char *instance = spvc_compiler_get_name(compiler_msl, block_res->_id);
+                block_res->ubo_has_instance_name = instance && *instance;
                 block_res->ubo_array_bindings =
                     (GLuint *)calloc(block_res->ubo_array_size, sizeof(GLuint));
                 if (block_res->ubo_array_bindings) {
@@ -3523,11 +3508,6 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
                         block_res->ubo_array_bindings[ai] = block_res->gl_binding + ai;
                     }
                 }
-                const char *glsl_src = ptr->shader_slots[stage]
-                    ? ptr->shader_slots[stage]->src : NULL;
-                block_res->ubo_instance_name = mglGLSLUBOInstanceName(glsl_src, block_res->name);
-                block_res->ubo_has_instance_name =
-                    (block_res->ubo_instance_name && block_res->ubo_instance_name[0]) ? GL_TRUE : GL_FALSE;
             }
 
             bool resource_has_image_type =
@@ -3770,7 +3750,6 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
                         dst->ubo_array_element = 0;
                         dst->ubo_array_bindings = NULL;
                         dst->ubo_has_instance_name = GL_FALSE;
-                        dst->ubo_instance_name = NULL;
                         dst->required_size = 0;
                         dst->image_dim = 0;
                         dst->image_arrayed = 0;
@@ -3847,13 +3826,6 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
             ubo->ubo_members = NULL;
             ubo->ubo_member_count = 0;
             GLuint reflected_count = 0;
-            GLboolean default_row_major = GL_FALSE;
-            const char *glsl_src = ptr->shader_slots[stage]
-                ? ptr->shader_slots[stage]->src : NULL;
-            if (mglGLSLDeclaresRowMajorUBOMember(glsl_src, ubo->name, "")) {
-                default_row_major = GL_TRUE;
-            }
-
             if (!mglReflectUBOMemberLeaves(ptr,
                                            stage,
                                            compiler_msl,
@@ -3862,7 +3834,7 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
                                            struct_type_id,
                                            NULL,
                                            0,
-                                           default_row_major,
+                                           GL_FALSE,
                                            &reflected_count,
                                            0,
                                            NULL,
@@ -4227,7 +4199,6 @@ static char *compileStageMSL(GLMContext ctx, Program *ptr, int stage, bool *bind
                     dst->ubo_array_element = 0;
                     dst->ubo_array_bindings = NULL;
                     dst->ubo_has_instance_name = GL_FALSE;
-                    dst->ubo_instance_name = NULL;
                     dst->sampler_unit = -1;
                     dst->sampler_unit_explicit = GL_FALSE;
                     dst->required_size = 0;
