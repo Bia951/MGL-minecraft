@@ -8,6 +8,7 @@
 #import "mgl_frame_activity.h"
 #import "mgl_byte_hash.h"
 #import "mgl_index_buffer.h"
+#include "draw_command.h"
 
 /* === Static C helpers used only by Draw methods === */
 
@@ -2016,39 +2017,34 @@ static bool mglDrawColorSlotAllowsWrite(GLMContext context, GLuint slot)
 
 - (bool)bindActiveTexturesToMTL
 {
-    // search through active_texture_mask for enabled bits
-    // 128 bits long.. do it on 4 parts
-    for(int i=0; i<4; i++)
-    {
-        unsigned mask = STATE(active_texture_mask[i]);
-
-        if (mask)
-        {
-            for(int bitpos=0; bitpos<32; bitpos++)
-            {
-                if (mask & (0x1 << bitpos))
-                {
-                    Texture *tex;
-                    int unit = i * 32 + bitpos;
-
-                    tex = STATE(active_textures[unit]);
-                    if (!tex)
-                    {
-                        // Stale active texture mask bit; clear it and continue.
-                        STATE(active_texture_mask[i]) &= ~(0x1u << bitpos);
-                        continue;
-                    }
-
-                    RETURN_FALSE_ON_FAILURE([self bindMTLTexture: tex]);
+    // A unit can have several targets bound. Upload all sampled targets
+    // before encoder setup, including non-active targets of sampler arrays.
+    uint16_t targets[TEXTURE_UNITS] = {0};
+    mglStateTextureTargetMasks(ctx, targets);
+    for (unsigned w = 0; w < TEXTURE_UNITS / 32; ++w) {
+        unsigned bits = STATE(active_texture_mask[w]);
+        while (bits) {
+            unsigned bit = __builtin_ctz(bits);
+            bits &= bits - 1;
+            unsigned unit = w * 32 + bit;
+            Texture *active = STATE(active_textures[unit]);
+            if (active) {
+                RETURN_FALSE_ON_FAILURE([self bindMTLTexture:active]);
+            } else {
+                STATE(active_texture_mask[w]) &= ~(1u << bit);
+            }
+            unsigned pending = targets[unit];
+            if (pending == (1u << _MAX_TEXTURE_TYPES) - 1u) continue;
+            while (pending) {
+                int target = __builtin_ctz(pending);
+                pending &= pending - 1;
+                Texture *tex = STATE(texture_units[unit].textures[target]);
+                if (tex && tex != active) {
+                    RETURN_FALSE_ON_FAILURE([self bindMTLTexture:tex]);
                 }
-
-                // early out
-                if ((mask >> (bitpos + 1)) == 0)
-                    break;
             }
         }
     }
-
     return true;
 }
 

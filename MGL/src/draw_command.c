@@ -756,9 +756,6 @@ static void mglTrackPendingTextureRead(GLMContext ctx, Texture *texture)
     cb->texture_read_objects[cb->texture_read_count++] = texture;
 }
 
-/* Declared GL sampler targets select bindings independently on each unit. */
-static void mglStateTextureTargetMasks(GLMContext ctx, uint16_t masks[TEXTURE_UNITS]);
-
 static void mglTrackPendingSampledTextureReads(GLMContext ctx)
 {
     if (!ctx) return;
@@ -1145,7 +1142,7 @@ void mglFlushPendingDrawsBeforeTextureWrite(GLMContext ctx, void *texture)
 }
 
 /* Only the selected stages of a separable pipeline contribute dependencies. */
-static void mglStateTextureTargetMasks(GLMContext ctx, uint16_t masks[TEXTURE_UNITS])
+void mglStateTextureTargetMasks(GLMContext ctx, uint16_t *masks)
 {
     Program *program = ctx->state.program;
     bool hasProgram = program != NULL;

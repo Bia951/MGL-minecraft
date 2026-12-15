@@ -187,6 +187,8 @@ void mglFlushPendingDrawsForVertexArray(GLMContext ctx, void *vao);
 void mglFlushPendingDrawsForTexture(GLMContext ctx, void *texture);
 void mglFlushPendingDrawsBeforeTextureWrite(GLMContext ctx, void *texture);
 void mglFlushPendingDrawsForActiveTextures(GLMContext ctx);
+/* Accumulate declared GL targets into one mask per texture unit. */
+void mglStateTextureTargetMasks(GLMContext ctx, uint16_t *masks);
 
 /* Immutable per-Program plain-uniform snapshots used by deferred draw replay.
  * get() returns a batch-owned reference, creating a Program-cached version
